@@ -92,6 +92,10 @@ class VisionInspectionOutcome:
     load_seconds: float = 0.0
     inference_seconds: float = 0.0
     peak_vram_mb: float | None = None
+    peak_ram_mb: float | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    grammar_fallback_used: bool = False
     retries_used: int = 0
     raw_response: str = ""
 
@@ -101,6 +105,11 @@ def parse_vision_json_response(raw_text: str) -> VisionInspectionResponse:
     cleaned = raw_text.strip()
     if not cleaned:
         raise VisionMalformedOutputError("Vision model returned an empty response.")
+
+    # Strip any accidental reasoning/thinking blocks before JSON extraction
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", cleaned, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        raise VisionMalformedOutputError("Vision model returned only reasoning text without JSON output.")
 
     # Strip optional markdown code fences (```json ... ```)
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE)
@@ -279,6 +288,16 @@ class VisionInspector:
             if vs.available:
                 peak_vram = vs.used_mb
 
+        peak_ram: float | None = None
+        mem_fn = getattr(self.backend, "process_memory_mb", None)
+        if callable(mem_fn):
+            peak_ram = mem_fn()
+
+        usage = getattr(self.backend, "last_usage", None) or {}
+        prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
+        comp_toks = int(usage.get("completion_tokens", 0) or 0)
+        grammar_fb = bool(usage.get("grammar_fallback_used", False))
+
         # Convert validated raw findings -> InspectionFinding + depth-aware 3D localization
         mesh_ver = geometry_summary.mesh_sha256[:12] if geometry_summary else ""
         findings: list[InspectionFinding] = []
@@ -373,6 +392,10 @@ class VisionInspector:
             load_seconds=load_s,
             inference_seconds=infer_s,
             peak_vram_mb=peak_vram,
+            peak_ram_mb=peak_ram,
+            prompt_tokens=prompt_toks,
+            completion_tokens=comp_toks,
+            grammar_fallback_used=grammar_fb,
             retries_used=retries,
             raw_response=raw_text,
         )

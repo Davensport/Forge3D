@@ -74,6 +74,7 @@ from forge3d.ui.widgets.regional_dialog import RegionalInspectionDialog
 from forge3d.ui.widgets.right_panel import RightPanel
 from forge3d.ui.widgets.studio_preview_dialog import BlenderStudioPreviewDialog
 from forge3d.ui.widgets.viewport_panel import ViewportPanel
+from forge3d.vision.backends.external_openai_backend import ExternalOpenAIVisionBackend
 from forge3d.vision.backends.llamacpp_backend import LlamaCppVisionBackend
 from forge3d.vision.backends.transformers_backend import TransformersVisionBackend
 from forge3d.vision.inspector import VisionInspector
@@ -150,11 +151,15 @@ class MainWindow(QMainWindow):
         self.settings = settings or AppSettings.load()
         self.bridge = BlenderBridge()
         self.ai_backend = Hunyuan3DLocalBackend(self.settings.resolve_ai_worker_python())
-        self.vision_backend = (
-            TransformersVisionBackend(self.settings.resolve_vision_worker_python())
-            if self.settings.vision_backend_type == "transformers_vision_local"
-            else LlamaCppVisionBackend(server_executable=self.settings.llama_server_path)
-        )
+        if self.settings.vision_backend_type == "transformers_vision_local":
+            self.vision_backend = TransformersVisionBackend(self.settings.resolve_vision_worker_python())
+        elif self.settings.vision_backend_type == "external_openai_local":
+            self.vision_backend = ExternalOpenAIVisionBackend(
+                endpoint=self.settings.external_vision_endpoint,
+                model_name=self.settings.external_vision_model,
+            )
+        else:
+            self.vision_backend = LlamaCppVisionBackend(server_executable=self.settings.llama_server_path)
         self.vision_inspector = VisionInspector(self.vision_backend)
         self.gpu_manager = GpuResourceManager(
             reserve_mb=float(self.settings.gpu_vram_reserve_mb),

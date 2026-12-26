@@ -44,7 +44,22 @@ Run the entire suite from `d:\Forge3D`:
 | Scout Human Test | `character` | 79,974 / 159,948 | 1 (0) | 4 | 54 | No | **82%** | **0.9018** | **0.9850** | 0.0754 / 0.0793 |
 | Scout Head Test | `character` | 287,012 / 573,964 | 22 (**21**) | 4 | 196 | No | **80%** | **0.9401** | **0.9698** | 0.0377 / 0.0163 |
 
-*(VLM semantic inspection benchmarks — Milestone 3E — are pending user confirmation to download `Qwen/Qwen3-VL-8B-Instruct-GGUF` and `llama.cpp`.)*
+*(Option A Qwen4 Milestone 3E blind evaluation results below.)*
+
+### Option A — Qwen4-35B-A3B (`AD-IQ2_XS`) + F16 `mmproj` Milestone 3E Evaluation (2026-12-26)
+
+- **Smoke Validation (`scripts/test_qwen4_vision_smoke.py`)**: Cold load `12.42s` (`-ngl 99`, `--no-mmproj-offload`); single-image shape test `4.48s` (`347/123` tokens, exact match, valid JSON); two-image blind diff test `6.50s` (`612/164` tokens, caught missing top notch & duplicate right circle, valid JSON); `grammar_fallback_used=False`.
+- **Resource Envelope (16 GB RTX 4070 Ti SUPER / 32 GB RAM)**: Warm load `7.01s`; peak VRAM **`15,085 MiB` used** (`977 MiB` free); `llama-server` RSS `12.86–13.54 GiB` pushing system RAM to **`29,104 MiB` / `31,842 MiB` (`91.4%`)**; clean shutdown returned VRAM to `2,819 MiB` used (`0` orphaned processes).
+- **Blind Four-Project Results (`scripts/run_phase3e_qwen4_benchmarks.py`, 10 images/project, 100% first-try valid JSON, 0 retries)**:
+
+| Benchmark | Category | Infer (s) | Completeness | AI Findings | 3D Localized | Hits | Missed | False Positives / Hallucinations |
+| --- | --- | ---: | --- | ---: | ---: | --- | --- | --- |
+| Treasure Chest Test | `prop` | 70.20 | `well_defined` | 3 | 3/3 | Mild lock/keyhole bevel note | **Duplicated right gemstone**, plank separation, uneven rivets | High-conf (`0.95`) "jagged/stair-step" arch; tilted ring handle (`0.80`) |
+| Drake Creature Test | `organic` | 51.02 | `partial` | 4 | 4/4 | Smoother horns, reduced scales, softer brow/jaw, back harness; **single shoulder armor respected** | Simplified claws, specific eye/mouth loss | Mild horn direction wording ("inward") |
+| Scout Human Test | `character` | 65.52 | `partial` | 3 | 3/3 | Softened face, smooth hair cap; **right-hip pouch not falsely flagged** | **Fused fingers**, boots, explicit eyelids/mouth | Minor pouch vertical offset claim |
+| Scout Head Test | `character` | 41.21 | `well_defined` | 3 | 3/3 | **Floating hair specks (`0.95`)**, slightly smoothed lips/beard; **ranked > Scout Human** | Remaining eye asymmetry/softness | High-conf (`0.90`) **"receding high forehead / missing front locks"** (locks are present) |
+
+- **Verdict**: Not recommended for production QA (missed key defects and hallucinated high-confidence geometry flaws under tight VRAM/RAM margins). Also identified two rendering-pipeline improvements to apply before evaluating `Qwen3-VL-8B-Instruct-GGUF`: lower clay render exposure (avoid blown-out white highlights) and composite RGBA transparent PNGs onto neutral gray instead of letting `llama.cpp` composite alpha onto black.
 
 ### Selective Runs
 

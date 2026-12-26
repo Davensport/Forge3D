@@ -17,7 +17,8 @@ from forge3d.inspection.renderer import InspectionRenderResult
 from forge3d.models.catalog import get_model_catalog, get_model_entry
 from forge3d.models.downloader import validate_gguf_header
 from forge3d.vision.backends.base import VisionBackendAdapter, VisionMalformedOutputError
-from forge3d.vision.backends.llamacpp_backend import build_multimodal_messages
+from forge3d.vision.backends.external_openai_backend import ExternalOpenAIVisionBackend
+from forge3d.vision.backends.llamacpp_backend import LlamaCppVisionBackend, build_multimodal_messages
 from forge3d.vision.inspector import VisionInspector, parse_vision_json_response
 from forge3d.vision.prompts import CATEGORY_CHECKLISTS, SYSTEM_PROMPT, build_inspection_user_prompt
 
@@ -214,4 +215,62 @@ def test_gguf_header_validation_and_catalog(tmp_path: Path) -> None:
     assert roles["qwen3-vl-8b-gguf-q8"] == "vision"
     assert roles["qwen3-vl-8b-gguf-q4km"] == "vision"
     assert roles["qwen3-vl-4b-gguf-q8"] == "vision"
+    assert roles["qwen4-35b-a3b-local-mmproj"] == "vision"
     assert roles["llamacpp-win-cuda12"] == "runtime"
+
+
+def test_parse_vision_json_strips_think_blocks() -> None:
+    raw = (
+        "<think>Let me carefully compare left and right views.</think>\n"
+        '{"summary":"Clean geometry","facial_or_primary_completeness":"well_defined","findings":[],"regions_of_interest":[]}'
+    )
+    parsed = parse_vision_json_response(raw)
+    assert parsed.summary == "Clean geometry"
+    assert parsed.facial_or_primary_completeness == "well_defined"
+
+    with pytest.raises(VisionMalformedOutputError):
+        parse_vision_json_response("<think>Only thoughts, no JSON</think>")
+
+
+def test_qwen4_catalog_dual_path_installed_check(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    ext_file = tmp_path / "external_model.gguf"
+    mmproj_dir = models_dir / "AtomicChat" / "Qwen4-35B-A3B-Uncensored-GGUF"
+    mmproj_dir.mkdir(parents=True)
+    mmproj_file = mmproj_dir / "mmproj-Qwen4-35B-A3B-F16.gguf"
+    mmproj_file.write_bytes(b"GGUF" + b"\x00" * 32)
+
+    entry = get_model_entry("qwen4-35b-a3b-local-mmproj", models_dir=models_dir)
+    assert entry is not None
+    assert entry.files[0].sha256 == "2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855"
+    # Note: if host D:\models\ file is present, check helper behavior directly with patched path
+    ext_file.write_bytes(b"GGUF" + b"\x00" * 32)
+    assert entry.external_checkpoint_path.endswith("AD-IQ2_XS-00001-of-00002.gguf")
+    assert "--lazy-mode" in entry.extra_launch_args
+    assert "--reasoning" in entry.extra_launch_args
+
+
+def test_external_openai_backend_loopback_only_and_non_destructive() -> None:
+    with pytest.raises(ValueError, match="non-loopback"):
+        ExternalOpenAIVisionBackend(endpoint="https://api.openai.com/v1")
+
+    backend = ExternalOpenAIVisionBackend(endpoint="http://127.0.0.1:8081/v1", model_name="local/qwen4")
+    assert backend.backend_id == "external_openai_local"
+    assert backend.emergency_stop() == 0
+    assert backend.unload_model()["externally_managed"] is True
+
+
+def test_llamacpp_payload_defaults_temperature_and_presence_penalty(tmp_path: Path) -> None:
+    img = tmp_path / "a.png"
+    Image.new("RGB", (16, 16), (128, 128, 128)).save(img)
+    backend = LlamaCppVisionBackend()
+    payload = backend.build_chat_payload(
+        [("Ref FRONT", img)],
+        "sys",
+        "usr",
+        temperature=0.1,
+        presence_penalty=0.0,
+    )
+    assert payload["temperature"] == 0.1
+    assert payload["presence_penalty"] == 0.0
+    assert payload["stream"] is False
