@@ -24,8 +24,23 @@ from forge3d.viewport.mesh_loader import LoadedModel, SubMeshData, load_model_fi
 
 logger = logging.getLogger(__name__)
 
-ShadingMode = Literal["solid", "material", "wireframe"]
+ShadingMode = Literal["solid", "clay", "material", "wireframe"]
+LightingPreset = Literal[
+    "neutral_studio",
+    "sculpt_inspection",
+    "soft_studio",
+    "high_contrast",
+    "original_material",
+]
 CompareMode = Literal["none", "ghost", "split"]
+
+LIGHTING_PRESET_IDS: dict[str, int] = {
+    "neutral_studio": 0,
+    "sculpt_inspection": 1,
+    "soft_studio": 2,
+    "high_contrast": 3,
+    "original_material": 4,
+}
 
 _LINE_VERT_SRC = """#version 330 core
 layout(location = 0) in vec3 a_pos;
@@ -43,10 +58,11 @@ void main() {
 
 _LINE_FRAG_SRC = """#version 330 core
 in vec4 v_color;
+uniform float u_opacity;
 out vec4 frag_color;
 
 void main() {
-    frag_color = v_color;
+    frag_color = vec4(v_color.rgb, v_color.a * u_opacity);
 }
 """
 
@@ -74,7 +90,9 @@ uniform vec3 u_cam_pos;
 uniform vec4 u_base_color;
 uniform float u_metallic;
 uniform float u_roughness;
-uniform int u_mode; // 0 = solid clay, 1 = material preview, 2 = flat wireframe/ghost
+uniform int u_mode; // 0 = solid/clay, 1 = material preview, 2 = flat wireframe/ghost
+uniform int u_lighting_preset; // 0=neutral_studio, 1=sculpt_inspection, 2=soft_studio, 3=high_contrast, 4=original_material
+uniform float u_exposure;
 
 out vec4 frag_color;
 
@@ -91,45 +109,105 @@ void main() {
     }
     vec3 V = normalize(u_cam_pos - v_world_pos);
 
-    vec3 base_rgb = (u_mode == 0) ? vec3(0.68, 0.71, 0.74) : u_base_color.rgb;
-    float alpha = (u_mode == 0) ? 1.0 : u_base_color.a;
-    float metallic = (u_mode == 0) ? 0.05 : clamp(u_metallic, 0.0, 1.0);
-    float roughness = (u_mode == 0) ? 0.55 : clamp(u_roughness, 0.05, 1.0);
+    bool is_clay = (u_mode == 0) || (u_lighting_preset == 1);
+    vec3 base_rgb = is_clay
+        ? (u_lighting_preset == 1 ? vec3(0.76, 0.69, 0.63) : vec3(0.72, 0.74, 0.77))
+        : u_base_color.rgb;
+    float alpha = is_clay ? 1.0 : u_base_color.a;
+    float metallic = is_clay ? 0.02 : clamp(u_metallic, 0.0, 1.0);
+    float roughness = is_clay
+        ? (u_lighting_preset == 1 ? 0.42 : 0.54)
+        : clamp(u_roughness, 0.05, 1.0);
 
-    // 3-point studio lighting: warm key, cool fill, subtle teal rim
-    vec3 L0 = normalize(vec3(3.0, 4.5, 4.0));
-    vec3 L1 = normalize(vec3(-3.5, 2.0, 1.5));
-    vec3 L2 = normalize(vec3(0.5, 3.0, -4.5));
+    vec3 L0 = normalize(vec3(2.8, 4.2, 4.0));
+    vec3 L1 = normalize(vec3(-3.6, 2.2, 2.0));
+    vec3 L2 = normalize(vec3(0.6, 2.8, -4.4));
 
-    vec3 key_col = vec3(0.95, 0.94, 0.91);
-    vec3 fill_col = vec3(0.32, 0.40, 0.48);
-    vec3 rim_col = vec3(0.28, 0.54, 0.50);
+    vec3 key_col = vec3(1.00, 0.98, 0.95);
+    vec3 fill_col = vec3(0.62, 0.69, 0.78);
+    vec3 rim_col = vec3(0.55, 0.72, 0.74);
+    float k_w = 0.95;
+    float f_w = 0.58;
+    float r_w = 0.46;
+    float hemi_sky = 0.36;
+    float hemi_ground = 0.18;
+
+    if (u_lighting_preset == 1) {
+        // Sculpt Inspection: raking warm-neutral relief lighting
+        L0 = normalize(vec3(4.0, 2.4, 2.2));
+        L1 = normalize(vec3(-3.8, -0.8, 2.6));
+        L2 = normalize(vec3(-0.4, 3.8, -3.5));
+        key_col = vec3(1.05, 0.96, 0.88);
+        fill_col = vec3(0.45, 0.50, 0.58);
+        rim_col = vec3(0.75, 0.80, 0.86);
+        k_w = 1.15;
+        f_w = 0.36;
+        r_w = 0.65;
+        hemi_sky = 0.28;
+        hemi_ground = 0.14;
+    } else if (u_lighting_preset == 2) {
+        // Soft Studio: wrap-around even illumination
+        key_col = vec3(0.98, 0.98, 0.97);
+        fill_col = vec3(0.84, 0.87, 0.91);
+        rim_col = vec3(0.70, 0.76, 0.82);
+        k_w = 0.72;
+        f_w = 0.68;
+        r_w = 0.48;
+        hemi_sky = 0.52;
+        hemi_ground = 0.34;
+    } else if (u_lighting_preset == 3) {
+        // High Contrast: dramatic form inspection
+        key_col = vec3(1.12, 1.08, 1.02);
+        fill_col = vec3(0.24, 0.30, 0.38);
+        rim_col = vec3(0.72, 0.88, 0.92);
+        k_w = 1.35;
+        f_w = 0.22;
+        r_w = 0.78;
+        hemi_sky = 0.16;
+        hemi_ground = 0.06;
+    } else if (u_lighting_preset == 4) {
+        // Original Material: balanced studio PBR illumination
+        k_w = 1.02;
+        f_w = 0.62;
+        r_w = 0.48;
+        hemi_sky = 0.42;
+        hemi_ground = 0.22;
+    }
+
+    float hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 ambient = base_rgb * mix(hemi_ground, hemi_sky, hemi_t);
 
     float ndl0 = max(dot(N, L0), 0.0);
     float ndl1 = max(dot(N, L1), 0.0);
     float ndl2 = max(dot(N, L2), 0.0);
 
-    vec3 ambient = base_rgb * 0.24;
-    vec3 diffuse = base_rgb * (1.0 - metallic * 0.72) * (key_col * ndl0 * 0.85 + fill_col * ndl1 * 0.55 + rim_col * ndl2 * 0.42);
+    // Subtle wrap diffuse in soft/neutral presets so underside & back remain clearly readable
+    float wrap = (u_lighting_preset == 2) ? 0.35 : ((u_lighting_preset == 3) ? 0.0 : 0.15);
+    float w0 = max((dot(N, L0) + wrap) / (1.0 + wrap), 0.0);
+    float w1 = max((dot(N, L1) + wrap) / (1.0 + wrap), 0.0);
+    float w2 = max(ndl2, 0.0);
 
-    float shininess = mix(96.0, 8.0, roughness);
-    vec3 spec_tint = mix(vec3(0.45), base_rgb, metallic);
-    float spec_strength = mix(0.28, 1.05, metallic) * mix(1.0, 0.25, roughness);
+    vec3 diffuse = base_rgb * (1.0 - metallic * 0.65) * (key_col * w0 * k_w + fill_col * w1 * f_w + rim_col * w2 * r_w);
+
+    float shininess = mix(96.0, 10.0, roughness);
+    vec3 spec_tint = mix(vec3(0.42), base_rgb, metallic);
+    float spec_strength = mix(0.28, 1.05, metallic) * mix(1.0, 0.22, roughness);
 
     vec3 H0 = normalize(L0 + V);
     vec3 H1 = normalize(L1 + V);
     vec3 H2 = normalize(L2 + V);
-    float s0 = pow(max(dot(N, H0), 0.0), shininess);
+    float s0 = pow(max(dot(N, H0), 0.0), shininess) * smoothstep(0.0, 0.2, ndl0 + 0.01);
     float s1 = pow(max(dot(N, H1), 0.0), shininess * 0.6);
     float s2 = pow(max(dot(N, H2), 0.0), shininess * 0.8);
-    vec3 specular = spec_tint * spec_strength * (key_col * s0 + fill_col * s1 * 0.35 + rim_col * s2 * 0.55);
+    vec3 specular = spec_tint * spec_strength * (key_col * s0 + fill_col * s1 * 0.32 + rim_col * s2 * 0.50);
 
-    // Subtle Fresnel rim for glass / glossy materials
     float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-    vec3 rim_glow = rim_col * fresnel * (alpha < 0.96 ? 0.55 : 0.14);
+    vec3 rim_glow = rim_col * fresnel * (alpha < 0.96 ? 0.50 : 0.12);
     float out_alpha = (alpha < 0.96) ? clamp(alpha + fresnel * 0.35, 0.18, 0.88) : 1.0;
 
-    vec3 final_rgb = ambient + diffuse + specular + rim_glow;
+    vec3 final_rgb = (ambient + diffuse + specular + rim_glow) * clamp(u_exposure, 0.25, 3.0);
+    // Gentle soft-shoulder highlight rolloff instead of harsh clipping
+    final_rgb = final_rgb / (vec3(1.0) + max(final_rgb - vec3(0.85), vec3(0.0)) * 0.45);
     frag_color = vec4(clamp(final_rgb, 0.0, 1.0), out_alpha);
 }
 """
@@ -151,33 +229,53 @@ class _GpuModel:
     submeshes: list[_GpuSubMesh] = field(default_factory=list)
 
 
-def _build_grid_and_axes_data(extent: float = 1.2, step: float = 0.1) -> np.ndarray:
-    """Build interleaved float32 array [x, y, z, r, g, b, a] for XZ grid + XYZ center axes."""
+def _build_grid_data(extent: float = 1.2, step: float = 0.1) -> np.ndarray:
+    """Build interleaved float32 array [x, y, z, r, g, b, a] for XZ ground grid."""
     verts: list[tuple[float, float, float, float, float, float, float]] = []
     count = int(round(extent / step))
     for i in range(-count, count + 1):
-        if i == 0:
-            continue
         c = i * step
-        alpha = 0.24 if (i % 5 == 0) else 0.10
-        col = (0.45, 0.50, 0.56, alpha)
+        alpha = 0.30 if (i == 0 or i % 5 == 0) else 0.13
+        col = (0.48, 0.53, 0.60, alpha)
         verts.append((c, 0.0, -extent, *col))
         verts.append((c, 0.0, extent, *col))
         verts.append((-extent, 0.0, c, *col))
         verts.append((extent, 0.0, c, *col))
+    return np.asarray(verts, dtype=np.float32)
 
-    # Center X (muted red), Z (muted blue), Y-up (muted emerald)
-    rx = (0.76, 0.30, 0.32, 0.82)
-    rz = (0.30, 0.54, 0.82, 0.82)
-    ry = (0.25, 0.72, 0.56, 0.78)
-    verts.extend([
+
+def _build_axes_data(extent: float = 1.2) -> np.ndarray:
+    """Build interleaved float32 array [x, y, z, r, g, b, a] for XYZ center axes."""
+    rx = (0.80, 0.32, 0.34, 0.88)
+    rz = (0.32, 0.58, 0.88, 0.88)
+    ry = (0.28, 0.78, 0.58, 0.84)
+    verts = [
         (-extent, 0.0005, 0.0, *rx),
         (extent, 0.0005, 0.0, *rx),
         (0.0, 0.0005, -extent, *rz),
         (0.0, 0.0005, extent, *rz),
         (0.0, 0.0, 0.0, *ry),
         (0.0, 0.28, 0.0, *ry),
-    ])
+    ]
+    return np.asarray(verts, dtype=np.float32)
+
+
+def _build_bbox_lines(bmin: list[float], bmax: list[float], color: tuple[float, float, float, float]) -> np.ndarray:
+    x0, y0, z0 = float(bmin[0]), float(bmin[1]), float(bmin[2])
+    x1, y1, z1 = float(bmax[0]), float(bmax[1]), float(bmax[2])
+    corners = [
+        (x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1),
+        (x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1),
+    ]
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    verts: list[tuple[float, float, float, float, float, float, float]] = []
+    for a, b in edges:
+        verts.append((*corners[a], *color))
+        verts.append((*corners[b], *color))
     return np.asarray(verts, dtype=np.float32)
 
 
@@ -242,7 +340,13 @@ class _ViewportOverlayWidget(QWidget):
             else:
                 proj = "Ortho" if vp.camera.orthographic else "Persp"
                 mode_lbl = vp.shading_mode.title()
-                self._draw_hud_pill(painter, 10, 10, f"{vp.camera.view_label}  |  {proj}  |  {mode_lbl}")
+                preset_lbl = vp.lighting_preset.replace("_", " ").title()
+                self._draw_hud_pill(
+                    painter,
+                    10,
+                    10,
+                    f"{vp.camera.view_label}  |  {proj}  |  {mode_lbl}  |  {preset_lbl} ({vp.exposure:.2f}×)",
+                )
                 if vp._ref_label and vp._ref_opacity > 0.01:
                     self._draw_hud_pill(painter, 10, 36, f"Ref: {vp._ref_label} ({int(vp._ref_opacity * 100)}%)")
 
@@ -300,12 +404,23 @@ class GLViewportWidget(QOpenGLWidget):
 
         self.camera = OrbitCamera()
         self.shading_mode: ShadingMode = "material"
+        self.lighting_preset: LightingPreset = "neutral_studio"
+        self.exposure: float = 1.18
+        self.show_grid: bool = True
+        self.show_axes: bool = True
+        self.grid_below_asset: bool = True
+        self.grid_opacity: float = 0.75
         self.compare_mode: CompareMode = "none"
 
         self._model: LoadedModel | None = None
         self._compare_model: LoadedModel | None = None
         self._model_dirty = False
         self._compare_dirty = False
+        self._highlight_bounds: tuple[list[float], list[float]] | None = None
+        self._highlight_dirty = False
+        self._highlight_vao: int = 0
+        self._highlight_vbo: int = 0
+        self._highlight_vertex_count: int = 0
         self._async_req_id = 0
         self._async_cmp_req_id = 0
         self._active_loaders: list[_MeshLoadThread] = []
@@ -320,6 +435,9 @@ class GLViewportWidget(QOpenGLWidget):
         self._grid_vao: int = 0
         self._grid_vbo: int = 0
         self._grid_vertex_count: int = 0
+        self._axes_vao: int = 0
+        self._axes_vbo: int = 0
+        self._axes_vertex_count: int = 0
 
         self._ref_pixmap: QPixmap | None = None
         self._ref_opacity: float = 0.35
@@ -462,6 +580,42 @@ class GLViewportWidget(QOpenGLWidget):
         self.shading_mode = mode
         self.update()
 
+    def set_lighting_preset(self, preset: LightingPreset) -> None:
+        self.lighting_preset = preset
+        self.update()
+
+    def set_exposure(self, exposure: float) -> None:
+        self.exposure = max(0.3, min(2.8, float(exposure)))
+        self.update()
+
+    def set_grid_options(
+        self,
+        *,
+        show_grid: bool | None = None,
+        show_axes: bool | None = None,
+        grid_below_asset: bool | None = None,
+        grid_opacity: float | None = None,
+    ) -> None:
+        if show_grid is not None:
+            self.show_grid = bool(show_grid)
+        if show_axes is not None:
+            self.show_axes = bool(show_axes)
+        if grid_below_asset is not None:
+            self.grid_below_asset = bool(grid_below_asset)
+        if grid_opacity is not None:
+            self.grid_opacity = max(0.0, min(1.0, float(grid_opacity)))
+        self.update()
+
+    def set_highlight_bounds(self, bounds: tuple[list[float], list[float]] | None) -> None:
+        self._highlight_bounds = bounds
+        self._highlight_dirty = True
+        self.update()
+
+    def focus_bounds(self, bmin: list[float], bmax: list[float]) -> None:
+        self.camera.frame_bounds(bmin, bmax)
+        self.set_highlight_bounds((list(bmin), list(bmax)))
+        self.update()
+
     def set_orthographic(self, ortho: bool) -> None:
         self.camera.orthographic = ortho
         self.update()
@@ -574,6 +728,18 @@ class GLViewportWidget(QOpenGLWidget):
             if self._grid_vao:
                 GL.glDeleteVertexArrays(1, [self._grid_vao])
                 self._grid_vao = 0
+            if self._axes_vbo:
+                GL.glDeleteBuffers(1, [self._axes_vbo])
+                self._axes_vbo = 0
+            if self._axes_vao:
+                GL.glDeleteVertexArrays(1, [self._axes_vao])
+                self._axes_vao = 0
+            if self._highlight_vbo:
+                GL.glDeleteBuffers(1, [self._highlight_vbo])
+                self._highlight_vbo = 0
+            if self._highlight_vao:
+                GL.glDeleteVertexArrays(1, [self._highlight_vao])
+                self._highlight_vao = 0
             self._line_prog = None
             self._mesh_prog = None
             self._gl_ready = False
@@ -597,22 +763,25 @@ class GLViewportWidget(QOpenGLWidget):
         self._line_prog = _compile_program(_LINE_VERT_SRC, _LINE_FRAG_SRC, "GridLineShader")
         self._mesh_prog = _compile_program(_MESH_VERT_SRC, _MESH_FRAG_SRC, "StudioMeshShader")
 
-        # Build static studio ground grid + XYZ axes VAO/VBO
-        grid_data = _build_grid_and_axes_data()
-        self._grid_vertex_count = int(grid_data.shape[0])
-        self._grid_vao = int(GL.glGenVertexArrays(1))
-        self._grid_vbo = int(GL.glGenBuffers(1))
+        # Build static studio ground grid and axes as separate VAOs/VBOs
         stride = 7 * 4  # 3 pos + 4 color float32
 
-        GL.glBindVertexArray(self._grid_vao)
-        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._grid_vbo)
-        GL.glBufferData(GL.GL_ARRAY_BUFFER, grid_data.nbytes, grid_data, GL.GL_STATIC_DRAW)
-        GL.glEnableVertexAttribArray(0)
-        GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(0))
-        GL.glEnableVertexAttribArray(1)
-        GL.glVertexAttribPointer(1, 4, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(3 * 4))
-        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
-        GL.glBindVertexArray(0)
+        def _make_line_vao(arr: np.ndarray) -> tuple[int, int, int]:
+            vao = int(GL.glGenVertexArrays(1))
+            vbo = int(GL.glGenBuffers(1))
+            GL.glBindVertexArray(vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, arr.nbytes, arr, GL.GL_STATIC_DRAW)
+            GL.glEnableVertexAttribArray(0)
+            GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(0))
+            GL.glEnableVertexAttribArray(1)
+            GL.glVertexAttribPointer(1, 4, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(3 * 4))
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+            GL.glBindVertexArray(0)
+            return vao, vbo, int(arr.shape[0])
+
+        self._grid_vao, self._grid_vbo, self._grid_vertex_count = _make_line_vao(_build_grid_data())
+        self._axes_vao, self._axes_vbo, self._axes_vertex_count = _make_line_vao(_build_axes_data())
 
         self._model_dirty = self._model is not None
         self._compare_dirty = self._compare_model is not None
@@ -625,26 +794,70 @@ class GLViewportWidget(QOpenGLWidget):
         dpr = self.devicePixelRatioF()
         GL.glViewport(0, 0, max(1, int(w * dpr)), max(1, int(h * dpr)))
 
-    def _compute_mvp(self, vw: int, vh: int) -> np.ndarray:
+    def _compute_mvp(self, vw: int, vh: int, model_y_offset: float = 0.0, model_scale: float = 1.0) -> np.ndarray:
         aspect = float(vw) / max(1.0, float(vh))
         proj = self.camera.projection_matrix(aspect)
         view = self.camera.view_matrix()
-        # Column-major for OpenGL GL_FALSE upload (numpy matmul gives row-major; transpose -> column-major)
-        return np.ascontiguousarray((proj @ view).T, dtype=np.float32)
+        if model_y_offset != 0.0 or model_scale != 1.0:
+            model = np.eye(4, dtype=np.float32)
+            model[0, 0] = model_scale
+            model[2, 2] = model_scale
+            model[1, 3] = model_y_offset
+            mat = proj @ view @ model
+        else:
+            mat = proj @ view
+        # Column-major for OpenGL GL_FALSE upload
+        return np.ascontiguousarray(mat.T, dtype=np.float32)
 
-    def _draw_grid_and_axes(self, mvp_col_major: np.ndarray) -> None:
-        if self._line_prog is None or self._grid_vao == 0:
+    def _draw_grid_and_axes(self, vw: int, vh: int) -> None:
+        if self._line_prog is None:
             return
+        if not self.show_grid and not self.show_axes:
+            return
+
+        y_off = 0.0
+        g_scale = 1.0
+        if self._model and not self._model.is_empty:
+            if self.grid_below_asset:
+                y_off = float(self._model.stats.bounds_min[1]) - 0.002
+            dims = self._model.stats.dimensions
+            if len(dims) == 3:
+                g_scale = max(0.5, min(6.0, max(dims[0], dims[2]) * 1.15))
+
+        mvp_grid = self._compute_mvp(vw, vh, model_y_offset=y_off, model_scale=g_scale)
         GL.glEnable(GL.GL_BLEND)
         GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
         GL.glLineWidth(1.0)
         self._line_prog.bind()
         loc_mvp = self._line_prog.uniformLocation("u_mvp")
-        GL.glUniformMatrix4fv(loc_mvp, 1, GL.GL_FALSE, mvp_col_major)
-        GL.glBindVertexArray(self._grid_vao)
-        GL.glDrawArrays(GL.GL_LINES, 0, self._grid_vertex_count)
+        loc_op = self._line_prog.uniformLocation("u_opacity")
+        GL.glUniformMatrix4fv(loc_mvp, 1, GL.GL_FALSE, mvp_grid)
+        if self.show_grid and self._grid_vao:
+            GL.glUniform1f(loc_op, float(self.grid_opacity))
+            GL.glBindVertexArray(self._grid_vao)
+            GL.glDrawArrays(GL.GL_LINES, 0, self._grid_vertex_count)
+        if self.show_axes and self._axes_vao:
+            GL.glUniform1f(loc_op, 1.0)
+            GL.glBindVertexArray(self._axes_vao)
+            GL.glDrawArrays(GL.GL_LINES, 0, self._axes_vertex_count)
         GL.glBindVertexArray(0)
         self._line_prog.release()
+        GL.glDisable(GL.GL_BLEND)
+
+    def _draw_highlight_box(self, mvp_col_major: np.ndarray) -> None:
+        if self._line_prog is None or self._highlight_vao == 0 or self._highlight_vertex_count == 0:
+            return
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glLineWidth(2.0)
+        self._line_prog.bind()
+        GL.glUniformMatrix4fv(self._line_prog.uniformLocation("u_mvp"), 1, GL.GL_FALSE, mvp_col_major)
+        GL.glUniform1f(self._line_prog.uniformLocation("u_opacity"), 1.0)
+        GL.glBindVertexArray(self._highlight_vao)
+        GL.glDrawArrays(GL.GL_LINES, 0, self._highlight_vertex_count)
+        GL.glBindVertexArray(0)
+        self._line_prog.release()
+        GL.glLineWidth(1.0)
         GL.glDisable(GL.GL_BLEND)
 
     def _draw_gpu_model(self, gpu_model: _GpuModel | None, mvp_col_major: np.ndarray, mode: ShadingMode, ghost: bool = False) -> None:
@@ -659,9 +872,13 @@ class GLViewportWidget(QOpenGLWidget):
         loc_met = self._mesh_prog.uniformLocation("u_metallic")
         loc_rgh = self._mesh_prog.uniformLocation("u_roughness")
         loc_mod = self._mesh_prog.uniformLocation("u_mode")
+        loc_preset = self._mesh_prog.uniformLocation("u_lighting_preset")
+        loc_exp = self._mesh_prog.uniformLocation("u_exposure")
 
         GL.glUniformMatrix4fv(loc_mvp, 1, GL.GL_FALSE, mvp_col_major)
         GL.glUniform3f(loc_cam, float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
+        GL.glUniform1i(loc_preset, LIGHTING_PRESET_IDS.get(self.lighting_preset, 0))
+        GL.glUniform1f(loc_exp, float(self.exposure))
 
         if ghost:
             GL.glEnable(GL.GL_BLEND)
@@ -689,7 +906,7 @@ class GLViewportWidget(QOpenGLWidget):
             self._mesh_prog.release()
             return
 
-        shader_mode = 0 if mode == "solid" else 1
+        shader_mode = 0 if mode in ("solid", "clay") else 1
         GL.glUniform1i(loc_mod, shader_mode)
 
         opaque: list[_GpuSubMesh] = []
@@ -744,12 +961,37 @@ class GLViewportWidget(QOpenGLWidget):
                 self._delete_gpu_model(self._gpu_compare)
                 self._gpu_compare = self._upload_model(self._compare_model)
                 self._compare_dirty = False
+        if self._highlight_dirty:
+            if self._highlight_vbo:
+                GL.glDeleteBuffers(1, [self._highlight_vbo])
+                self._highlight_vbo = 0
+            if self._highlight_vao:
+                GL.glDeleteVertexArrays(1, [self._highlight_vao])
+                self._highlight_vao = 0
+            self._highlight_vertex_count = 0
+            if self._highlight_bounds is not None:
+                bmin, bmax = self._highlight_bounds
+                arr = _build_bbox_lines(bmin, bmax, (0.98, 0.72, 0.18, 0.96))
+                stride = 7 * 4
+                self._highlight_vao = int(GL.glGenVertexArrays(1))
+                self._highlight_vbo = int(GL.glGenBuffers(1))
+                GL.glBindVertexArray(self._highlight_vao)
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._highlight_vbo)
+                GL.glBufferData(GL.GL_ARRAY_BUFFER, arr.nbytes, arr, GL.GL_STATIC_DRAW)
+                GL.glEnableVertexAttribArray(0)
+                GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(0))
+                GL.glEnableVertexAttribArray(1)
+                GL.glVertexAttribPointer(1, 4, GL.GL_FLOAT, GL.GL_FALSE, stride, ctypes.c_void_p(3 * 4))
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+                GL.glBindVertexArray(0)
+                self._highlight_vertex_count = int(arr.shape[0])
+            self._highlight_dirty = False
 
         dpr = self.devicePixelRatioF()
         pw = max(1, int(self.width() * dpr))
         ph = max(1, int(self.height() * dpr))
 
-        GL.glClearColor(0.082, 0.090, 0.102, 1.0)
+        GL.glClearColor(0.088, 0.098, 0.112, 1.0)
         GL.glEnable(GL.GL_DEPTH_TEST)
         GL.glDepthFunc(GL.GL_LEQUAL)
         GL.glDepthMask(GL.GL_TRUE)
@@ -764,23 +1006,25 @@ class GLViewportWidget(QOpenGLWidget):
             GL.glScissor(0, 0, half_w, ph)
             GL.glViewport(0, 0, half_w, ph)
             mvp_l = self._compute_mvp(half_w, ph)
-            self._draw_grid_and_axes(mvp_l)
+            self._draw_grid_and_axes(half_w, ph)
             self._draw_gpu_model(self._gpu_compare, mvp_l, self.shading_mode)
 
             # Right half: After (current)
             GL.glScissor(half_w, 0, pw - half_w, ph)
             GL.glViewport(half_w, 0, pw - half_w, ph)
             mvp_r = self._compute_mvp(pw - half_w, ph)
-            self._draw_grid_and_axes(mvp_r)
+            self._draw_grid_and_axes(pw - half_w, ph)
             self._draw_gpu_model(self._gpu_model, mvp_r, self.shading_mode)
             GL.glDisable(GL.GL_SCISSOR_TEST)
         else:
             GL.glViewport(0, 0, pw, ph)
             mvp = self._compute_mvp(pw, ph)
-            self._draw_grid_and_axes(mvp)
+            self._draw_grid_and_axes(pw, ph)
             self._draw_gpu_model(self._gpu_model, mvp, self.shading_mode)
             if self.compare_mode == "ghost" and self._gpu_compare is not None:
                 self._draw_gpu_model(self._gpu_compare, mvp, self.shading_mode, ghost=True)
+            if self._highlight_vertex_count > 0:
+                self._draw_highlight_box(mvp)
 
         # Clean GL state (no QPainter inside Core Profile paintGL!)
         GL.glBindVertexArray(0)

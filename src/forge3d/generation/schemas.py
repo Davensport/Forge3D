@@ -140,3 +140,5 @@ class GenerationJobResult(BaseModel):
     used_views: list[str] = Field(default_factory=list)
     retained_views: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    elapsed_seconds: float = 0.0
+    peak_vram_mb: float = 0.0

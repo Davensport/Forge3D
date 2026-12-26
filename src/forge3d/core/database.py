@@ -87,10 +87,25 @@ CREATE TABLE IF NOT EXISTS generations (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS inspections (
+    id TEXT PRIMARY KEY,
+    mesh_path TEXT NOT NULL,
+    mesh_hash TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'prop',
+    mode TEXT NOT NULL DEFAULT 'full',
+    report_json_path TEXT NOT NULL,
+    finding_count INTEGER NOT NULL DEFAULT 0,
+    critical_count INTEGER NOT NULL DEFAULT 0,
+    vision_status TEXT NOT NULL DEFAULT 'not_run',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ops_created ON operations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chk_created ON checkpoints(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_gen_created ON generations(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_insp_created ON inspections(created_at DESC);
 """
 
 
@@ -306,3 +321,56 @@ class ProjectDatabase:
                 "SELECT * FROM generations ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
         return [GenerationRecord(**dict(r)) for r in rows]
+
+    # --- Phase 3 Inspection Reports ---
+    def upsert_inspection(
+        self,
+        *,
+        report_id: str,
+        mesh_path: str,
+        mesh_hash: str,
+        category: str,
+        mode: str,
+        report_json_path: str,
+        finding_count: int,
+        critical_count: int,
+        vision_status: str,
+        created_at: str,
+        updated_at: str | None = None,
+    ) -> None:
+        upd = updated_at or utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO inspections (
+                    id, mesh_path, mesh_hash, category, mode, report_json_path,
+                    finding_count, critical_count, vision_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    finding_count=excluded.finding_count,
+                    critical_count=excluded.critical_count,
+                    vision_status=excluded.vision_status,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    report_id,
+                    mesh_path,
+                    mesh_hash,
+                    category,
+                    mode,
+                    report_json_path,
+                    finding_count,
+                    critical_count,
+                    vision_status,
+                    created_at,
+                    upd,
+                ),
+            )
+            self._conn.commit()
+
+    def list_inspections(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM inspections ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]

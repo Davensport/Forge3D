@@ -420,6 +420,20 @@ class GenerationPanel(QWidget):
             f"Elapsed: {elapsed:.1f}s  |  VRAM: {vram_mb:.0f} MiB  |  Peak: {peak_vram_mb:.0f} MiB"
         )
 
+    def finish_progress(
+        self,
+        ok: bool,
+        cancelled: bool = False,
+        elapsed: float = 0.0,
+        peak_vram_mb: float = 0.0,
+    ) -> None:
+        """Guarantee indeterminate progress bars reset cleanly when generation finishes/cancels/fails."""
+        self.gen_progress.setRange(0, 100)
+        self.gen_progress.setValue(100 if ok else 0)
+        status_word = "Done" if ok else ("Cancelled" if cancelled else "Failed")
+        peak_txt = f"{peak_vram_mb:.0f} MiB" if peak_vram_mb > 0 else "—"
+        self.telemetry_lbl.setText(f"Total: {elapsed:.1f}s  |  Peak VRAM: {peak_txt}  |  {status_word}")
+
     # --- Internal Slots ---
     def _on_model_changed(self) -> None:
         entry = self.selected_model()

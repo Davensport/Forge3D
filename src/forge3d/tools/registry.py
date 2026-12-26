@@ -36,6 +36,29 @@ class RenderOrthoRefsParams(BaseModel):
     resolution: int = Field(default=1024, ge=256, le=2048)
 
 
+class RenderInspectionSuiteParams(BaseModel):
+    output_dir: str = Field(min_length=1)
+    views: list[str] | None = None
+    passes: list[str] | None = None
+    resolution: int = Field(default=512, ge=512, le=2048)
+    camera_type: str = Field(default="ORTHO", pattern="^(ORTHO|PERSP)$")
+    transparent_bg: bool = True
+    object_names: list[str] | None = None
+
+
+class RenderRegionCloseupParams(BaseModel):
+    output_dir: str = Field(min_length=1)
+    bbox_min: list[float] = Field(min_length=3, max_length=3)
+    bbox_max: list[float] = Field(min_length=3, max_length=3)
+    views: list[str] | None = None
+    passes: list[str] | None = None
+    resolution: int = Field(default=1024, ge=512, le=2048)
+    margin: float = Field(default=1.35, gt=1.0, le=4.0)
+    camera_type: str = Field(default="ORTHO", pattern="^(ORTHO|PERSP)$")
+    transparent_bg: bool = True
+    object_names: list[str] | None = None
+
+
 class ExportMeshParams(BaseModel):
     path: str = Field(min_length=1)
     apply_modifiers: bool = True
@@ -201,6 +224,20 @@ def build_default_tool_registry() -> ToolRegistry:
             category=ToolCategory.INSPECTION,
             description="Render transparent RGBA orthographic front/back/left/right PNG reference images.",
             params_model=RenderOrthoRefsParams,
+        ),
+        ToolDefinition(
+            name="render_inspection_suite",
+            category=ToolCategory.INSPECTION,
+            description="Render standardized 10-angle nondestructive inspection passes (clay, silhouette, depth, normal, AO, wireframe, original material).",
+            phase_target="Phase 3",
+            params_model=RenderInspectionSuiteParams,
+        ),
+        ToolDefinition(
+            name="render_region_closeup",
+            category=ToolCategory.INSPECTION,
+            description="Render high-resolution close-up inspection passes framed tightly on a 3D bounding box.",
+            phase_target="Phase 3",
+            params_model=RenderRegionCloseupParams,
         ),
         ToolDefinition(
             name="export_glb",

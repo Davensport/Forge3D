@@ -195,14 +195,19 @@ class BottomPanel(QFrame):
         eta_txt = f"{eta:.1f}s" if eta is not None else "estimating…"
         self.time_label.setText(f"Elapsed: {elapsed:.1f}s  |  ETA: {eta_txt}")
 
-    def set_job_summary(self, text: str, completed: bool | None = None) -> None:
+    def set_job_summary(self, text: str, completed: bool | None = None, elapsed: float | None = None) -> None:
         self.job_label.setText(text)
         if completed is True:
             self.progress.setRange(0, 100)
             self.progress.setValue(100)
+            el_txt = f"{elapsed:.1f}s" if elapsed is not None else self.time_label.text().split("|")[0].replace("Elapsed:", "").strip()
+            self.time_label.setText(f"Elapsed: {el_txt}  |  Done")
         elif completed is False:
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
+            el_txt = f"{elapsed:.1f}s" if elapsed is not None else self.time_label.text().split("|")[0].replace("Elapsed:", "").strip()
+            state_lbl = "Cancelled" if "cancel" in text.lower() else "Failed"
+            self.time_label.setText(f"Elapsed: {el_txt}  |  {state_lbl}")
 
     def set_operations(self, ops: list[OperationRecord]) -> None:
         self.ops_table.setRowCount(len(ops))

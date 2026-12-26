@@ -67,6 +67,7 @@ from forge3d.ui.widgets.bottom_panel import BottomPanel
 from forge3d.ui.widgets.control_bar import ControlBar
 from forge3d.ui.widgets.left_panel import LeftPanel
 from forge3d.ui.widgets.right_panel import RightPanel
+from forge3d.ui.widgets.studio_preview_dialog import BlenderStudioPreviewDialog
 from forge3d.ui.widgets.viewport_panel import ViewportPanel
 
 logger = logging.getLogger(__name__)
@@ -366,6 +367,7 @@ class MainWindow(QMainWindow):
         self.model_manager_page.unload_model_requested.connect(self._unload_ai_model)
 
         self.viewport_panel.import_model_clicked.connect(self.import_model_dialog)
+        self.viewport_panel.studio_preview_requested.connect(self.open_blender_studio_preview)
         self.viewport_panel.viewport.model_loaded.connect(self.right_panel.update_mesh_stats)
 
         rp = self.right_panel
@@ -603,6 +605,58 @@ class MainWindow(QMainWindow):
             self.open_checkpoint_in_live_blender(
                 CheckpointRecord(label=p.stem, blend_path=str(p))
             )
+
+    def _current_active_mesh_path(self) -> Path | None:
+        vp_model = getattr(self.viewport_panel.viewport, "_model", None)
+        if vp_model is not None and getattr(vp_model, "path", ""):
+            p = Path(vp_model.path)
+            if p.exists():
+                return p
+        if self.project is not None and self.project.metadata.active_model_rel_path:
+            p = self.project.root_dir / self.project.metadata.active_model_rel_path
+            if p.exists():
+                return p
+        return None
+
+    def open_blender_studio_preview(self) -> None:
+        from forge3d.inspection.renderer import render_studio_preview
+
+        mesh_path = self._current_active_mesh_path()
+        if mesh_path is None:
+            QMessageBox.information(self, "No Model Loaded", "Load or generate a 3D model first.")
+            return
+        exe = self.settings.blender_executable
+        if not exe or not Path(exe).exists():
+            QMessageBox.warning(self, "Blender Not Found", "Configure Blender executable in Settings first.")
+            return
+        cache_root = (
+            self.project.root_dir / "renders" / "inspection_cache"
+            if self.project is not None
+            else Path(os.environ.get("TEMP", ".")) / "forge3d_studio_preview"
+        )
+        preset = self.viewport_panel.lighting_combo.currentData()
+        pass_name = "original_material" if preset == "original_material" else "clay"
+
+        def _on_ok(res) -> None:
+            self.statusBar().showMessage(
+                f"Blender studio preview ready ({res.resolution}px, {'cached' if res.cache_hit else f'{res.duration_seconds:.1f}s'}).",
+                5000,
+            )
+            dlg = BlenderStudioPreviewDialog(res, asset_name=mesh_path.name, parent=self)
+            dlg.exec()
+
+        self._run_bg_task(
+            "blender_studio_preview",
+            lambda: render_studio_preview(
+                mesh_path=mesh_path,
+                blender_executable=exe,
+                cache_root=cache_root,
+                resolution=512,
+                pass_name=pass_name,
+            ),
+            on_success=_on_ok,
+            busy_message=f"Rendering Blender EEVEE studio preview for {mesh_path.name}…",
+        )
 
     def _preview_and_go_workspace(self, path_str: str) -> None:
         self._load_asset_path(path_str)
@@ -998,12 +1052,17 @@ class MainWindow(QMainWindow):
         peak_vram_mb: float,
     ) -> None:
         self.right_panel.generation_panel.update_progress(step, total, indeterminate, elapsed, vram_mb, peak_vram_mb)
+        eta: float | None = None
+        if not indeterminate and total > 0 and 0 < step < total and elapsed > 0.5:
+            eta = (elapsed / step) * (total - step)
+        elif not indeterminate and total > 0 and step >= total:
+            eta = 0.0
         self.bottom_panel.update_job_progress(
             step,
             0 if indeterminate else total,
             self.right_panel.generation_panel.state_lbl.text(),
             elapsed,
-            None,
+            eta,
         )
 
     def _on_gen_candidate_ready(self, cand: CandidateResult) -> None:
@@ -1012,7 +1071,13 @@ class MainWindow(QMainWindow):
 
     def _on_gen_finished(self, result: GenerationJobResult) -> None:
         self.right_panel.generation_panel.set_running(False)
-        self.bottom_panel.set_job_summary(result.message, completed=result.ok)
+        self.right_panel.generation_panel.finish_progress(
+            ok=result.ok,
+            cancelled=result.cancelled,
+            elapsed=result.elapsed_seconds,
+            peak_vram_mb=result.peak_vram_mb,
+        )
+        self.bottom_panel.set_job_summary(result.message, completed=result.ok, elapsed=result.elapsed_seconds)
         self._update_blender_ui_state()
         self._refresh_project_tables()
         self.model_manager_page.refresh()
@@ -1137,6 +1202,8 @@ class MainWindow(QMainWindow):
         killed_ai = self.ai_backend.emergency_stop()
         self._update_blender_ui_state()
         self.right_panel.generation_panel.set_running(False)
+        self.right_panel.generation_panel.finish_progress(ok=False, cancelled=True)
+        self.bottom_panel.set_job_summary("Cancelled by Emergency Stop.", completed=False)
         self.model_manager_page.refresh()
         self.right_panel.generation_panel.refresh_models()
         self.control_bar.set_job_state("cancelled")

@@ -358,6 +358,8 @@ class GenerationJobWorker(QThread):
                     used_views=used_view_names,
                     retained_views=retained_view_names,
                     warnings=job_warnings,
+                    elapsed_seconds=round(elapsed, 3),
+                    peak_vram_mb=round(self._peak_vram_mb, 1),
                 )
             )
 
@@ -381,6 +383,8 @@ class GenerationJobWorker(QThread):
                     candidates=candidates,
                     used_views=used_view_names,
                     retained_views=retained_view_names,
+                    elapsed_seconds=round(elapsed, 3),
+                    peak_vram_mb=round(self._peak_vram_mb, 1),
                 )
             )
 
@@ -408,6 +412,8 @@ class GenerationJobWorker(QThread):
                     candidates=candidates,
                     used_views=used_view_names,
                     retained_views=retained_view_names,
+                    elapsed_seconds=round(elapsed, 3),
+                    peak_vram_mb=round(self._peak_vram_mb, 1),
                 )
             )
 
@@ -432,6 +438,8 @@ class GenerationJobWorker(QThread):
                     candidates=candidates,
                     used_views=used_view_names,
                     retained_views=retained_view_names,
+                    elapsed_seconds=round(elapsed, 3),
+                    peak_vram_mb=round(self._peak_vram_mb, 1),
                 )
             )
 

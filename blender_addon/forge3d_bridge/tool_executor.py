@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import asymmetric_test_asset, geometry_ops, potion_bottle
+from . import asymmetric_test_asset, geometry_ops, inspection_render, potion_bottle
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -54,6 +54,27 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "render_orthographic_references": lambda p: asymmetric_test_asset.render_orthographic_references(
         p["output_dir"],
         int(p.get("resolution", 1024)),
+    ),
+    "render_inspection_suite": lambda p: inspection_render.render_inspection_suite(
+        p["output_dir"],
+        p.get("views"),
+        p.get("passes"),
+        int(p.get("resolution", 512)),
+        str(p.get("camera_type", "ORTHO")),
+        bool(p.get("transparent_bg", True)),
+        p.get("object_names"),
+    ),
+    "render_region_closeup": lambda p: inspection_render.render_region_closeup(
+        p["output_dir"],
+        p["bbox_min"],
+        p["bbox_max"],
+        p.get("views"),
+        p.get("passes"),
+        int(p.get("resolution", 1024)),
+        float(p.get("margin", 1.35)),
+        str(p.get("camera_type", "ORTHO")),
+        bool(p.get("transparent_bg", True)),
+        p.get("object_names"),
     ),
     "export_glb": lambda p: geometry_ops.export_glb(p["path"], p.get("apply_modifiers", True)),
     "export_blend": lambda p: geometry_ops.export_blend(p["path"]),

@@ -25,6 +25,7 @@ from forge3d.config.settings import AppSettings
 from forge3d.core.models import MeshStats
 from forge3d.project.manager import ProjectManager
 from forge3d.ui.widgets.generation_panel import GenerationPanel
+from forge3d.ui.widgets.inspection_panel import InspectionPanel
 
 
 class RightPanel(QFrame):
@@ -49,10 +50,16 @@ class RightPanel(QFrame):
         root.setContentsMargins(6, 6, 6, 6)
         self.tabs = QTabWidget()
         self.generation_panel = GenerationPanel(self.settings)
+        self.inspection_panel = InspectionPanel()
+        self.inspection_panel.inspect_blender_clicked.connect(self.inspect_blender_clicked.emit)
         self.tabs.addTab(self.generation_panel, "Generate")
         self.tabs.addTab(self._build_workflow_tab(), "Blender")
-        self.tabs.addTab(self._build_inspection_tab(), "Inspect")
+        self.tabs.addTab(self.inspection_panel, "Inspect")
         self.tabs.addTab(self._build_assistant_tab(), "Agent")
+        # Legacy attribute aliases for backwards compatibility
+        self._stat_labels = self.inspection_panel._stat_labels
+        self.mat_list = self.inspection_panel.mat_list
+        self.inspect_btn = self.inspection_panel.inspect_btn
         root.addWidget(self.tabs)
 
     def _build_workflow_tab(self) -> QWidget:
@@ -212,6 +219,7 @@ class RightPanel(QFrame):
     def set_project(self, project: ProjectManager | None) -> None:
         self._project = project
         self.generation_panel.set_project(project)
+        self.inspection_panel.set_project(project)
         if project is not None:
             self.instructions_edit.setPlainText(project.metadata.agent_instructions)
         else:
@@ -234,22 +242,7 @@ class RightPanel(QFrame):
                 item.setForeground(Qt.GlobalColor.green)
 
     def update_mesh_stats(self, stats: MeshStats) -> None:
-        self._stat_labels["source"].setText(stats.source)
-        self._stat_labels["objects"].setText(str(stats.object_count))
-        self._stat_labels["vertices"].setText(f"{stats.vertex_count:,}")
-        self._stat_labels["edges"].setText(f"{stats.edge_count:,}")
-        self._stat_labels["faces"].setText(f"{stats.face_count:,}")
-        self._stat_labels["triangles"].setText(f"{stats.triangle_count:,}")
-        self._stat_labels["materials"].setText(str(len(stats.material_names)))
-        self._stat_labels["non_manifold"].setText(str(stats.non_manifold_edges))
-        self._stat_labels["components"].setText(str(stats.disconnected_components))
-        self._stat_labels["degenerate"].setText(str(stats.degenerate_faces))
-        d = stats.dimensions
-        if len(d) == 3:
-            self._stat_labels["dimensions"].setText(f"{d[0]:.3f} × {d[1]:.3f} × {d[2]:.3f} m")
-        self.mat_list.clear()
-        for name in stats.material_names:
-            self.mat_list.addItem(QListWidgetItem(name))
+        self.inspection_panel.update_mesh_stats(stats)
 
     def _on_save_instructions(self) -> None:
         txt = self.instructions_edit.toPlainText().strip()

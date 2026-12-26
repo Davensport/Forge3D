@@ -1,8 +1,11 @@
 # Python
 .venv/
 .venv-ai/
+.venv-vision/
 venv/
 venv-ai/
+venv-vision/
+llama_cpp_bin/
 __pycache__/
 *.py[cod]
 *$py.class

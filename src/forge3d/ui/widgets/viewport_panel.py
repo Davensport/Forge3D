@@ -7,14 +7,18 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSlider,
+    QToolButton,
     QVBoxLayout,
+    QWidgetAction,
 )
 
 from forge3d.core.models import CheckpointRecord
@@ -36,6 +40,7 @@ class ViewportPanel(QFrame):
     """Center workspace hosting the OpenGL 3.3 Core viewport and responsive unclipped toolbar."""
 
     import_model_clicked = Signal()
+    studio_preview_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -52,8 +57,9 @@ class ViewportPanel(QFrame):
 
         self._shading_group = QButtonGroup(self)
         for mode_id, lbl, tip in (
-            ("solid", "Solid", "Neutral clay solid shading"),
-            ("material", "Material", "Material preview with 3-point studio lighting & glass translucency"),
+            ("solid", "Solid", "Neutral solid shading"),
+            ("clay", "Clay", "Neutral studio clay inspection shader"),
+            ("material", "Material", "Material preview with studio lighting & glass translucency"),
             ("wireframe", "Wire", "Wireframe edge topology overlay"),
         ):
             b = QPushButton(lbl)
@@ -111,6 +117,13 @@ class ViewportPanel(QFrame):
         bar1.addWidget(frame_btn)
 
         bar1.addStretch(1)
+        self.studio_preview_btn = QPushButton("Blender Preview")
+        self.studio_preview_btn.setObjectName("toolbarBtn")
+        self.studio_preview_btn.setToolTip("Render an on-demand Blender 5.2 EEVEE studio preview (separate from OpenGL viewport)")
+        self.studio_preview_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.studio_preview_btn.clicked.connect(self.studio_preview_requested.emit)
+        bar1.addWidget(self.studio_preview_btn)
+
         import_btn = QPushButton("Import")
         import_btn.setObjectName("toolbarBtn")
         import_btn.setIcon(make_icon("import"))
@@ -174,6 +187,98 @@ class ViewportPanel(QFrame):
         bar2.addStretch(0)
         root.addLayout(bar2)
 
+        # Row 3: Viewport Lighting Preset, Exposure & Grid Options
+        bar3 = QHBoxLayout()
+        bar3.setSpacing(6)
+        light_lbl = QLabel("Light:")
+        light_lbl.setObjectName("secondary")
+        bar3.addWidget(light_lbl)
+
+        self.lighting_combo = QComboBox()
+        self.lighting_combo.setMinimumWidth(120)
+        self.lighting_combo.setMaximumWidth(165)
+        self.lighting_combo.setToolTip("Viewport studio lighting preset")
+        for pid, plbl in (
+            ("neutral_studio", "Neutral Studio"),
+            ("sculpt_inspection", "Sculpt Inspection"),
+            ("soft_studio", "Soft Studio"),
+            ("high_contrast", "High Contrast"),
+            ("original_material", "Original Material"),
+        ):
+            self.lighting_combo.addItem(plbl, pid)
+        self.lighting_combo.currentIndexChanged.connect(self._on_lighting_changed)
+        bar3.addWidget(self.lighting_combo)
+
+        exp_lbl = QLabel("Exp:")
+        exp_lbl.setObjectName("secondary")
+        bar3.addWidget(exp_lbl)
+        self.exposure_slider = QSlider(Qt.Orientation.Horizontal)
+        self.exposure_slider.setRange(40, 240)
+        self.exposure_slider.setValue(118)
+        self.exposure_slider.setMinimumWidth(60)
+        self.exposure_slider.setMaximumWidth(100)
+        self.exposure_slider.setToolTip("Adjust viewport lighting exposure")
+        self.exposure_slider.valueChanged.connect(self._on_exposure_changed)
+        bar3.addWidget(self.exposure_slider)
+        self.exposure_val_lbl = QLabel("1.18×")
+        self.exposure_val_lbl.setObjectName("muted")
+        self.exposure_val_lbl.setMinimumWidth(36)
+        bar3.addWidget(self.exposure_val_lbl)
+
+        bar3.addWidget(_make_separator())
+
+        self.grid_btn = QToolButton()
+        self.grid_btn.setText("Grid")
+        self.grid_btn.setObjectName("toolbarBtn")
+        self.grid_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.grid_btn.setCheckable(True)
+        self.grid_btn.setChecked(True)
+        self.grid_btn.setToolTip("Toggle viewport ground grid (dropdown for axes, below-asset & opacity)")
+        self.grid_btn.toggled.connect(lambda c: self.viewport.set_grid_options(show_grid=c))
+
+        grid_menu = QMenu(self.grid_btn)
+        self.act_show_axes = grid_menu.addAction("Show Center Axes")
+        self.act_show_axes.setCheckable(True)
+        self.act_show_axes.setChecked(True)
+        self.act_show_axes.toggled.connect(lambda c: self.viewport.set_grid_options(show_axes=c))
+
+        self.act_grid_below = grid_menu.addAction("Place Grid Below Asset")
+        self.act_grid_below.setCheckable(True)
+        self.act_grid_below.setChecked(True)
+        self.act_grid_below.toggled.connect(lambda c: self.viewport.set_grid_options(grid_below_asset=c))
+
+        op_widget = QFrame()
+        op_l = QHBoxLayout(op_widget)
+        op_l.setContentsMargins(10, 4, 10, 4)
+        op_l.addWidget(QLabel("Opacity:"))
+        self.grid_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.grid_opacity_slider.setRange(0, 100)
+        self.grid_opacity_slider.setValue(75)
+        self.grid_opacity_slider.setMinimumWidth(90)
+        self.grid_opacity_slider.valueChanged.connect(lambda v: self.viewport.set_grid_options(grid_opacity=v / 100.0))
+        op_l.addWidget(self.grid_opacity_slider)
+        op_action = QWidgetAction(grid_menu)
+        op_action.setDefaultWidget(op_widget)
+        grid_menu.addAction(op_action)
+        self.grid_btn.setMenu(grid_menu)
+        bar3.addWidget(self.grid_btn)
+
+        self.axes_chk = QCheckBox("Axes")
+        self.axes_chk.setChecked(True)
+        self.axes_chk.toggled.connect(self.act_show_axes.setChecked)
+        self.act_show_axes.toggled.connect(self.axes_chk.setChecked)
+        bar3.addWidget(self.axes_chk)
+
+        self.grid_below_chk = QCheckBox("Grid Below")
+        self.grid_below_chk.setChecked(True)
+        self.grid_below_chk.setToolTip("Visually offset grid beneath model bounding box without altering model coordinates")
+        self.grid_below_chk.toggled.connect(self.act_grid_below.setChecked)
+        self.act_grid_below.toggled.connect(self.grid_below_chk.setChecked)
+        bar3.addWidget(self.grid_below_chk)
+
+        bar3.addStretch(1)
+        root.addLayout(bar3)
+
         # Modern OpenGL 3.3 Core viewport
         self.viewport = GLViewportWidget()
         root.addWidget(self.viewport, 1)
@@ -189,6 +294,15 @@ class ViewportPanel(QFrame):
     def _on_opacity_changed(self, val: int) -> None:
         self.ref_opacity_lbl.setText(f"{val}%")
         self.viewport.set_reference_opacity(val / 100.0)
+
+    def _on_lighting_changed(self) -> None:
+        preset = str(self.lighting_combo.currentData() or "neutral_studio")
+        self.viewport.set_lighting_preset(preset)  # type: ignore[arg-type]
+
+    def _on_exposure_changed(self, val: int) -> None:
+        exp = val / 100.0
+        self.exposure_val_lbl.setText(f"{exp:.2f}×")
+        self.viewport.set_exposure(exp)
 
     def set_project(self, project: ProjectManager | None) -> None:
         self._project = project
