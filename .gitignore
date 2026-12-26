@@ -1,0 +1,51 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Forge3D runtime & logs
+logs/
+*.log
+*.jsonl
+settings.json
+*.bak
+*.tmp
+ipc_port*.json
+
+# 3D assets & generated artifacts
+*.blend
+*.blend1
+*.blend2
+*.glb
+*.gltf
+*.bin
+*.obj
+*.mtl
+*.fbx
+*.stl
+
+# AI model weights
+models/
+weights/
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.onnx
+*.gguf
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

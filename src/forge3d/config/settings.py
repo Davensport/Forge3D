@@ -1,0 +1,87 @@
+"""Persistent application settings using Pydantic v2 with atomic writes."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
+
+
+def get_app_data_dir() -> Path:
+    """Return the Forge3D configuration/log directory (overridable for tests)."""
+    override = os.environ.get("FORGE3D_CONFIG_DIR")
+    if override:
+        base = Path(override)
+    else:
+        appdata = os.environ.get("APPDATA")
+        base = (Path(appdata) / "Forge3D") if appdata else (Path.home() / ".forge3d")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_settings_path() -> Path:
+    return get_app_data_dir() / "settings.json"
+
+
+def atomic_write_text(target: Path, content: str, keep_backup: bool = True) -> None:
+    """Write text atomically to target path via temp file + fsync + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    if keep_backup and target.exists():
+        bak_path = target.with_suffix(target.suffix + ".bak")
+        try:
+            os.replace(target, bak_path)
+        except OSError:
+            pass
+    os.replace(tmp_path, target)
+
+
+class AppSettings(BaseModel):
+    """User-configurable desktop application settings."""
+
+    default_projects_dir: str = Field(default=r"H:\Forge3D\Projects")
+    default_export_dir: str = Field(default=r"H:\Blender Assets")
+    models_dir: str = Field(default=r"H:\Forge3D\Models")
+    blender_executable: str = Field(default="")
+    checkpoint_retention_count: int = Field(default=20, ge=2, le=200)
+    preferred_blender_mode: Literal["live", "background"] = Field(default="background")
+    gpu_vram_budget_mb: int = Field(default=14500, ge=2048, le=131072)
+    auto_checkpoint_steps: bool = Field(default=True)
+    window_geometry_b64: str = Field(default="")
+    window_state_b64: str = Field(default="")
+    recent_projects: list[str] = Field(default_factory=list)
+
+    def add_recent_project(self, project_dir: str, limit: int = 12) -> None:
+        norm = str(Path(project_dir).resolve())
+        existing = [p for p in self.recent_projects if str(Path(p).resolve()) != norm]
+        self.recent_projects = [norm, *existing][:limit]
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "AppSettings":
+        target = path or get_settings_path()
+        candidates = [target, target.with_suffix(target.suffix + ".bak")]
+        for candidate in candidates:
+            if not candidate.exists():
+                continue
+            try:
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                return cls.model_validate(raw)
+            except Exception as exc:
+                logger.warning("Failed to load settings from %s: %s", candidate, exc)
+        return cls()
+
+    def save(self, path: Path | None = None) -> Path:
+        target = path or get_settings_path()
+        payload = json.dumps(self.model_dump(mode="json"), indent=2)
+        atomic_write_text(target, payload, keep_backup=True)
+        return target

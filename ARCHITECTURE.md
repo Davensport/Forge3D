@@ -1,0 +1,123 @@
+# Forge3D Architecture
+
+## 1. Design Principles
+
+1. **Three-Environment Isolation**:
+   - **Desktop Orchestrator (`d:\Forge3D\.venv`, Python 3.13)**: PySide6 UI, PyOpenGL viewport, OpenCV/Pillow image processing, Trimesh inspection, SQLite metadata, Pydantic validation, Blender process orchestration.
+   - **Blender Runtime (Blender 5.2.3 LTS bundled Python 3.13.13)**: Runs `blender_addon/forge3d_bridge/` using strictly stdlib + `bpy`/`bmesh`/`mathutils`. Zero third-party pip dependencies required inside Blender.
+   - **AI Inference Environment (Phase 2+)**: Separate Python venv, ComfyUI Windows Portable, or WSL2 worker process communicating over local IPC so PyTorch/CUDA/custom rasterizers never conflict with the UI or Blender.
+2. **Local-Only Security Boundary**:
+   - IPC binds strictly to `127.0.0.1` on an ephemeral OS-assigned port (`port=0`).
+   - Every launch generates a fresh 256-bit cryptographically random session token (`secrets.token_hex(32)`) passed via environment variable `FORGE3D_IPC_TOKEN` and verified using constant-time `hmac.compare_digest`.
+   - No arbitrary `eval`/`exec` or shell execution is exposed to IPC clients or future AI model outputs. All requests dispatch through a strict allowlisted `ToolRegistry` with Pydantic parameter validation.
+3. **Responsive UI & Main-Thread Safety**:
+   - Long-running operations run inside worker threads (`QThread`) or separate subprocesses (Blender, future AI workers).
+   - Blender `bpy` calls execute strictly on Blender's main thread:
+     - **Live GUI Mode**: A persistent `bpy.app.timers` callback drains the thread-safe request queue every 50 ms without freezing Blender's viewport. A `@bpy.app.handlers.persistent` `load_post` handler re-registers the timer after `wm.open_mainfile` checkpoint restores.
+     - **Background Headless Mode**: `run_background_loop()` drains the queue directly on Blender's main thread until shutdown.
+4. **Data Integrity & Crash Recovery**:
+   - Project metadata saves are atomic (write temp file → `flush()` + `fsync()` → `os.replace()` while retaining `project.json.bak`).
+   - Project history lives in a per-project SQLite database (`project.db`, WAL mode).
+   - Exports never silently overwrite existing user files (versioned filenames are generated when a collision exists, protecting `H:\Blender Assets`).
+   - Emergency Stop tracks **only** Forge3D-spawned PIDs via `psutil.Process` and terminates only that process tree—never unrelated user Blender sessions.
+
+## 2. High-Level Component Diagram
+
+```text
++-------------------------------------------------------------------+
+| Forge3D Desktop App (PySide6 + PyOpenGL, Python 3.13 .venv)       |
+|                                                                   |
+|  UI Shell (MainWindow, Left/Right/Bottom Panels, Nav Pages)       |
+|    |-- ControlBar (Pause/Resume/Stop/E-Stop/Checkpoint/Mode)      |
+|    |-- GLViewportWidget (Solid/Material/Wire, Compare, RefOver)   |
+|    |-- HardwareMonitor (QThread: nvidia-smi + psutil)             |
+|    +-- ProgressiveJobWorker (QThread: step-by-step execution)     |
+|                                                                   |
+|  Core Services                                                    |
+|    |-- AppSettings (%APPDATA%\Forge3D\settings.json)              |
+|    |-- ProjectManager (atomic JSON + SQLite project.db)           |
+|    |-- ReferenceProcessor (OpenCV/Pillow, 9 canonical slots)      |
+|    |-- ToolRegistry (Pydantic-validated allowlisted tool schemas) |
+|    |-- ModelCatalog (Phase 2 local backend metadata registry)     |
+|    +-- BlenderBridge (ProcessManager + IPCClient + mode switch)   |
++---------------------------------+---------------------------------+
+                                  | 127.0.0.1 ephemeral TCP port
+                                  | 4-byte BE length + UTF-8 JSON
+                                  | HMAC token auth, tool allowlist
++---------------------------------v---------------------------------+
+| Owned Blender 5.2 Subprocess (Live GUI or Headless Background)    |
+|  blender_addon/forge3d_bridge/                                    |
+|    |-- server.py (socket thread -> Queue -> main-thread drain)    |
+|    |-- tool_executor.py (strict allowlist dispatch)               |
+|    |-- geometry_ops.py (bmesh, inspect, import/export, checkpt)   |
+|    +-- potion_bottle.py (8-step progressive medieval flask)       |
++-------------------------------------------------------------------+
+```
+
+## 3. Authenticated Local IPC Protocol
+
+- **Transport**: TCP loopback `127.0.0.1`, port `0` (OS ephemeral port).
+- **Discovery**: Server writes `{"host": "127.0.0.1", "port": <int>, "pid": <int>}` atomically to the temp port file path specified in `FORGE3D_IPC_PORT_FILE`.
+- **Framing**: 4-byte big-endian unsigned integer payload length (`struct.pack("!I", len(data))`) followed by UTF-8 JSON bytes. Maximum frame size: 16 MiB.
+- **Request envelope**:
+  ```json
+  {
+    "id": "uuid-string",
+    "token": "<256-bit hex session token>",
+    "tool": "potion_step",
+    "params": { "step": 1, "preview_glb_path": "..." }
+  }
+  ```
+- **Response envelope**:
+  ```json
+  {
+    "id": "uuid-string",
+    "ok": true,
+    "result": { ... },
+    "error": null
+  }
+  ```
+
+## 4. Live ↔ Background Mode Switching
+
+A running headless Blender process cannot become a GUI process in-place. Forge3D implements a safe synchronization-point transition:
+
+1. Save current scene to a checkpoint `.blend` file inside `<project>/checkpoints/`.
+2. Send graceful `shutdown` command and wait for the owned Blender PID to exit.
+3. Relaunch Blender in the target mode (`live` or `background`) with a fresh auth token and ephemeral port.
+4. Connect, verify `ping`, and execute `restore_checkpoint` to load the saved `.blend`.
+5. Refresh `live_preview.glb` and update the interactive viewport.
+
+## 5. Multi-Image Reference Coordinate System
+
+- **9 Canonical Slots**: `front`, `back`, `left`, `right`, `top`, `bottom`, `three_quarter_front`, `three_quarter_rear`, `detail`.
+- **Anatomical Convention**: `Left` and `Right` always represent the **subject's anatomical left and right** (not the viewer's left/right when facing the front). This convention is surfaced directly in the UI.
+- **Non-Destructive Storage**: Original files are copied unmodified to `references/originals/`. Transforms (crop, rotation, mirror, GrabCut background removal, 80%-height scale normalization) produce derived PNGs in `references/processed/`.
+- **No Silent Drops**: `partition_references_for_backend()` explicitly labels each populated reference as either *Passed to Generator* or *Inspection / Refinement Only*.
+
+## 6. Project Directory Layout
+
+```text
+<ProjectRoot>/
+  project.json          # Atomic metadata & settings
+  project.json.bak      # Previous valid metadata for crash recovery
+  project.db            # SQLite (WAL): jobs, operations, checkpoints, exports
+  references/
+    originals/          # Untouched user reference files
+    processed/          # Cropped/aligned/background-removed PNGs
+  blender/              # Working .blend files
+  checkpoints/          # Versioned .blend snapshots
+  meshes/
+    source/             # High-resolution working/preview GLBs
+    optimized/          # Decimated/LOD meshes (Phase 7+)
+  renders/              # Standardized renders & previews (Phase 3+)
+  exports/              # Project-local exports
+  logs/                 # Per-project logs
+```
+
+## 7. Future Extension Points (Phases 2–9)
+
+- **AI Generation Backends (Phase 2)**: Implement an adapter interface (`generate_mesh(references, params, progress_cb, cancel_event)`) backed by isolated worker processes (`Hunyuan3D-2mv`, `TRELLIS`, `TripoSG`, `Step1X-3D`, or local ComfyUI server). Sequential load/unload protects the 16 GB VRAM budget.
+- **Autonomous VLM Agent (Phases 3–4)**: Multi-view inspection renders + quantitative geometry metrics (`trimesh` + Blender `bmesh`) + silhouette overlap drive Pydantic-validated tool calls against `ToolRegistry`. Best accepted checkpoint is always preserved with stall detection.
+- **Specialized Pipelines (Phases 6–7)**: Character Engine (anatomical base meshes, rigging, blend shapes), Organic Engine (sculpt/remesh), Precision Engine (bevel/boolean/CAD-style hard surface).
+- **Godot Export Preset (Phase 9)**: Scale/axis normalization, PBR materials, LODs, collision hulls, skeleton/animations.

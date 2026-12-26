@@ -1,0 +1,894 @@
+"""Primary Forge3D desktop MainWindow orchestrating UI, Blender bridge, jobs, and telemetry."""
+
+from __future__ import annotations
+
+import base64
+import logging
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QByteArray, QObject, Signal
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from forge3d import __app_name__, __version__
+from forge3d.blender.bridge import BlenderBridge, POTION_STEP_NAMES, ProgressiveJobWorker
+from forge3d.blender.detector import detect_blender_installations
+from forge3d.config.logging_setup import get_ui_log_handler
+from forge3d.config.settings import AppSettings
+from forge3d.core.models import (
+    AssetCategory,
+    BlenderMode,
+    CheckpointRecord,
+    ExportRecord,
+    HardwareSnapshot,
+    MeshStats,
+    ProcessingMode,
+)
+from forge3d.hardware.monitor import HardwareMonitor
+from forge3d.project.exporter import resolve_safe_export_path
+from forge3d.project.manager import ProjectManager
+from forge3d.ui.pages.asset_library_page import AssetLibraryPage
+from forge3d.ui.pages.blender_page import BlenderPage
+from forge3d.ui.pages.diagnostics_page import DiagnosticsPage
+from forge3d.ui.pages.model_manager_page import ModelManagerPage
+from forge3d.ui.pages.queue_page import QueuePage
+from forge3d.ui.pages.settings_page import SettingsPage
+from forge3d.ui.widgets.bottom_panel import BottomPanel
+from forge3d.ui.widgets.control_bar import ControlBar
+from forge3d.ui.widgets.left_panel import LeftPanel
+from forge3d.ui.widgets.right_panel import RightPanel
+from forge3d.ui.widgets.viewport_panel import ViewportPanel
+
+logger = logging.getLogger(__name__)
+
+
+class _QtLogRelay(QObject):
+    """Marshals background-thread log entries onto the Qt main thread."""
+
+    log_emitted = Signal(str, str, str)
+
+
+class NewProjectDialog(QDialog):
+    def __init__(self, default_parent_dir: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("New Forge3D Project")
+        self.resize(480, 210)
+        form = QFormLayout(self)
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("e.g., Medieval_Potion_Bottle")
+
+        dir_row = QHBoxLayout()
+        self.dir_edit = QLineEdit(default_parent_dir)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._browse)
+        dir_row.addWidget(self.dir_edit, 1)
+        dir_row.addWidget(browse)
+
+        self.category_combo = QComboBox()
+        for c in AssetCategory:
+            self.category_combo.addItem(c.value.title(), c)
+        self.category_combo.setCurrentIndex(3)  # prop
+
+        self.mode_combo = QComboBox()
+        for m in ProcessingMode:
+            self.mode_combo.addItem(m.value.title(), m)
+
+        self.desc_edit = QLineEdit()
+        self.desc_edit.setPlaceholderText("Optional asset description…")
+
+        form.addRow("Project Name:", self.name_edit)
+        form.addRow("Parent Folder:", dir_row)
+        form.addRow("Asset Pipeline:", self.category_combo)
+        form.addRow("Processing Mode:", self.mode_combo)
+        form.addRow("Description:", self.desc_edit)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self._validate)
+        btns.rejected.connect(self.reject)
+        form.addRow(btns)
+
+    def _browse(self) -> None:
+        p = QFileDialog.getExistingDirectory(self, "Select Projects Folder", self.dir_edit.text())
+        if p:
+            self.dir_edit.setText(p)
+
+    def _validate(self) -> None:
+        if not self.name_edit.text().strip():
+            QMessageBox.warning(self, "Missing Name", "Please enter a project name.")
+            return
+        if not self.dir_edit.text().strip():
+            QMessageBox.warning(self, "Missing Folder", "Please select a parent folder.")
+            return
+        self.accept()
+
+
+class MainWindow(QMainWindow):
+    """Forge3D Studio main desktop window."""
+
+    def __init__(self, settings: AppSettings | None = None, start_monitor: bool = True) -> None:
+        super().__init__()
+        self.settings = settings or AppSettings.load()
+        self.bridge = BlenderBridge()
+        self.project: ProjectManager | None = None
+        self._worker: ProgressiveJobWorker | None = None
+
+        self.setWindowTitle(f"{__app_name__} v{__version__} — Local 3D Asset Studio")
+        self.resize(1480, 900)
+        self.setMinimumSize(1024, 680)
+
+        # Auto-detect Blender on first run
+        if not self.settings.blender_executable:
+            installs = detect_blender_installations()
+            if installs:
+                self.settings.blender_executable = installs[0].executable
+
+        self._build_menus()
+        self._build_shell()
+        self._connect_signals()
+
+        # Thread-safe log relay
+        self._log_relay = _QtLogRelay(self)
+        self._log_relay.log_emitted.connect(self.bottom_panel.append_log)
+        self._log_cb = lambda ts, lvl, msg: self._log_relay.log_emitted.emit(ts, lvl, msg)
+        get_ui_log_handler().subscribe(self._log_cb)
+
+        # Hardware & VRAM monitor
+        self._hw_monitor: HardwareMonitor | None = None
+        if start_monitor:
+            self._hw_monitor = HardwareMonitor(interval_ms=1500, parent=self)
+            self._hw_monitor.snapshot_ready.connect(self._on_hardware_snapshot)
+            self._hw_monitor.start()
+
+        self._restore_layout()
+        self.statusBar().showMessage("Ready — Create or open a project to begin.")
+        logger.info("Forge3D v%s initialized.", __version__)
+
+    def _build_menus(self) -> None:
+        mb = self.menuBar()
+
+        file_m = mb.addMenu("&File")
+        self._add_action(file_m, "New Project…", self.new_project, "Ctrl+N")
+        self._add_action(file_m, "Open Project…", self.open_project, "Ctrl+O")
+        self._add_action(file_m, "Save Project", self.save_project, "Ctrl+S")
+        file_m.addSeparator()
+        self._add_action(file_m, "Import GLB / OBJ / STL…", self.import_model_dialog)
+        self._add_action(file_m, "Export GLB…", self.export_glb)
+        self._add_action(file_m, "Export BLEND…", self.export_blend)
+        file_m.addSeparator()
+        self._add_action(file_m, "Exit", self.close, "Ctrl+Q")
+
+        bl_m = mb.addMenu("&Blender")
+        self._add_action(bl_m, "Launch Live GUI Mode", lambda: self.launch_blender(BlenderMode.LIVE))
+        self._add_action(bl_m, "Launch Background Mode", lambda: self.launch_blender(BlenderMode.BACKGROUND))
+        self._add_action(bl_m, "Switch Mode (Checkpoint & Relaunch)", self.switch_blender_mode)
+        self._add_action(bl_m, "Sync Manual Edits → Viewport", self.sync_manual_edits)
+        bl_m.addSeparator()
+        self._add_action(bl_m, "Disconnect Blender", self.disconnect_blender)
+
+        view_m = mb.addMenu("&View")
+        self._add_action(view_m, "Toggle Left Panel", lambda: self.left_panel.setVisible(not self.left_panel.isVisible()))
+        self._add_action(view_m, "Toggle Right Panel", lambda: self.right_panel.setVisible(not self.right_panel.isVisible()))
+        self._add_action(view_m, "Toggle Bottom Panel", lambda: self.bottom_panel.setVisible(not self.bottom_panel.isVisible()))
+        view_m.addSeparator()
+        self._add_action(view_m, "Reset Layout", self.reset_layout)
+
+    def _add_action(self, menu, text: str, slot, shortcut: str | None = None) -> QAction:
+        act = QAction(text, self)
+        if shortcut:
+            act.setShortcut(shortcut)
+        act.triggered.connect(slot)
+        menu.addAction(act)
+        return act
+
+    def _build_shell(self) -> None:
+        central = QWidget()
+        central.setObjectName("rootWidget")
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # Always-accessible Control Bar
+        self.control_bar = ControlBar()
+        outer.addWidget(self.control_bar)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        # Left Navigation Rail
+        nav = QFrame()
+        nav.setObjectName("navRail")
+        nav.setFixedWidth(164)
+        nav_l = QVBoxLayout(nav)
+        nav_l.setContentsMargins(0, 8, 0, 8)
+        nav_l.setSpacing(2)
+
+        brand = QLabel("  FORGE3D")
+        brand.setStyleSheet("font-size: 10.5pt; font-weight: 700; letter-spacing: 1.5px; color: #2D9C8F; padding: 4px 10px 8px 10px;")
+        nav_l.addWidget(brand)
+
+        new_btn = QPushButton("+ New Project")
+        new_btn.setObjectName("primaryBtn")
+        new_btn.setStyleSheet("margin: 0 10px 8px 10px;")
+        new_btn.clicked.connect(self.new_project)
+        nav_l.addWidget(new_btn)
+
+        self._nav_group = QButtonGroup(self)
+        self._nav_buttons: dict[str, QPushButton] = {}
+        nav_items = [
+            ("workspace", "Workspace"),
+            ("library", "Asset Library"),
+            ("queue", "Generation Queue"),
+            ("models", "Model Manager"),
+            ("blender", "Blender Connection"),
+            ("settings", "Settings"),
+            ("diagnostics", "Diagnostics"),
+        ]
+        for key, label in nav_items:
+            b = QPushButton(label)
+            b.setObjectName("navBtn")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, k=key: self.navigate_to(k))
+            self._nav_group.addButton(b)
+            self._nav_buttons[key] = b
+            nav_l.addWidget(b)
+        nav_l.addStretch(1)
+        ver_lbl = QLabel(f"  Phase 1  •  v{__version__}")
+        ver_lbl.setObjectName("muted")
+        ver_lbl.setStyleSheet("padding: 6px 10px;")
+        nav_l.addWidget(ver_lbl)
+        body.addWidget(nav)
+
+        # Stacked content area
+        self.stack = QStackedWidget()
+        self.page_indices: dict[str, int] = {}
+
+        # 0: Workspace page (Left | Center | Right over Bottom)
+        workspace = QWidget()
+        ws_l = QVBoxLayout(workspace)
+        ws_l.setContentsMargins(6, 6, 6, 6)
+        ws_l.setSpacing(4)
+
+        self.v_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.left_panel = LeftPanel()
+        self.viewport_panel = ViewportPanel()
+        self.right_panel = RightPanel()
+
+        self.h_splitter.addWidget(self.left_panel)
+        self.h_splitter.addWidget(self.viewport_panel)
+        self.h_splitter.addWidget(self.right_panel)
+        self.h_splitter.setSizes([285, 720, 305])
+        self.h_splitter.setStretchFactor(0, 0)
+        self.h_splitter.setStretchFactor(1, 1)
+        self.h_splitter.setStretchFactor(2, 0)
+
+        self.bottom_panel = BottomPanel(vram_budget_mb=self.settings.gpu_vram_budget_mb)
+        self.v_splitter.addWidget(self.h_splitter)
+        self.v_splitter.addWidget(self.bottom_panel)
+        self.v_splitter.setSizes([600, 195])
+        self.v_splitter.setStretchFactor(0, 1)
+        self.v_splitter.setStretchFactor(1, 0)
+
+        ws_l.addWidget(self.v_splitter)
+        self.page_indices["workspace"] = self.stack.addWidget(workspace)
+
+        # Secondary pages
+        self.library_page = AssetLibraryPage(self.settings)
+        self.queue_page = QueuePage()
+        self.model_manager_page = ModelManagerPage(self.settings)
+        self.blender_page = BlenderPage(self.settings, self.bridge.registry)
+        self.settings_page = SettingsPage(self.settings)
+        self.diagnostics_page = DiagnosticsPage()
+
+        self.page_indices["library"] = self.stack.addWidget(self.library_page)
+        self.page_indices["queue"] = self.stack.addWidget(self.queue_page)
+        self.page_indices["models"] = self.stack.addWidget(self.model_manager_page)
+        self.page_indices["blender"] = self.stack.addWidget(self.blender_page)
+        self.page_indices["settings"] = self.stack.addWidget(self.settings_page)
+        self.page_indices["diagnostics"] = self.stack.addWidget(self.diagnostics_page)
+
+        body.addWidget(self.stack, 1)
+        outer.addLayout(body, 1)
+
+        self._nav_buttons["workspace"].setChecked(True)
+        self.stack.setCurrentIndex(0)
+
+    def _connect_signals(self) -> None:
+        cb = self.control_bar
+        cb.pause_clicked.connect(self.pause_job)
+        cb.resume_clicked.connect(self.resume_job)
+        cb.stop_clicked.connect(self.stop_job)
+        cb.emergency_stop_clicked.connect(self.emergency_stop)
+        cb.save_checkpoint_clicked.connect(self.save_manual_checkpoint)
+        cb.restore_checkpoint_clicked.connect(self.restore_selected_or_latest_checkpoint)
+        cb.switch_mode_clicked.connect(self.switch_blender_mode)
+        cb.export_glb_clicked.connect(self.export_glb)
+        cb.export_blend_clicked.connect(self.export_blend)
+
+        self.left_panel.references_changed.connect(self.viewport_panel.refresh_references)
+        self.left_panel.asset_activated.connect(self._load_asset_path)
+
+        self.viewport_panel.import_model_clicked.connect(self.import_model_dialog)
+        self.viewport_panel.viewport.model_loaded.connect(self.right_panel.update_mesh_stats)
+
+        rp = self.right_panel
+        rp.launch_live_clicked.connect(lambda: self.launch_blender(BlenderMode.LIVE))
+        rp.launch_bg_clicked.connect(lambda: self.launch_blender(BlenderMode.BACKGROUND))
+        rp.run_potion_demo_clicked.connect(self.run_potion_bottle_demo)
+        rp.run_geometry_op_clicked.connect(self.run_quick_geometry_op)
+        rp.sync_manual_edits_clicked.connect(self.sync_manual_edits)
+        rp.inspect_blender_clicked.connect(self.run_blender_inspection)
+        rp.instructions_saved.connect(lambda _t: self.statusBar().showMessage("Instructions saved to project.", 3000))
+
+        bp = self.bottom_panel
+        bp.restore_checkpoint_requested.connect(self.restore_checkpoint)
+        bp.compare_checkpoint_requested.connect(lambda chk: self.viewport_panel.set_compare_checkpoint(chk.preview_glb_path))
+        bp.open_chk_live_requested.connect(self.open_checkpoint_in_live_blender)
+
+        self.library_page.load_in_viewport_requested.connect(self._preview_and_go_workspace)
+        self.library_page.import_copy_requested.connect(self._import_copy_from_library)
+
+        blp = self.blender_page
+        blp.launch_live_requested.connect(lambda exe: self.launch_blender(BlenderMode.LIVE, exe))
+        blp.launch_bg_requested.connect(lambda exe: self.launch_blender(BlenderMode.BACKGROUND, exe))
+        blp.disconnect_requested.connect(self.disconnect_blender)
+        blp.ping_requested.connect(self.ping_blender)
+        blp.blender_path_changed.connect(self._on_blender_path_changed)
+
+        self.settings_page.settings_saved.connect(self._on_settings_saved)
+        self.diagnostics_page.blender_selftest_requested.connect(self.run_blender_selftest)
+
+    def navigate_to(self, key: str) -> None:
+        if key not in self.page_indices:
+            return
+        self.stack.setCurrentIndex(self.page_indices[key])
+        if key in self._nav_buttons:
+            self._nav_buttons[key].setChecked(True)
+        if key == "library":
+            self.library_page.refresh()
+        elif key == "queue":
+            self.queue_page.refresh_jobs()
+        elif key == "models":
+            self.model_manager_page.refresh()
+        elif key == "diagnostics":
+            self.diagnostics_page.refresh()
+
+    # --- Project Lifecycle ---
+    def new_project(self) -> None:
+        dlg = NewProjectDialog(self.settings.default_projects_dir, self)
+        if not dlg.exec():
+            return
+        try:
+            proj = ProjectManager.create(
+                parent_dir=Path(dlg.dir_edit.text().strip()),
+                name=dlg.name_edit.text().strip(),
+                asset_category=dlg.category_combo.currentData(),
+                processing_mode=dlg.mode_combo.currentData(),
+                description=dlg.desc_edit.text().strip(),
+            )
+            self._set_active_project(proj)
+        except Exception as exc:
+            self._show_error("Could Not Create Project", exc)
+
+    def open_project(self) -> None:
+        start = self.settings.default_projects_dir if Path(self.settings.default_projects_dir).exists() else ""
+        folder = QFileDialog.getExistingDirectory(self, "Open Forge3D Project Folder", start)
+        if not folder:
+            return
+        try:
+            proj = ProjectManager.open(Path(folder))
+            self._set_active_project(proj)
+        except Exception as exc:
+            self._show_error("Could Not Open Project", exc)
+
+    def save_project(self) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        try:
+            self.project.save()
+            self.statusBar().showMessage(f"Saved project '{self.project.metadata.name}'.", 3000)
+        except Exception as exc:
+            self._show_error("Save Failed", exc)
+
+    def _set_active_project(self, proj: ProjectManager) -> None:
+        if self.project is not None:
+            self.project.close()
+        self.project = proj
+        self.settings.add_recent_project(str(proj.root_dir))
+        self.settings.save()
+        self.control_bar.set_project_name(proj.metadata.name)
+        self.left_panel.set_project(proj)
+        self.viewport_panel.set_project(proj)
+        self.right_panel.set_project(proj)
+        self.library_page.set_project(proj)
+        self.queue_page.set_project(proj)
+        self._refresh_project_tables()
+
+        if proj.metadata.active_model_rel_path:
+            active_path = proj.root_dir / proj.metadata.active_model_rel_path
+            if active_path.exists() and active_path.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
+                try:
+                    self.viewport_panel.viewport.load_model(active_path, frame_camera=True)
+                except Exception as exc:
+                    logger.warning("Could not auto-load active model %s: %s", active_path, exc)
+        self.navigate_to("workspace")
+        self.statusBar().showMessage(f"Active project: {proj.root_dir}", 4000)
+
+    def _refresh_project_tables(self) -> None:
+        if self.project is None:
+            self.bottom_panel.set_operations([])
+            self.bottom_panel.set_checkpoints([])
+            return
+        chks = self.project.db.list_checkpoints(limit=100)
+        ops = self.project.db.list_operations(limit=150)
+        self.bottom_panel.set_checkpoints(chks)
+        self.bottom_panel.set_operations(ops)
+        self.viewport_panel.refresh_checkpoints(chks)
+        self.left_panel.refresh_assets()
+        self.queue_page.refresh_jobs()
+
+    # --- Model Import / Export ---
+    def import_model_dialog(self) -> None:
+        start = self.settings.default_export_dir if Path(self.settings.default_export_dir).exists() else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import 3D Model",
+            start,
+            "3D Models (*.glb *.gltf *.obj *.stl);;All Files (*)",
+        )
+        if not path:
+            return
+        src = Path(path)
+        try:
+            load_path = self.project.import_mesh_copy(src) if self.project is not None else src
+            self.viewport_panel.viewport.load_model(load_path, frame_camera=True)
+            if self.bridge.is_connected:
+                self.bridge.execute_tool("reset_scene")
+                self.bridge.execute_tool("import_model", {"path": str(load_path)})
+            self.left_panel.refresh_assets()
+            self.statusBar().showMessage(f"Imported model: {load_path.name}", 4000)
+        except Exception as exc:
+            self._show_error("Import Model Failed", exc)
+
+    def _load_asset_path(self, path_str: str) -> None:
+        p = Path(path_str)
+        if p.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
+            try:
+                self.viewport_panel.viewport.load_model(p, frame_camera=True)
+            except Exception as exc:
+                self._show_error("Viewport Load Failed", exc)
+        elif p.suffix.lower() == ".blend":
+            self.open_checkpoint_in_live_blender(
+                CheckpointRecord(label=p.stem, blend_path=str(p))
+            )
+
+    def _preview_and_go_workspace(self, path_str: str) -> None:
+        self._load_asset_path(path_str)
+        self.navigate_to("workspace")
+
+    def _import_copy_from_library(self, path_str: str) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        try:
+            dest = self.project.import_mesh_copy(Path(path_str))
+            self.left_panel.refresh_assets()
+            if dest.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
+                self.viewport_panel.viewport.load_model(dest, frame_camera=True)
+                self.navigate_to("workspace")
+            self.statusBar().showMessage(f"Imported copy: {dest.name}", 4000)
+        except Exception as exc:
+            self._show_error("Import Copy Failed", exc)
+
+    def export_glb(self) -> None:
+        self._export_format(".glb", "export_glb")
+
+    def export_blend(self) -> None:
+        self._export_format(".blend", "export_blend")
+
+    def _export_format(self, ext: str, tool_name: str) -> None:
+        if not self.bridge.is_connected:
+            QMessageBox.information(self, "Blender Not Connected", "Launch Blender before exporting.")
+            return
+        default_dir = Path(self.settings.default_export_dir)
+        if self.project is not None:
+            base_name = self.project.metadata.name
+            default_dir = default_dir if default_dir.exists() else self.project.exports_dir
+        else:
+            base_name = "forge3d_asset"
+        suggested = resolve_safe_export_path(default_dir, base_name, ext)
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export {ext.upper().lstrip('.')}",
+            str(suggested),
+            f"{ext.upper().lstrip('.')} Files (*{ext})",
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        if target.exists():
+            # Respect explicit user choice or offer safe versioned name
+            ans = QMessageBox.question(
+                self,
+                "File Already Exists",
+                f"'{target.name}' already exists.\nChoose 'Yes' to save as a new versioned filename instead of overwriting?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                return
+            if ans == QMessageBox.StandardButton.Yes:
+                target = resolve_safe_export_path(target.parent, target.stem, ext)
+        try:
+            res = self.bridge.execute_tool(tool_name, {"path": str(target)})
+            stats = self.bridge.execute_tool("inspect_mesh")
+            if self.project is not None:
+                self.project.record_export(
+                    ExportRecord(
+                        export_format=ext.lstrip("."),
+                        output_path=res.get("path", str(target)),
+                        file_size_bytes=int(res.get("size_bytes", 0)),
+                        vertex_count=int(stats.get("vertex_count", 0)),
+                        face_count=int(stats.get("face_count", 0)),
+                    )
+                )
+            self.statusBar().showMessage(f"Exported {target}", 5000)
+            QMessageBox.information(self, "Export Complete", f"Successfully exported:\n{target}")
+        except Exception as exc:
+            self._show_error("Export Failed", exc)
+
+    # --- Blender Bridge Controls ---
+    def launch_blender(self, mode: BlenderMode, exe_override: str = "") -> None:
+        exe = exe_override or self.settings.blender_executable
+        if not exe:
+            installs = detect_blender_installations()
+            if installs:
+                exe = installs[0].executable
+                self.settings.blender_executable = exe
+                self.settings.save()
+        if not exe or not Path(exe).exists():
+            QMessageBox.warning(
+                self,
+                "Blender Not Found",
+                "Could not locate blender.exe. Please configure it in Blender Connection or Settings.",
+            )
+            return
+        try:
+            self.statusBar().showMessage(f"Launching Blender ({mode.value})…")
+            ping = self.bridge.launch_and_connect(exe, mode=mode)
+            self._update_blender_ui_state()
+            msg = f"Connected to Blender {ping.get('blender_version', '')} ({mode.value}, PID {ping.get('pid')})"
+            self.blender_page.set_status(msg)
+            self.statusBar().showMessage(msg, 5000)
+        except Exception as exc:
+            self._update_blender_ui_state()
+            self._show_error("Failed to Launch Blender", exc)
+
+    def disconnect_blender(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
+        self.bridge.disconnect(graceful=True)
+        self._update_blender_ui_state()
+        self.blender_page.set_status("Disconnected")
+        self.statusBar().showMessage("Disconnected from Blender.", 3000)
+
+    def ping_blender(self) -> None:
+        try:
+            res = self.bridge.execute_tool("ping")
+            QMessageBox.information(self, "Blender Ping OK", f"Version: {res.get('blender_version')}\nPID: {res.get('pid')}\nMode: {'Background' if res.get('background') else 'Live GUI'}")
+        except Exception as exc:
+            self._show_error("Blender Ping Failed", exc)
+
+    def switch_blender_mode(self) -> None:
+        if not self.bridge.is_connected:
+            return
+        if self.project is None:
+            QMessageBox.information(self, "Project Required", "Open or create a project so a checkpoint can be saved before switching modes.")
+            return
+        target = BlenderMode.BACKGROUND if self.bridge.mode == BlenderMode.LIVE else BlenderMode.LIVE
+        try:
+            self.statusBar().showMessage(f"Saving checkpoint & relaunching Blender in {target.value} mode…")
+            ping = self.bridge.switch_mode(target, self.project, self.settings.blender_executable)
+            self._update_blender_ui_state()
+            self._refresh_project_tables()
+            if self.project.preview_glb_path.exists():
+                self.viewport_panel.viewport.load_model(self.project.preview_glb_path, frame_camera=False)
+            self.statusBar().showMessage(f"Switched to Blender {target.value} mode (PID {ping.get('pid')}).", 5000)
+        except Exception as exc:
+            self._update_blender_ui_state()
+            self._show_error("Mode Switch Failed", exc)
+
+    def sync_manual_edits(self) -> None:
+        if not self.bridge.is_connected or self.project is None:
+            QMessageBox.information(self, "Unavailable", "Requires an open project and connected Blender session.")
+            return
+        try:
+            chk = self.bridge.save_checkpoint(self.project, label="manual_edit_sync", step_name="sync_manual_edits")
+            res = self.bridge.execute_tool("export_glb", {"path": str(self.project.preview_glb_path)})
+            if res.get("path") and Path(res["path"]).exists():
+                self.viewport_panel.viewport.load_model(res["path"], frame_camera=False)
+            self._refresh_project_tables()
+            self.statusBar().showMessage(f"Synced manual edits (checkpoint '{chk.label}').", 4000)
+        except Exception as exc:
+            self._show_error("Sync Failed", exc)
+
+    def run_blender_inspection(self) -> None:
+        try:
+            raw = self.bridge.execute_tool("inspect_mesh")
+            self.right_panel.update_mesh_stats(MeshStats.model_validate(raw))
+            self.statusBar().showMessage("Updated geometry inspection from Blender.", 3000)
+        except Exception as exc:
+            self._show_error("Inspection Failed", exc)
+
+    def run_quick_geometry_op(self, tool_name: str) -> None:
+        if not self.bridge.is_connected or self.project is None:
+            QMessageBox.information(self, "Unavailable", "Open a project and launch Blender first.")
+            return
+        try:
+            self.bridge.save_checkpoint(self.project, label=f"pre_{tool_name}", step_name=tool_name)
+            self.bridge.execute_tool(tool_name, {})
+            glb = self.project.preview_glb_path
+            self.bridge.execute_tool("export_glb", {"path": str(glb)})
+            if glb.exists():
+                self.viewport_panel.viewport.load_model(glb, frame_camera=False)
+            self._refresh_project_tables()
+            self.statusBar().showMessage(f"Executed {tool_name}.", 3000)
+        except Exception as exc:
+            self._show_error(f"Operation '{tool_name}' Failed", exc)
+
+    # --- Progressive Medieval Potion Bottle Demo ---
+    def run_potion_bottle_demo(self, auto_checkpoint: bool) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a Forge3D project first.")
+            return
+        if not self.bridge.is_connected:
+            mode = BlenderMode(self.settings.preferred_blender_mode)
+            self.launch_blender(mode)
+            if not self.bridge.is_connected:
+                return
+        if self._worker and self._worker.isRunning():
+            QMessageBox.information(self, "Job Active", "A Blender job is already running.")
+            return
+
+        self.right_panel.reset_potion_checklist()
+        preview_glb = str(self.project.preview_glb_path)
+        steps = [
+            (
+                label,
+                "potion_step",
+                {"step": num, "preview_glb_path": preview_glb, "reset_if_step_1": True},
+            )
+            for num, label in POTION_STEP_NAMES
+        ]
+        self._worker = ProgressiveJobWorker(
+            bridge=self.bridge,
+            project=self.project,
+            title="Medieval Potion Bottle (8 Steps)",
+            steps=steps,
+            auto_checkpoint=auto_checkpoint,
+            parent=self,
+        )
+        self._worker.progress_changed.connect(self.bottom_panel.update_job_progress)
+        self._worker.step_completed.connect(self._on_potion_step_done)
+        self._worker.checkpoint_created.connect(lambda _c: self._refresh_project_tables())
+        self._worker.state_changed.connect(self.control_bar.set_job_state)
+        self._worker.job_finished.connect(self._on_job_finished)
+        self._worker.start()
+
+    def _on_potion_step_done(self, idx: int, _tool: str, stats: dict, preview_glb: str) -> None:
+        self.right_panel.mark_potion_step_done(idx)
+        if preview_glb and Path(preview_glb).exists():
+            try:
+                self.viewport_panel.viewport.load_model(preview_glb, frame_camera=(idx == 1))
+            except Exception as exc:
+                logger.warning("Viewport preview refresh failed at step %d: %s", idx, exc)
+        if stats:
+            try:
+                self.right_panel.update_mesh_stats(MeshStats.model_validate(stats))
+            except Exception:
+                pass
+        if self.project is not None:
+            self.project.metadata.active_model_rel_path = str(
+                self.project.preview_glb_path.relative_to(self.project.root_dir)
+            )
+            self.project.save()
+        self._refresh_project_tables()
+
+    def _on_job_finished(self, success: bool, message: str) -> None:
+        self.bottom_panel.set_job_summary(message)
+        self.statusBar().showMessage(message, 6000)
+        self._refresh_project_tables()
+        if success and self.project is not None:
+            self.project.prune_checkpoints(self.settings.checkpoint_retention_count)
+        if not success and "cancelled" not in message.lower():
+            QMessageBox.warning(self, "Job Finished with Issues", message)
+
+    # --- Live Interruption Controls ---
+    def pause_job(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.pause()
+            self.statusBar().showMessage("Pause requested — pausing before next step.", 4000)
+
+    def resume_job(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.resume()
+            self.statusBar().showMessage("Resumed job execution.", 4000)
+
+    def stop_job(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self.statusBar().showMessage("Stop requested — halting at next safe opportunity.", 4000)
+
+    def emergency_stop(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+        killed = self.bridge.emergency_stop()
+        self._update_blender_ui_state()
+        self.control_bar.set_job_state("cancelled")
+        msg = f"Emergency Stop terminated {killed} Forge3D-owned Blender process(es). Last checkpoint preserved."
+        logger.warning(msg)
+        self.statusBar().showMessage(msg, 6000)
+
+    # --- Checkpoints ---
+    def save_manual_checkpoint(self) -> None:
+        if self.project is None or not self.bridge.is_connected:
+            QMessageBox.information(self, "Unavailable", "Open a project and connect Blender first.")
+            return
+        try:
+            chk = self.bridge.save_checkpoint(self.project, label="manual_checkpoint", step_name="manual")
+            self._refresh_project_tables()
+            self.statusBar().showMessage(f"Saved checkpoint: {chk.label}", 4000)
+        except Exception as exc:
+            self._show_error("Checkpoint Save Failed", exc)
+
+    def restore_selected_or_latest_checkpoint(self) -> None:
+        if self.project is None:
+            return
+        chks = self.project.db.list_checkpoints(limit=1)
+        if not chks:
+            QMessageBox.information(self, "No Checkpoints", "No saved checkpoints exist for this project.")
+            return
+        self.restore_checkpoint(chks[0])
+
+    def restore_checkpoint(self, chk: CheckpointRecord) -> None:
+        if self.project is None or not self.bridge.is_connected:
+            QMessageBox.information(self, "Unavailable", "Open a project and connect Blender first.")
+            return
+        try:
+            res = self.bridge.restore_checkpoint(chk, self.project)
+            glb = res.get("preview_glb_path")
+            if glb and Path(glb).exists():
+                self.viewport_panel.viewport.load_model(glb, frame_camera=False)
+            if res.get("stats"):
+                self.right_panel.update_mesh_stats(MeshStats.model_validate(res["stats"]))
+            self.statusBar().showMessage(f"Restored checkpoint '{chk.label}'.", 4000)
+        except Exception as exc:
+            self._show_error("Checkpoint Restore Failed", exc)
+
+    def open_checkpoint_in_live_blender(self, chk: CheckpointRecord) -> None:
+        exe = self.settings.blender_executable
+        if not exe or not Path(exe).exists():
+            QMessageBox.warning(self, "Blender Not Found", "Configure Blender executable in Settings first.")
+            return
+        try:
+            self.bridge.launch_and_connect(exe, mode=BlenderMode.LIVE, blend_file=Path(chk.blend_path))
+            self._update_blender_ui_state()
+            self.statusBar().showMessage(f"Opened checkpoint '{chk.label}' in Live Blender.", 5000)
+        except Exception as exc:
+            self._show_error("Open Checkpoint Failed", exc)
+
+    def run_blender_selftest(self) -> None:
+        exe = self.settings.blender_executable
+        if not exe or not Path(exe).exists():
+            QMessageBox.warning(self, "Blender Not Found", "No Blender executable detected.")
+            return
+        try:
+            tmp_bridge = BlenderBridge()
+            ping = tmp_bridge.launch_and_connect(exe, mode=BlenderMode.BACKGROUND)
+            stats = tmp_bridge.execute_tool("inspect_mesh")
+            tmp_bridge.disconnect(graceful=True)
+            QMessageBox.information(
+                self,
+                "Blender Self-Test Passed",
+                f"Version: {ping.get('blender_version')}\n"
+                f"Mode: Background Headless IPC\n"
+                f"Scene Objects: {stats.get('object_count')}\n"
+                f"Shutdown: Clean",
+            )
+        except Exception as exc:
+            self._show_error("Blender Self-Test Failed", exc)
+
+    # --- Settings / Telemetry / Layout ---
+    def _update_blender_ui_state(self) -> None:
+        self.control_bar.set_blender_status(
+            self.bridge.is_connected,
+            self.bridge.mode.value if self.bridge.mode else None,
+            self.bridge.owned_pid,
+        )
+
+    def _on_hardware_snapshot(self, snap: HardwareSnapshot) -> None:
+        self.bottom_panel.update_hardware(snap)
+
+    def _on_blender_path_changed(self, exe: str) -> None:
+        self.settings.blender_executable = exe
+        self.settings.save()
+
+    def _on_settings_saved(self, new_settings: AppSettings) -> None:
+        self.settings = new_settings
+        self.bottom_panel.set_vram_budget(new_settings.gpu_vram_budget_mb)
+        self.library_page.settings = new_settings
+        self.model_manager_page.settings = new_settings
+        self.blender_page.settings = new_settings
+
+    def _restore_layout(self) -> None:
+        if self.settings.window_geometry_b64:
+            try:
+                self.restoreGeometry(QByteArray(base64.b64decode(self.settings.window_geometry_b64)))
+            except Exception:
+                pass
+        if self.settings.window_state_b64:
+            try:
+                self.restoreState(QByteArray(base64.b64decode(self.settings.window_state_b64)))
+            except Exception:
+                pass
+
+    def reset_layout(self) -> None:
+        self.left_panel.setVisible(True)
+        self.right_panel.setVisible(True)
+        self.bottom_panel.setVisible(True)
+        self.h_splitter.setSizes([285, 720, 305])
+        self.v_splitter.setSizes([600, 195])
+
+    def _show_error(self, title: str, exc: Exception) -> None:
+        logger.error("%s: %s\n%s", title, exc, traceback.format_exc())
+        QMessageBox.critical(self, title, f"{exc}\n\nCheck Bottom Panel → Console Logs or Diagnostics for details.")
+
+    def closeEvent(self, event) -> None:
+        try:
+            self.settings.window_geometry_b64 = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
+            self.settings.window_state_b64 = base64.b64encode(bytes(self.saveState())).decode("ascii")
+            self.settings.save()
+        except Exception:
+            pass
+
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
+
+        if self._hw_monitor is not None:
+            self._hw_monitor.stop()
+            self._hw_monitor.wait(2000)
+
+        if self.bridge.is_connected:
+            self.bridge.disconnect(graceful=True)
+
+        if self.project is not None:
+            self.project.close()
+
+        get_ui_log_handler().unsubscribe(self._log_cb)
+        event.accept()
