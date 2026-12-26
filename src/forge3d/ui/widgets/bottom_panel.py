@@ -42,10 +42,10 @@ class BottomPanel(QFrame):
         root.setContentsMargins(6, 4, 6, 4)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_jobs_tab(), "Jobs & History")
+        self.tabs.addTab(self._build_jobs_tab(), "Jobs && History")
         self.tabs.addTab(self._build_checkpoints_tab(), "Checkpoints")
         self.tabs.addTab(self._build_console_tab(), "Console Logs")
-        self.tabs.addTab(self._build_hardware_tab(), "Hardware & VRAM")
+        self.tabs.addTab(self._build_hardware_tab(), "Hardware && VRAM")
         root.addWidget(self.tabs)
 
         # Replay recent log entries into console
@@ -54,6 +54,7 @@ class BottomPanel(QFrame):
 
     def _build_jobs_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
         v.setContentsMargins(6, 6, 6, 4)
         v.setSpacing(5)
@@ -84,6 +85,7 @@ class BottomPanel(QFrame):
 
     def _build_checkpoints_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
         v.setContentsMargins(6, 6, 6, 4)
 
@@ -113,6 +115,7 @@ class BottomPanel(QFrame):
 
     def _build_console_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
         v.setContentsMargins(4, 4, 4, 4)
         self.console = QPlainTextEdit()
@@ -129,6 +132,7 @@ class BottomPanel(QFrame):
 
     def _build_hardware_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
         v.setContentsMargins(10, 10, 10, 8)
         v.setSpacing(8)

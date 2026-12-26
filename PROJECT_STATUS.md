@@ -1,50 +1,40 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 1 — Foundation & Blender Integration *(Complete — Awaiting Review & Approval)*  
+**Current Phase**: Phase 1.1 — Runtime Bug Fixes & UI Refinement *(Complete — Awaiting Review & Approval)*  
 **Last Updated**: 2026-12-26  
-**Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
+**Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, OpenGL 3.3.0 Core, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
-## Milestone Checklist
+## Phase 1.1 Fixes Completed
 
-- [x] Environment inspection (OS, GPU, drivers, VRAM, RAM, disks, Python, Blender 5.2, Git, VS 2022)
-- [x] Core project scaffolding (`pyproject.toml`, `requirements.txt`, `.gitignore`, `scripts/setup_venv.ps1`, Git init)
-- [x] Isolated Python 3.13.3 `.venv` setup (`PySide6 6.12.1`, `PyOpenGL 4.0.0`, `numpy 2.5.5`, `trimesh 5.2.6`, `opencv-python 5.1.0.95`, `Pillow 13.0.0`, `pydantic 2.14.4`, `psutil 7.2.2`, `pytest 9.2.0`, `pytest-qt 4.5.0`)
-- [x] Documentation (`README.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `DEPENDENCIES.md`, `TESTING.md`, `PROJECT_STATUS.md`)
-- [x] Core infrastructure (`config`, `core`, `hardware`, `project`, `models`)
-- [x] Multi-image reference system (`references/`: 9 slots, anatomical convention, OpenCV processing, consistency checks, backend view routing)
-- [x] Blender 5.2 add-on (`forge3d_bridge`), authenticated local-only TCP IPC bridge, Tool Registry, 8-step Medieval Potion Bottle
-- [x] Interactive OpenGL 3D viewport (`viewport/`: Solid / Material Preview / Wireframe, Persp/Ortho, Compare Ghost/Split, Reference Overlay)
-- [x] PySide6 desktop UI & Windows launch scripts (`ui/`, `launch_forge3d.ps1`, `launch_forge3d.bat`)
-- [x] Automated test suite passing (**13/13 passed in 6.96s**)
+- [x] **Resolved OpenGL `GLError(1282, invalid operation, baseOperation=glEnd)`**:
+  - Root cause: `GL.glLineWidth(1.6)` was called inside `glBegin(GL_LINES)` / `glEnd()` in `_draw_grid_and_axes()`, which OpenGL forbids and reports at `glEnd()`.
+  - Fix: Rewrote `src/forge3d/viewport/gl_viewport.py` on **modern OpenGL 3.3 Core** (`QOpenGLShaderProgram` + VAOs + VBOs + `#version 330 core` studio shaders) with zero `glBegin`/`glEnd` or fixed-function calls, keeping full PyOpenGL error checking enabled.
+- [x] **Core-Profile-safe viewport overlay**:
+  - Replaced `QPainter(QOpenGLWidget)` inside `paintGL()` with a transparent mouse-passthrough child widget (`_ViewportOverlayWidget`) so HUD pills, split comparison divider, empty-state hint, and reference image overlay render crisply over OpenGL 3.3 Core.
+- [x] **Dark theme & QPalette consistency**:
+  - Added `build_dark_palette()` and `apply_theme(app)` in `src/forge3d/ui/theme.py` so Windows Light Mode never leaks white surfaces into `QScrollArea`, `QGroupBox`, `QCheckBox`, `QComboBox`, or dialogs.
+  - Added bundled crisp checkmark SVG (`src/forge3d/ui/assets/check_white.svg`) for `QCheckBox::indicator:checked`.
+  - Fixed `&&` mnemonic escaping on `Jobs && History` and `Hardware && VRAM` tabs.
+- [x] **Viewport toolbar polish**:
+  - Added programmatic vector icons (`src/forge3d/ui/icons.py`), unclipped auto-width camera buttons (`Front`, `Back`, `Left`, `Right`, `Top`, `3/4`, `Frame`), initial `"Persp"` label, separators, and opacity percentage readout.
+- [x] **Responsive Reference Panel & Operations Panel**:
+  - Eliminated horizontal scrolling in `LeftPanel` via `_ResponsiveRefScrollArea` (automatically switching 1↔2 columns cleanly with zero clipping) and enabled word-wrap on the potion bottle step list in `RightPanel`.
+- [x] **Real-GPU desktop validation & regression tests**:
+  - Added `tests/test_gl_desktop_validation.py` testing dark palette luminance, absence of legacy `glBegin`/`glEnd`, and full visible desktop validation on the RTX 4070 Ti SUPER (empty viewport, resizing, orbit/pan/zoom, Solid/Material/Wireframe, Persp/Ortho, camera presets, real 8-step Blender 5.2 Medieval Potion Bottle, Reference Overlay, Ghost & Split comparisons).
+  - Visually inspected captured real-desktop screenshots to verify theme, typography, checkmark visibility, toolbar layout, zero horizontal scrollbars, HUD overlays, and 3D rendering.
 
-## Verified Test Results
+## Verified Test Results (Phase 1.1)
 
-- Command: `$env:QT_QPA_PLATFORM="offscreen"; .\.venv\Scripts\python.exe -m pytest -v`
-- Result: **13 passed in 6.96s**
-  - `test_blender_integration.py::test_blender_ipc_potion_bottle_checkpoints_and_exports` — PASSED (real Blender 5.2.3 LTS headless IPC, auth rejection, allowlist rejection, 8-step potion bottle build, checkpoint save/restore rollback, GLB & BLEND export, Trimesh reload verification, clean owned-PID shutdown)
-  - `test_config_and_project.py` (3 tests) — PASSED
-  - `test_hardware_and_blender_detect.py` (2 tests) — PASSED
-  - `test_references.py` (2 tests) — PASSED
-  - `test_tool_registry.py` (2 tests) — PASSED
-  - `test_ui_smoke.py` (1 test) — PASSED
-  - `test_viewport_and_mesh.py` (2 tests) — PASSED
-- CLI Diagnostics: `.\.venv\Scripts\python.exe -m forge3d --diagnostics` — PASSED
-- Launcher Check: `.\launch_forge3d.ps1 -CheckOnly` — PASSED
+- **Offscreen suite**: `$env:QT_QPA_PLATFORM="offscreen"; .\.venv\Scripts\python.exe -m pytest -v` → **15 passed, 1 skipped in 7.14s**
+- **Real desktop GPU validation**: `.\.venv\Scripts\python.exe -m pytest -v tests/test_gl_desktop_validation.py` → **3 passed in 8.91s** (zero GL errors across all rendering modes & overlays on NVIDIA GeForce RTX 4070 Ti SUPER OpenGL 3.3.0 Core)
 
-## Issues Found & Fixed During Phase 1
+## Deferred to Phase 2+ (Not Started)
 
-1. **Windows stdout pipe deadlock in Background Blender mode**: Blender glTF export emits verbose progress to stdout; using an unread `subprocess.PIPE` filled the Windows pipe buffer at Step 7 and blocked Blender. Fixed in `src/forge3d/blender/process.py` by redirecting background stdout/stderr to a temp log file that is read on premature exit and cleaned up on shutdown.
-2. **Diagnostics Python path**: `detector.py` called `shutil.which("python")` (which returned Python 3.15 on `PATH`) instead of `sys.executable`. Fixed to report the actual interpreter (`D:\Forge3D\.venv\Scripts\python.exe`).
-
-## Honest Deferred Items (Not Implemented in Phase 1)
-
-- Local image-to-3D AI inference (`Hunyuan3D-2mv`, `Hunyuan3D-2`, `TripoSG`, `Step1X-3D`, `TRELLIS`, `ComfyUI`) — deferred to **Phase 2**.
-- Multi-angle standardized renders, depth/normal capture, silhouette overlap scoring, and VLM visual inspection — deferred to **Phase 3**.
-- Autonomous refinement loop, headless sculpt alternatives, and region-locked deformation — deferred to **Phase 4**.
-- Automated UV unwrapping, PBR texture synthesis, and baking — deferred to **Phase 5**.
-- Character base meshes, rigging, weight painting, extended overnight orchestration, and Godot export presets — deferred to **Phases 6–9**.
-- Live interactive GUI OpenGL visual check & Live↔Background relaunch manual QA should be performed by the user on the desktop session during Phase 1 review.
+- Local AI image-to-3D generation (`Hunyuan3D-2mv`, `TripoSG`, `Step1X-3D`, `TRELLIS`, `ComfyUI`) — Phase 2.
+- Multi-angle standardized renders, depth/normal capture, silhouette overlap, and VLM inspection — Phase 3.
+- Autonomous refinement loop, headless sculpting, region locks — Phase 4.
+- Materials/UV/texture synthesis & baking, character engine, rigging, extended runs, Godot export — Phases 5–9.
 
 ## Next Gate
 
-Do **not** begin Phase 2 until Phase 1 is reviewed and approved.
+Phase 2 is **NOT** approved yet — awaiting user review of Phase 1.1.

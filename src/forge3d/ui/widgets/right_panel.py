@@ -54,10 +54,13 @@ class RightPanel(QFrame):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.viewport().setObjectName("scrollViewport")
         host = QWidget()
+        host.setObjectName("scrollHost")
         v = QVBoxLayout(host)
-        v.setContentsMargins(6, 8, 6, 6)
-        v.setSpacing(8)
+        v.setContentsMargins(6, 8, 6, 8)
+        v.setSpacing(10)
 
         # Blender launch group
         bgrp = QGroupBox("Blender Session")
@@ -97,7 +100,9 @@ class RightPanel(QFrame):
         pv.addWidget(self.run_demo_btn)
 
         self.steps_list = QListWidget()
-        self.steps_list.setMaximumHeight(195)
+        self.steps_list.setMaximumHeight(210)
+        self.steps_list.setWordWrap(True)
+        self.steps_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for num, label in POTION_STEP_NAMES:
             self.steps_list.addItem(f"[ ] {num}. {label}")
         pv.addWidget(self.steps_list)
@@ -124,6 +129,7 @@ class RightPanel(QFrame):
 
     def _build_inspection_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
         v.setContentsMargins(8, 8, 8, 8)
         v.setSpacing(8)
@@ -167,6 +173,7 @@ class RightPanel(QFrame):
 
     def _build_assistant_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
         v.setContentsMargins(8, 8, 8, 8)
         v.setSpacing(8)

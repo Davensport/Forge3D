@@ -17,6 +17,7 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_viewport_and_mesh.py` | unit | `OrbitCamera` math/presets/projections, `MeshLoader` GLB/OBJ geometry & stats |
 | `tests/test_blender_integration.py` | `blender` | Real headless Blender 5.2 IPC launch, auth token rejection, 8-step Medieval Potion Bottle build, checkpoint save/restore rollback, GLB & BLEND export, `trimesh` verification, clean PID shutdown |
 | `tests/test_ui_smoke.py` | `ui` | Offscreen PySide6 `MainWindow` launch, navigation pages, temp project creation, reference slot addition, clean shutdown |
+| `tests/test_gl_desktop_validation.py` | `ui` + unit | Dark palette luminance check, regression check banning legacy `glBegin`/`glEnd`, and visible real-GPU OpenGL 3.3 Core desktop validation (grid, resize, orbit/pan/zoom, shading, presets, live Blender 5.2 Medieval Potion Bottle, reference overlay, Ghost & Split comparison) |
 
 ### Selective Runs
 
@@ -27,8 +28,13 @@ Run the entire suite from `d:\Forge3D`:
 # Blender 5.2 end-to-end integration test only
 .\.venv\Scripts\python.exe -m pytest -v -m blender
 
-# UI smoke test only
+# UI smoke test only (offscreen)
+$env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest -v -m ui
+
+# Real desktop GPU OpenGL 3.3 Core validation (visible window, NVIDIA GPU)
+Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+.\.venv\Scripts\python.exe -m pytest -v tests/test_gl_desktop_validation.py
 ```
 
 ## 2. Manual Phase 1 Verification Checklist

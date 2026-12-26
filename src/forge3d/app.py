@@ -1,4 +1,4 @@
-"""Qt application bootstrap, High-DPI configuration, and global error dialog."""
+"""Qt application bootstrap, OpenGL 3.3 Core configuration, High-DPI, and global error dialog."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from forge3d import __app_name__, __version__
 from forge3d.config.logging_setup import configure_logging
 from forge3d.config.settings import AppSettings
 from forge3d.ui.main_window import MainWindow
-from forge3d.ui.theme import FORGE3D_QSS
+from forge3d.ui.theme import apply_theme
 
 logger = logging.getLogger(__name__)
 
@@ -35,17 +35,22 @@ def _install_exception_hook(app: QApplication) -> None:
     sys.excepthook = _handle_exc
 
 
+def configure_gl_surface_format() -> QSurfaceFormat:
+    """Configure modern OpenGL 3.3 Core Profile surface format for hardware-accelerated viewport."""
+    fmt = QSurfaceFormat()
+    fmt.setDepthBufferSize(24)
+    fmt.setSamples(4)
+    fmt.setVersion(3, 3)
+    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+    QSurfaceFormat.setDefaultFormat(fmt)
+    return fmt
+
+
 def run_gui() -> int:
     log_path = configure_logging()
     logger.info("Starting %s v%s (log: %s)", __app_name__, __version__, log_path)
 
-    # Compatibility OpenGL format works reliably with studio lighting on all Windows GPU drivers
-    fmt = QSurfaceFormat()
-    fmt.setDepthBufferSize(24)
-    fmt.setSamples(4)
-    fmt.setVersion(2, 1)
-    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
-    QSurfaceFormat.setDefaultFormat(fmt)
+    configure_gl_surface_format()
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -54,8 +59,7 @@ def run_gui() -> int:
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
     app.setOrganizationName("Forge3D")
-    app.setStyle("Fusion")
-    app.setStyleSheet(FORGE3D_QSS)
+    apply_theme(app)
     _install_exception_hook(app)
 
     settings = AppSettings.load()

@@ -280,7 +280,7 @@ class MainWindow(QMainWindow):
         self.h_splitter.addWidget(self.left_panel)
         self.h_splitter.addWidget(self.viewport_panel)
         self.h_splitter.addWidget(self.right_panel)
-        self.h_splitter.setSizes([285, 720, 305])
+        self.h_splitter.setSizes([330, 740, 340])
         self.h_splitter.setStretchFactor(0, 0)
         self.h_splitter.setStretchFactor(1, 1)
         self.h_splitter.setStretchFactor(2, 0)
@@ -861,7 +861,7 @@ class MainWindow(QMainWindow):
         self.left_panel.setVisible(True)
         self.right_panel.setVisible(True)
         self.bottom_panel.setVisible(True)
-        self.h_splitter.setSizes([285, 720, 305])
+        self.h_splitter.setSizes([330, 740, 340])
         self.v_splitter.setSizes([600, 195])
 
     def _show_error(self, title: str, exc: Exception) -> None:

@@ -1,4 +1,4 @@
-"""Left Workspace Panel: Project Assets, 9-slot Reference Manager, Asset Type & Upcoming Gen Settings."""
+"""Left Workspace Panel: Responsive 9-slot Reference Manager, Project Assets, and Settings."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QGuiApplication, QPixmap
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QGuiApplication, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -47,7 +48,7 @@ from forge3d.ui.widgets.reference_editor import ReferenceEditorDialog
 
 
 class ReferenceSlotCard(QFrame):
-    """Interactive drag-and-drop card for one canonical reference slot."""
+    """Compact responsive drag-and-drop card for one canonical reference slot."""
 
     file_dropped = Signal(object, str)  # slot, path
     browse_clicked = Signal(object)     # slot
@@ -61,6 +62,8 @@ class ReferenceSlotCard(QFrame):
         self._item: ReferenceImageItem | None = None
         self.setObjectName("card")
         self.setAcceptDrops(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
         self.setToolTip(f"{spec.label}\n{spec.description}")
 
         root = QVBoxLayout(self)
@@ -68,6 +71,7 @@ class ReferenceSlotCard(QFrame):
         root.setSpacing(4)
 
         header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
         lbl = QLabel(spec.short_label)
         lbl.setStyleSheet("font-weight: 600; font-size: 8.2pt;")
         header.addWidget(lbl)
@@ -77,32 +81,45 @@ class ReferenceSlotCard(QFrame):
         header.addWidget(self.count_lbl)
         root.addLayout(header)
 
-        self.thumb = QLabel("Drop / Browse")
-        self.thumb.setFixedHeight(64)
+        self.thumb = QLabel("Drop / Load")
+        self.thumb.setFixedHeight(60)
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.thumb.setMinimumWidth(0)
         self.thumb.setStyleSheet(
             "background-color: #141618; border: 1px dashed #343C47; border-radius: 3px; "
-            "color: #6C7682; font-size: 7.5pt;"
+            "color: #7D8793; font-size: 7.5pt;"
         )
         root.addWidget(self.thumb)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(3)
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(2)
+
         self.browse_btn = QPushButton("Load")
         self.paste_btn = QPushButton("Paste")
         self.edit_btn = QPushButton("Edit")
         self.del_btn = QPushButton("×")
-        self.del_btn.setFixedWidth(22)
+        self.browse_btn.setToolTip("Browse image file")
+        self.paste_btn.setToolTip("Paste image from clipboard")
+        self.edit_btn.setToolTip("Crop, rotate, mirror, remove background & normalize")
+        self.del_btn.setToolTip("Remove reference from slot")
+
         for b in (self.browse_btn, self.paste_btn, self.edit_btn, self.del_btn):
-            b.setStyleSheet("padding: 1px 4px; min-height: 18px; font-size: 7.5pt;")
+            b.setObjectName("cardBtn")
+            b.setMinimumWidth(0)
+            b.setSizePolicy(QSizePolicy.Policy.Ignored if b is not self.del_btn else QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.del_btn.setFixedWidth(20)
+
         self.browse_btn.clicked.connect(lambda: self.browse_clicked.emit(self.spec.slot))
         self.paste_btn.clicked.connect(lambda: self.paste_clicked.emit(self.spec.slot))
         self.edit_btn.clicked.connect(self._on_edit)
         self.del_btn.clicked.connect(self._on_del)
-        btn_row.addWidget(self.browse_btn)
-        btn_row.addWidget(self.paste_btn)
-        btn_row.addWidget(self.edit_btn)
-        btn_row.addWidget(self.del_btn)
+
+        btn_row.addWidget(self.browse_btn, 1)
+        btn_row.addWidget(self.paste_btn, 1)
+        btn_row.addWidget(self.edit_btn, 1)
+        btn_row.addWidget(self.del_btn, 0)
         root.addLayout(btn_row)
 
         self.edit_btn.setEnabled(False)
@@ -120,7 +137,7 @@ class ReferenceSlotCard(QFrame):
         if not items or project_root is None:
             self._item = None
             self.thumb.setPixmap(QPixmap())
-            self.thumb.setText("Drop / Browse")
+            self.thumb.setText("Drop / Load")
             self.count_lbl.setText("")
             self.edit_btn.setEnabled(False)
             self.del_btn.setEnabled(False)
@@ -131,8 +148,9 @@ class ReferenceSlotCard(QFrame):
         pm = QPixmap(str(proc))
         if not pm.isNull():
             self.thumb.setText("")
+            tw = max(72, self.thumb.width() - 6)
             self.thumb.setPixmap(
-                pm.scaled(112, 60, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                pm.scaled(tw, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             )
         else:
             self.thumb.setText(self._item.source_filename[:14])
@@ -153,6 +171,48 @@ class ReferenceSlotCard(QFrame):
             self.file_dropped.emit(self.spec.slot, local)
 
 
+class _ResponsiveRefScrollArea(QScrollArea):
+    """ScrollArea that switches the reference grid between 1 and 2 columns cleanly with zero H-scroll."""
+
+    def __init__(self, cards: list[ReferenceSlotCard], parent=None) -> None:
+        super().__init__(parent)
+        self._cards = cards
+        self._cols = 0
+
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.viewport().setObjectName("scrollViewport")
+
+        self._host = QWidget()
+        self._host.setObjectName("scrollHost")
+        self._grid = QGridLayout(self._host)
+        self._grid.setContentsMargins(0, 0, 4, 4)
+        self._grid.setSpacing(6)
+        self.setWidget(self._host)
+
+        self._relayout(2)
+
+    def _relayout(self, cols: int) -> None:
+        if cols == self._cols:
+            return
+        self._cols = cols
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for c in range(2):
+            self._grid.setColumnStretch(c, 1 if c < cols else 0)
+        for idx, card in enumerate(self._cards):
+            self._grid.addWidget(card, idx // cols, idx % cols)
+        self._grid.setRowStretch((len(self._cards) + cols - 1) // cols, 1)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        vw = self.viewport().width()
+        target_cols = 2 if vw >= 272 else 1
+        self._relayout(target_cols)
+
+
 class LeftPanel(QFrame):
     """Left dock housing References, Project Assets, and Asset/Generation Settings."""
 
@@ -163,7 +223,7 @@ class LeftPanel(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("panel")
-        self.setMinimumWidth(250)
+        self.setMinimumWidth(220)
         self._project: ProjectManager | None = None
         self._slot_cards: dict[ReferenceSlotType, ReferenceSlotCard] = {}
 
@@ -179,13 +239,15 @@ class LeftPanel(QFrame):
 
     def _build_references_tab(self) -> QWidget:
         wrapper = QWidget()
+        wrapper.setObjectName("tabPage")
         v = QVBoxLayout(wrapper)
-        v.setContentsMargins(4, 6, 4, 4)
+        v.setContentsMargins(6, 6, 4, 4)
         v.setSpacing(6)
 
         conv = QLabel("Left / Right = Subject's anatomical sides")
         conv.setToolTip(ANATOMICAL_CONVENTION_HELP)
-        conv.setStyleSheet("color: #2D9C8F; font-size: 8pt; font-weight: 600;")
+        conv.setWordWrap(True)
+        conv.setStyleSheet("color: #35B3A4; font-size: 8pt; font-weight: 600;")
         v.addWidget(conv)
 
         self.warnings_lbl = QLabel("")
@@ -197,15 +259,8 @@ class LeftPanel(QFrame):
         )
         v.addWidget(self.warnings_lbl)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        grid_host = QWidget()
-        grid = QGridLayout(grid_host)
-        grid.setContentsMargins(0, 0, 2, 0)
-        grid.setSpacing(5)
-
-        for idx, spec in enumerate(REFERENCE_SLOTS):
+        cards: list[ReferenceSlotCard] = []
+        for spec in REFERENCE_SLOTS:
             card = ReferenceSlotCard(spec)
             card.file_dropped.connect(self._on_add_file)
             card.browse_clicked.connect(self._on_browse)
@@ -213,18 +268,20 @@ class LeftPanel(QFrame):
             card.edit_clicked.connect(self._on_edit)
             card.remove_clicked.connect(self._on_remove)
             self._slot_cards[spec.slot] = card
-            grid.addWidget(card, idx // 2, idx % 2)
+            cards.append(card)
 
-        scroll.setWidget(grid_host)
-        v.addWidget(scroll, 1)
+        self.ref_scroll = _ResponsiveRefScrollArea(cards)
+        v.addWidget(self.ref_scroll, 1)
         return wrapper
 
     def _build_assets_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
-        v.setContentsMargins(4, 6, 4, 4)
+        v.setContentsMargins(6, 6, 6, 6)
         lbl = QLabel("Double-click an asset to load it in the viewport:")
         lbl.setObjectName("muted")
+        lbl.setWordWrap(True)
         v.addWidget(lbl)
 
         self.assets_list = QListWidget()
@@ -238,8 +295,9 @@ class LeftPanel(QFrame):
 
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         v = QVBoxLayout(w)
-        v.setContentsMargins(6, 8, 6, 6)
+        v.setContentsMargins(8, 8, 8, 8)
         v.setSpacing(8)
 
         lbl_cat = QLabel("ASSET PIPELINE TYPE")

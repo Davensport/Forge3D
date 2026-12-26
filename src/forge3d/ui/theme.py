@@ -1,17 +1,27 @@
-"""Professional dark charcoal + muted teal/emerald creative software theme."""
+"""Professional dark charcoal + muted teal/emerald creative software theme and QPalette."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication
+
+_CHECK_ICON_PATH = (Path(__file__).resolve().parent / "assets" / "check_white.svg").as_posix()
+
 BG_CANVAS = "#141618"
 BG_PANEL = "#1B1E22"
+BG_GROUP = "#1F2329"
 BG_ELEVATED = "#23272D"
 BG_INPUT = "#171A1E"
 BORDER_SUBTLE = "#2E343D"
+BORDER_STRONG = "#3C4450"
 BORDER_FOCUS = "#2D9C8F"
 
 TEXT_PRIMARY = "#E6EBF0"
-TEXT_SECONDARY = "#9CA6B2"
-TEXT_MUTED = "#6C7682"
+TEXT_SECONDARY = "#A4AFBC"
+TEXT_MUTED = "#8A94A0"
+TEXT_DISABLED = "#5F6873"
 
 ACCENT_TEAL = "#2D9C8F"
 ACCENT_TEAL_HOVER = "#35B3A4"
@@ -20,6 +30,56 @@ WARN_AMBER = "#D29922"
 ERR_CRIMSON = "#B84747"
 ERR_CRIMSON_HOVER = "#CE5555"
 
+
+def build_dark_palette() -> QPalette:
+    """Explicit dark QPalette preventing Windows Light Mode fallbacks in Qt widgets & popups."""
+    p = QPalette()
+    canvas = QColor(BG_CANVAS)
+    panel = QColor(BG_PANEL)
+    elevated = QColor(BG_ELEVATED)
+    inp = QColor(BG_INPUT)
+    text = QColor(TEXT_PRIMARY)
+    text_sec = QColor(TEXT_SECONDARY)
+    text_dis = QColor(TEXT_DISABLED)
+    accent = QColor(ACCENT_TEAL)
+    border = QColor(BORDER_SUBTLE)
+
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        p.setColor(group, QPalette.ColorRole.Window, panel)
+        p.setColor(group, QPalette.ColorRole.WindowText, text)
+        p.setColor(group, QPalette.ColorRole.Base, inp)
+        p.setColor(group, QPalette.ColorRole.AlternateBase, QColor("#1A1D22"))
+        p.setColor(group, QPalette.ColorRole.ToolTipBase, elevated)
+        p.setColor(group, QPalette.ColorRole.ToolTipText, text)
+        p.setColor(group, QPalette.ColorRole.Text, text)
+        p.setColor(group, QPalette.ColorRole.Button, elevated)
+        p.setColor(group, QPalette.ColorRole.ButtonText, text)
+        p.setColor(group, QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
+        p.setColor(group, QPalette.ColorRole.Highlight, accent)
+        p.setColor(group, QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+        p.setColor(group, QPalette.ColorRole.Link, QColor(ACCENT_TEAL_HOVER))
+        p.setColor(group, QPalette.ColorRole.PlaceholderText, QColor(TEXT_MUTED))
+        p.setColor(group, QPalette.ColorRole.Midlight, border)
+        p.setColor(group, QPalette.ColorRole.Dark, canvas)
+        p.setColor(group, QPalette.ColorRole.Shadow, QColor("#0D0E10"))
+
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, text_dis)
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, text_dis)
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, text_dis)
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight, QColor("#283439"))
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.HighlightedText, text_sec)
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, QColor("#16191D"))
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, QColor("#1C1F23"))
+    return p
+
+
+def apply_theme(app: QApplication) -> None:
+    """Apply Fusion style, dark QPalette, and cohesive Forge3D QSS across the entire app."""
+    app.setStyle("Fusion")
+    app.setPalette(build_dark_palette())
+    app.setStyleSheet(FORGE3D_QSS)
+
+
 FORGE3D_QSS = f"""
 * {{
     color: {TEXT_PRIMARY};
@@ -27,8 +87,27 @@ FORGE3D_QSS = f"""
     font-size: 9pt;
 }}
 
-QMainWindow, QDialog, QWidget#rootWidget {{
+QMainWindow, QDialog, QMessageBox, QWidget#rootWidget {{
     background-color: {BG_CANVAS};
+}}
+
+QWidget#tabPage, QWidget#scrollHost, QWidget#scrollViewport {{
+    background-color: {BG_PANEL};
+    border: none;
+}}
+
+QScrollArea {{
+    background-color: {BG_PANEL};
+    border: none;
+}}
+
+QScrollArea > QWidget > QWidget {{
+    background-color: {BG_PANEL};
+}}
+
+QAbstractScrollArea::corner {{
+    background-color: {BG_PANEL};
+    border: none;
 }}
 
 QMenuBar {{
@@ -49,18 +128,25 @@ QMenuBar::item:selected {{
 
 QMenu {{
     background-color: {BG_PANEL};
-    border: 1px solid {BORDER_SUBTLE};
+    border: 1px solid {BORDER_STRONG};
     padding: 4px;
 }}
 
 QMenu::item {{
     padding: 5px 24px 5px 12px;
     border-radius: 3px;
+    color: {TEXT_PRIMARY};
 }}
 
 QMenu::item:selected {{
     background-color: {ACCENT_TEAL};
     color: #FFFFFF;
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {BORDER_SUBTLE};
+    margin: 4px 8px;
 }}
 
 QFrame#panel, QWidget#panel {{
@@ -85,8 +171,20 @@ QFrame#card {{
     border-radius: 4px;
 }}
 
+QFrame#toolbarSep {{
+    color: {BORDER_STRONG};
+    background-color: {BORDER_STRONG};
+    max-width: 1px;
+    margin: 3px 3px;
+}}
+
+QLabel {{
+    background-color: transparent;
+    color: {TEXT_PRIMARY};
+}}
+
 QLabel#sectionTitle {{
-    font-size: 8.5pt;
+    font-size: 8pt;
     font-weight: 600;
     color: {TEXT_SECONDARY};
     text-transform: uppercase;
@@ -101,7 +199,7 @@ QLabel#pageTitle {{
 
 QLabel#muted {{
     color: {TEXT_MUTED};
-    font-size: 8.5pt;
+    font-size: 8.2pt;
 }}
 
 QLabel#secondary {{
@@ -127,33 +225,80 @@ QLabel#bannerUpcoming {{
     font-size: 8pt;
 }}
 
+QCheckBox {{
+    background-color: transparent;
+    color: {TEXT_PRIMARY};
+    spacing: 7px;
+    padding: 2px 0px;
+}}
+
+QCheckBox:disabled {{
+    color: {TEXT_DISABLED};
+}}
+
+QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    background-color: {BG_INPUT};
+    border: 1px solid {BORDER_STRONG};
+}}
+
+QCheckBox::indicator:hover {{
+    border-color: {ACCENT_TEAL};
+}}
+
+QCheckBox::indicator:checked {{
+    background-color: {ACCENT_TEAL};
+    border-color: {ACCENT_TEAL_HOVER};
+    image: url("{_CHECK_ICON_PATH}");
+}}
+
+QCheckBox::indicator:disabled {{
+    background-color: #1A1D22;
+    border-color: #2B3038;
+}}
+
 QPushButton {{
     background-color: {BG_ELEVATED};
     border: 1px solid {BORDER_SUBTLE};
     border-radius: 3px;
     padding: 4px 10px;
     min-height: 22px;
+    color: {TEXT_PRIMARY};
 }}
 
 QPushButton:hover {{
     background-color: #2C323A;
-    border-color: #434C59;
+    border-color: #46505D;
 }}
 
 QPushButton:pressed {{
-    background-color: #1F2329;
+    background-color: #1E2228;
 }}
 
 QPushButton:disabled {{
-    background-color: #1C1F23;
+    background-color: #1A1D21;
     border-color: #262B32;
-    color: {TEXT_MUTED};
+    color: {TEXT_DISABLED};
 }}
 
 QPushButton:checked {{
-    background-color: rgba(45, 156, 143, 0.22);
+    background-color: rgba(45, 156, 143, 0.24);
     border-color: {ACCENT_TEAL};
     color: #FFFFFF;
+}}
+
+QPushButton#toolbarBtn {{
+    padding: 3px 8px;
+    min-height: 24px;
+    font-size: 8.3pt;
+}}
+
+QPushButton#cardBtn {{
+    padding: 2px 4px;
+    min-height: 20px;
+    font-size: 7.7pt;
 }}
 
 QPushButton#primaryBtn {{
@@ -213,6 +358,7 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     border: 1px solid {BORDER_SUBTLE};
     border-radius: 3px;
     padding: 3px 6px;
+    color: {TEXT_PRIMARY};
     selection-background-color: {ACCENT_TEAL};
 }}
 
@@ -220,15 +366,32 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBo
     border-color: {BORDER_FOCUS};
 }}
 
+QLineEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
+    background-color: #16181C;
+    border-color: #262B32;
+    color: {TEXT_DISABLED};
+}}
+
 QComboBox::drop-down {{
     border: none;
     width: 18px;
+    background-color: transparent;
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {BG_ELEVATED};
+    border: 1px solid {BORDER_STRONG};
+    color: {TEXT_PRIMARY};
+    selection-background-color: {ACCENT_TEAL};
+    selection-color: #FFFFFF;
+    outline: none;
 }}
 
 QTabWidget::pane {{
     border: 1px solid {BORDER_SUBTLE};
     background-color: {BG_PANEL};
     border-radius: 3px;
+    top: -1px;
 }}
 
 QTabBar::tab {{
@@ -250,6 +413,7 @@ QTabBar::tab:selected {{
 
 QTabBar::tab:hover:!selected {{
     background-color: {BG_ELEVATED};
+    color: {TEXT_PRIMARY};
 }}
 
 QTableWidget, QListWidget, QTreeWidget {{
@@ -258,6 +422,7 @@ QTableWidget, QListWidget, QTreeWidget {{
     border-radius: 3px;
     alternate-background-color: #1A1D22;
     gridline-color: #252A32;
+    color: {TEXT_PRIMARY};
 }}
 
 QTableWidget::item:selected, QListWidget::item:selected, QTreeWidget::item:selected {{
@@ -283,6 +448,7 @@ QProgressBar {{
     text-align: center;
     height: 15px;
     font-size: 8pt;
+    color: {TEXT_PRIMARY};
 }}
 
 QProgressBar::chunk {{
@@ -292,7 +458,7 @@ QProgressBar::chunk {{
 
 QSlider::groove:horizontal {{
     height: 4px;
-    background: {BORDER_SUBTLE};
+    background: {BORDER_STRONG};
     border-radius: 2px;
 }}
 
@@ -301,6 +467,10 @@ QSlider::handle:horizontal {{
     width: 12px;
     margin: -4px 0;
     border-radius: 6px;
+}}
+
+QSlider::handle:horizontal:hover {{
+    background: {ACCENT_TEAL_HOVER};
 }}
 
 QSplitter::handle {{
@@ -342,15 +512,20 @@ QScrollBar::handle:horizontal {{
     border-radius: 4px;
 }}
 
+QScrollBar::handle:horizontal:hover {{
+    background: #485260;
+}}
+
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
     width: 0;
 }}
 
 QGroupBox {{
+    background-color: {BG_GROUP};
     border: 1px solid {BORDER_SUBTLE};
     border-radius: 4px;
-    margin-top: 8px;
-    padding: 8px 6px 6px 6px;
+    margin-top: 10px;
+    padding: 12px 8px 8px 8px;
     font-weight: 600;
     color: {TEXT_SECONDARY};
 }}
@@ -358,13 +533,15 @@ QGroupBox {{
 QGroupBox::title {{
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 8px;
-    padding: 0 4px;
+    left: 10px;
+    padding: 0 5px;
+    background-color: {BG_GROUP};
+    color: #B4BEC9;
 }}
 
 QToolTip {{
     background-color: {BG_ELEVATED};
-    border: 1px solid {BORDER_SUBTLE};
+    border: 1px solid {BORDER_STRONG};
     color: {TEXT_PRIMARY};
     padding: 4px 6px;
 }}
