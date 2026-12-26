@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis *(Milestones 3A–3D Complete; Phase 3E Hybrid Inspection v5 Validated Across 3 Tiers — Deterministic CV Ready, VLM Precision Still Below Autonomous-Refinement Gate)*  
+**Current Phase**: Phase 3 Closed (Deterministic-First Hybrid Architecture Adopted) — Phase 4 Architectural Plan Ready for Review ([PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md))  
 **Last Updated**: 2026-12-26  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
@@ -76,6 +76,16 @@
 - VLM-only precision & localization accuracy gap: `Qwen3-VL-8B` uncorroborated `count_mismatch`/`missing_component`/`extra_or_duplicated_component` claims still generate false positives with loose/misplaced bboxes (`0/8` GT accuracy on Tier-3 VLM-only items vs `4/4` on CV-backed items), and Stage 1 latency averages `8.56s/img`.
 - Intermittent cold-start `2.15–3.38s` OpenGL 3.3 Core driver context creation stall inside `win.show()` → `GLViewportWidget.resizeEvent` right after heavy GPU inference (captured in `gui_freeze_dumps.log`; runtime remains `<= 141.2 ms`).
 
+### Phase 3 Formal Readiness Classification
+
+| Layer | Classification | Summary |
+| --- | --- | --- |
+| **A. Deterministic Mesh Integrity** | **Implemented & Validated** | Production-ready `O(F)` measurement; cleanup still requires safety guards |
+| **B. Deterministic Reference & Silhouette CV** | **Implemented & Validated** *(outer envelope)* | `100.0%` precision, `88.9%` recall (`8/9`), `100%` Tier-3 GT localization, `0/4` control FPs; blind to interior-only seams |
+| **C. AI-Assisted Semantic Inspection (`Qwen3-VL-8B`)** | **Experimental / Advisory-Only** | `99.5%` JSON valid, `74.6%` peak RAM, `10.5–21.4×` warm cache; `~41%` precision & `0/8` Tier-3 GT accuracy — **never** edit-authoritative |
+| **D. Hybrid Evidence Aggregation** | **Implemented & Validated** *(advisory)* | `100%` (`9/9`) recall across controlled defects, non-erasure provenance; requires Authority Gating for Phase 4 |
+| **E. Autonomous Repair Authorization** | **Not Implemented** *(gated)* | Read-only hooks exist in `agent_interface.py`; zero autonomous edits implemented yet |
+
 ## Next Gate
 
-**Do NOT begin Phase 4 / 4.5 autonomous sculpting yet as a fully VLM-driven loop.** The **deterministic geometry + Phase 3B+ CV layer IS solid enough** to gate targeted outer-silhouette/opening/asymmetry repairs (high precision, `100%` measured localization accuracy on Tier-3 holdout). **VLM-only uncorroborated claims** are **NOT** yet reliable enough (`~41%` precision) to autonomously trigger mesh edits — keep them strictly advisory / human-confirmed, or tighten VLM-only promotion to require multi-view corroboration before enabling autonomous Phase 4 edits.
+Review [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) (Deterministic-First Authority Model, staged Phase 4A–4D plan, 19-operation Risk Matrix, Advanced Inspection Roadmap, and Milestone 4A acceptance criteria) before authorizing Phase 4 implementation. **Do NOT begin Phase 4 / 4.5 code edits until approved.**

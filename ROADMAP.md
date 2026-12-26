@@ -1,6 +1,6 @@
 # Forge3D Development Roadmap
 
-## Phase 1 — Foundation & Blender Integration *(Current)*
+## Phase 1 — Foundation & Blender Integration *(Complete & Verified)*
 - [x] Environment inspection & documentation baseline
 - [x] Isolated Python 3.13 virtual environment & PySide6 desktop shell
 - [x] Interactive OpenGL 3D viewport (Solid, Material Preview, Wireframe, Compare, Reference Overlay)
@@ -12,26 +12,27 @@
 - [x] Pause / Resume / Stop / PID-scoped Emergency Stop / Checkpoint save & restore
 - [x] Hardware/VRAM monitor, diagnostics, Windows launch scripts, automated tests
 
-## Phase 2 — Local Image-to-3D Generation *(Implementation Complete — Awaiting Weight Download Approval for Live Benchmarks)*
+## Phase 2 — Local Image-to-3D Generation *(Complete & Live-Verified)*
 - [x] Isolated AI worker environment (`D:\Forge3D\.venv-ai`, PyTorch `2.14.1+cu126`, `hy3dgen v2.0.2` `--no-deps`)
 - [x] Backend adapter abstraction (`GenerationBackendAdapter`) + `Hunyuan3DLocalBackend` over authenticated localhost IPC
 - [x] Functioning Model Manager (exact HF manifests, pre-download confirmation, resumable HTTP Range download, SHA-256 + safetensors header verification, Load/Unload/Remove)
 - [x] Multiview reference preprocessing & preview (aspect-preserving 512×512 cutouts, verified anatomical Left/Right alignment, explicit retained view reporting)
 - [x] 13-state generation job runner, sequential VRAM candidate generation, cancellation, CUDA OOM handling, non-destructive validation, Blender `Forge3D_Generated` import
-- [ ] Download `tencent/Hunyuan3D-2mv` weights (`4.59 GiB`, pending user confirmation) & run genuine single-view/multiview benchmarks on asymmetric test asset
+- [x] Downloaded & verified `tencent/Hunyuan3D-2mv` (`4.59 GiB`, SHA-256 verified) and completed live offline GPU single-view/multiview benchmarks on RTX 4070 Ti SUPER
+- [x] Phase 2.1 async `O(F)` mesh loading/validation, `GuiResponsivenessWatchdog` stack dumps, clean startup Cube removal, parent PID watchdog & project recovery
 
-## Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis *(3A–3D Complete; 3E Gated on VLM Weight Approval)*
-- [x] **3A**: Standardized 10-angle nondestructive Blender 5.2 inspection rendering pipeline (`clay`, `silhouette`, `depth`, `normal`, `ao`, `wireframe`, `original_material`, content-addressed cache), viewport lighting presets (`Neutral Studio`, `Sculpt Inspection`, `Soft Studio`, `High Contrast`, `Original Material`), clay shader, exposure, grid-below-asset controls, fixed progress reporting, and on-demand Blender EEVEE Studio Preview
-- [x] **3B**: Deterministic `O(F)` / `O(F log F)` geometry inspection engine (non-manifold, boundary loops, degenerate, NaN/Inf, duplicates, connected components & floater heuristic, inconsistent winding, watertight/volume, aspect ratios, polygon density, bounded self-intersection/thin-region/curvature checks) + isotropic reference-to-model silhouette comparison with Red/Blue missing/excess overlays & asymmetry consistency
+## Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis *(3A–3E Implemented & Evaluated — Deterministic-First Hybrid Architecture Adopted)*
+- [x] **3A**: Standardized 10-angle nondestructive Blender 5.2 inspection rendering pipeline (`clay`, `silhouette`, `depth`, `normal`, `ao`, `wireframe`, `original_material`, content-addressed cache, `pipeline_version=3`), viewport lighting presets (`Neutral Studio`, `Sculpt Inspection`, `Soft Studio`, `High Contrast`, `Original Material`), clay shader, exposure, grid-below-asset controls, fixed progress reporting, and on-demand Blender EEVEE Studio Preview
+- [x] **3B**: Deterministic `O(F)` / `O(F log F)` geometry inspection engine (non-manifold, boundary loops, degenerate, NaN/Inf, duplicates, connected components & floater heuristic, inconsistent winding, watertight/volume, aspect ratios, polygon density, bounded self-intersection/thin-region/curvature checks) + Phase 3B+ multi-start isotropic silhouette comparison, thickness filtering, negative-space opening detection (`filled_opening`/`extra_opening`), and front/back + L/R asymmetry axes
 - [x] **3C**: Depth-aware visibility-correct 2D→3D region projection, manual rectangular ROI selector, regional reference provenance & 1024px close-ups, versioned Pydantic inspection report schemas, SQLite indexing, JSON/HTML export, transparent 8-indicator Quality Scorecard (`N/A` when unmeasured), candidate report diffs, read-only agent advisory interfaces, and full Inspect Workspace UI
-- [x] **3D**: Centralized `GpuResourceManager` (sequential residency, VRAM reserve, OOM recovery, pinning), interchangeable `VisionBackendAdapter` (`LlamaCppVisionBackend` + `TransformersVisionBackend`), category-specific anti-hallucination prompts (`CHARACTER`, `ORGANIC`, `PRECISION`, `PROP`), bounded-retry structured JSON validation, `.gguf` header verification, and Model Manager/Settings integration
-- [ ] **3E**: Download approved local Qwen3-VL weights + `llama.cpp` runtime and run genuine offline VLM inspection benchmarks across all 4 read-only benchmark projects
+- [x] **3D**: Centralized `GpuResourceManager` (sequential residency, VRAM reserve, OOM recovery, pinning), interchangeable `VisionBackendAdapter` (`LlamaCppVisionBackend`, `ExternalOpenAIVisionBackend`, `TransformersVisionBackend`), category-specific anti-hallucination prompts, bounded-retry structured JSON validation, `.gguf` header verification, and Model Manager/Settings integration
+- [x] **3E**: Installed & verified `Qwen3-VL-8B-Instruct Q8_0` + `F16 mmproj` (`9.19 GiB`, zero extra deps); implemented **Observe-Then-Compare (`obs_v5`) + Hybrid Fusion (`hybrid.py`) + GT Evaluator (`eval_metrics.py`)**; completed frozen 3-tier validation. **Readiness split**: Deterministic mesh & CV layers validated (`100%` CV precision, `88.9%` recall, `100%` fresh holdout localization accuracy, `0/4` control FPs); uncorroborated VLM-only findings remain **advisory-only** (`~41%` precision, `0/8` Tier-3 GT accuracy). See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) §1.
 
-## Phase 4 — Autonomous Blender Modeling and Sculpting
-- Structured agent loop: Observe → Plan → Checkpoint → Modify → Render → Evaluate → Accept/Revert
-- Direct `bmesh` sculpting alternatives for headless execution alongside Live GUI brush tools
-- Stall detection, regression protection, natural-language intervention parsing
-- Region-specific geometry locking (vertex group protection across refinement passes)
+## Phase 4 — Reversible, Deterministic-First Geometry Refinement *(Planned — See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md))*
+- [ ] **4A — Transactional Repair Loop & Deterministic T0/T1 Proof**: Immutable raw SHA-256 guard, `WorkingCopySandbox`, `RepairTransaction`, `DefectCluster` consolidation, Deterministic-First Authority Gate (AI-only findings **never** auto-edit), SQLite `refinement_runs`/`refinement_steps`, T0/T1 cleanup + safe boolean opening/excess carving, protected-region invariance checks, and automatic rollback (validated on controlled procedural defects first)
+- [ ] **4B — Protected Deformation Masks & Silhouette Correction**: Blender vertex groups (`Forge3D_Target_*`, `Forge3D_Lock_*`), multi-candidate parameter search, headless `bmesh` falloff displacement against verified CV silhouette discrepancies
+- [ ] **4C — Supervised Multi-Step Refinement & Surface Relief Ops**: Masked smoothing/sharpening, `separate_components`, symmetry-safe operations, human-confirmed Tier 2/3 promotion workflow
+- [ ] **4D — Live Blender Sync, Approval Workspace UI & Budget Governance**: 4 approval modes (`Suggest-Only`, `Approve-Each`, `Supervised-Auto-Safe`, `Bounded-Auto-Verified`), before/after comparison UI, stall detection, resource budgets, Pause/Stop/Emergency Stop rollback, and Live Blender `Forge3D_Refined` sync
 
 ## Phase 4.5 — Regional Reconstruction and Component Integration
 - Independent high-resolution generation of localized regions (heads, hands, boots, equipment, mechanical parts) using dedicated regional references

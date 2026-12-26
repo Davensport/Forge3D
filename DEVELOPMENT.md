@@ -32,15 +32,19 @@ Forge3D/
     project/                      # Atomic project manager, recovery & safe exporter
     models/                       # Model catalog, resumable downloader & ModelManagerService
     generation/                   # Phase 2 preprocessor, validator, worker_server, backends, job_runner
+    inspection/                   # Phase 3 renderer, O(F) geometry, CV comparison, hybrid fusion, regions, reports, eval_metrics
+    vision/                       # Phase 3D/3E prompts, Observe-Then-Compare v5, loopback llama.cpp/external/transformers backends
     references/                   # 9-slot definitions & OpenCV processor
     tools/                        # Extensible Pydantic-validated tool registry
     blender/                      # Detector, IPC client, PID manager, bridge
     viewport/                     # Fast O(F) mesh loader, OrbitCamera, OpenGL 3.3 Core widget
-    ui/                           # Theme, icons, async_tasks, widgets (incl. GenerationPanel), nav pages, MainWindow
-  tests/                          # Unit, Blender integration & UI smoke tests
+    ui/                           # Theme, icons, async_tasks, widgets (incl. GenerationPanel, InspectionPanel), nav pages, MainWindow
+  tests/                          # Unit, Blender integration, UI smoke & real-GPU GL tests
   launch_forge3d.ps1              # PowerShell launcher
   launch_forge3d.bat              # Double-click Windows batch launcher
 ```
+
+See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) for the Phase 3 readiness classification, Deterministic-First Authority Model, and staged Phase 4 implementation plan (planning only — do not begin Phase 4 implementation until approved).
 
 ## 3. Coding Standards
 
