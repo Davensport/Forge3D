@@ -177,6 +177,41 @@ class CleanBooleanResidualFragmentsParams(BaseModel):
     max_fragment_area_ratio: float = Field(default=0.08, gt=0.0, le=0.25)
 
 
+class BuildDeformationMaskParams(BaseModel):
+    object_name: str = ""
+    mask_spec: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeformLocalizedRegionParams(BaseModel):
+    object_name: str = ""
+    mode: str = Field(
+        default="contour_pull",
+        pattern="^(normal_push_pull|directional_displace|proportional_adjust|contour_pull|surface_project)$",
+    )
+    mask_spec: dict[str, Any] = Field(default_factory=dict)
+    displacement_scale_norm: float = Field(default=0.03, ge=-0.5, le=0.5)
+    max_displacement_norm: float = Field(default=0.12, gt=0.0, le=0.5)
+    direction_blender: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    control_points_blender: list[dict[str, Any]] | None = None
+    transition_smoothing_passes: int = Field(default=1, ge=0, le=6)
+    smoothing_factor: float = Field(default=0.25, ge=0.0, le=0.5)
+    enforce_internal_safety: bool = True
+
+
+class BlendSeamAndCleanupResidualParams(BaseModel):
+    object_name: str = ""
+    mode: str = Field(
+        default="remove_embedded_carved_stub",
+        pattern="^(remove_embedded_carved_stub|project_and_blend_seam)$",
+    )
+    allowed_stub_bboxes_blender: list[list[list[float]]] | None = None
+    protected_bounds_blender: list[list[list[float]]] | None = None
+    mask_spec: dict[str, Any] | None = None
+    max_stub_area_ratio: float = Field(default=0.12, gt=0.0, le=0.35)
+    blend_strength: float = Field(default=0.65, ge=0.0, le=1.0)
+    smoothing_passes: int = Field(default=2, ge=0, le=6)
+
+
 class AssignMaterialParams(BaseModel):
     object_name: str = ""
     material_name: str = "ForgeMaterial"
@@ -429,6 +464,27 @@ def build_default_tool_registry() -> ToolRegistry:
             description="T2: Remove ONLY explicitly authorized detached post-boolean residual fragments disjoint from protected bounds.",
             phase_target="Phase 4A.1",
             params_model=CleanBooleanResidualFragmentsParams,
+        ),
+        ToolDefinition(
+            name="build_deformation_mask",
+            category=ToolCategory.GEOMETRY,
+            description="T0: Build or rebuild persistent geodesic Forge3D_Target_* and Forge3D_Lock_* Blender vertex groups.",
+            phase_target="Phase 4B",
+            params_model=BuildDeformationMaskParams,
+        ),
+        ToolDefinition(
+            name="deform_localized_region",
+            category=ToolCategory.GEOMETRY,
+            description="T2: Topology-preserving localized deformation weighted by geodesic vertex-group masks with sharp/UV/material/component guards.",
+            phase_target="Phase 4B",
+            params_model=DeformLocalizedRegionParams,
+        ),
+        ToolDefinition(
+            name="blend_seam_and_cleanup_residual",
+            category=ToolCategory.GEOMETRY,
+            description="T2: Safely remove embedded carved boolean stubs (protected-coverage checked) or project/blend a connected seam bump.",
+            phase_target="Phase 4B",
+            params_model=BlendSeamAndCleanupResidualParams,
         ),
         ToolDefinition(
             name="assign_pbr_material",

@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import asymmetric_test_asset, geometry_ops, inspection_render, potion_bottle, repair_ops
+from . import asymmetric_test_asset, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -170,6 +170,32 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p.get("allowed_fragment_bboxes_blender"),
         p.get("protected_bounds_blender"),
         float(p.get("max_fragment_area_ratio", 0.08)),
+    ),
+    "build_deformation_mask": lambda p: deform_ops.build_deformation_mask(
+        p.get("object_name", ""),
+        p.get("mask_spec"),
+    ),
+    "deform_localized_region": lambda p: deform_ops.deform_localized_region(
+        p.get("object_name", ""),
+        str(p.get("mode", "contour_pull")),
+        p.get("mask_spec"),
+        float(p.get("displacement_scale_norm", 0.03)),
+        float(p.get("max_displacement_norm", 0.12)),
+        p.get("direction_blender"),
+        p.get("control_points_blender"),
+        int(p.get("transition_smoothing_passes", 1)),
+        float(p.get("smoothing_factor", 0.25)),
+        bool(p.get("enforce_internal_safety", True)),
+    ),
+    "blend_seam_and_cleanup_residual": lambda p: deform_ops.blend_seam_and_cleanup_residual(
+        p.get("object_name", ""),
+        str(p.get("mode", "remove_embedded_carved_stub")),
+        p.get("allowed_stub_bboxes_blender"),
+        p.get("protected_bounds_blender"),
+        p.get("mask_spec"),
+        float(p.get("max_stub_area_ratio", 0.12)),
+        float(p.get("blend_strength", 0.65)),
+        int(p.get("smoothing_passes", 2)),
     ),
     "assign_pbr_material": lambda p: geometry_ops.assign_pbr_material(
         p.get("object_name", ""),

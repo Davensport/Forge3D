@@ -154,6 +154,8 @@ class RepairTransaction:
         extra_target_aabbs_blender: list[list[list[float]]] | None = None,
         skip_post_render: bool = False,
         allow_partial_repair_acceptance: bool = True,
+        dry_run_no_commit: bool = False,
+        preserve_candidate_glb: bool = False,
         geo_config: GeometryCheckConfig | None = None,
     ) -> None:
         self.bridge = bridge
@@ -180,7 +182,13 @@ class RepairTransaction:
         self.extra_target_aabbs_blender = extra_target_aabbs_blender
         self.skip_post_render = skip_post_render
         self.allow_partial_repair_acceptance = allow_partial_repair_acceptance
+        self.dry_run_no_commit = dry_run_no_commit
+        self.preserve_candidate_glb = preserve_candidate_glb
         self.geo_config = geo_config or GeometryCheckConfig()
+        self.tool_result: dict[str, Any] = {}
+        self.heatmap_samples: list[list[float]] = []
+        self.saved_candidate_glb_path: Path | None = None
+        self.saved_candidate_blend_path: Path | None = None
 
         self.step = RefinementStepRecord(
             run_id=run_id,
@@ -306,13 +314,25 @@ class RepairTransaction:
                 self.inject_failure_fn()
 
             if self.execute_tool_fn is not None:
-                self.execute_tool_fn(self.bridge)
+                res = self.execute_tool_fn(self.bridge)
+                if isinstance(res, dict):
+                    self.tool_result = res
+                    if isinstance(res.get("mask_stats"), dict):
+                        self.step.mask_stats = dict(res["mask_stats"])
+                    if isinstance(res.get("heatmap_samples"), list):
+                        self.heatmap_samples = list(res["heatmap_samples"])
             else:
-                self.bridge.execute_tool(
+                res = self.bridge.execute_tool(
                     self.proposal.operation_name,
                     self.proposal.params,
                     timeout=self.operation_timeout_seconds,
                 )
+                if isinstance(res, dict):
+                    self.tool_result = res
+                    if isinstance(res.get("mask_stats"), dict):
+                        self.step.mask_stats = dict(res["mask_stats"])
+                    if isinstance(res.get("heatmap_samples"), list):
+                        self.heatmap_samples = list(res["heatmap_samples"])
 
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise InterruptedError("cancelled_after_tool_call")
@@ -423,6 +443,49 @@ class RepairTransaction:
         if self.proposal.cutter_spec and self.proposal.cutter_spec.cutter_bounds_blender:
             target_aabb = self.proposal.cutter_spec.cutter_bounds_blender
             proj_aabbs.append(target_aabb)
+        elif isinstance(self.proposal.params.get("mask_spec"), dict):
+            ms_p = self.proposal.params["mask_spec"]
+            tb_ms = ms_p.get("target_bounds_blender")
+            if tb_ms and len(tb_ms) == 2:
+                target_aabb = tb_ms
+                if self.proposal.operation_name == "deform_localized_region":
+                    # Expand the 2D eval_mask projection ONLY by the authorized geodesic falloff
+                    # radius, clamped away from any protected box where target_bounds does not
+                    # already overlap (keeps protected_mask_iou_min=0.995 & locked_disp<=1e-4 strict).
+                    try:
+                        fr_norm = float(ms_p.get("falloff_radius_norm", 0.0))
+                    except Exception:
+                        fr_norm = 0.0
+                    if fr_norm > 0.0 and self.before_geo is not None:
+                        bmin_g = self.before_geo.bounds_min or [-0.5, -0.5, 0.0]
+                        bmax_g = self.before_geo.bounds_max or [0.5, 0.5, 1.0]
+                        diag_est = max(
+                            1e-4,
+                            sum((float(bmax_g[k]) - float(bmin_g[k])) ** 2 for k in range(3)) ** 0.5,
+                        )
+                        pad = fr_norm * diag_est
+                        t0 = [min(float(tb_ms[0][k]), float(tb_ms[1][k])) for k in range(3)]
+                        t1 = [max(float(tb_ms[0][k]), float(tb_ms[1][k])) for k in range(3)]
+                        exp0 = [t0[k] - pad for k in range(3)]
+                        exp1 = [t1[k] + pad for k in range(3)]
+                        for pr in self.protected_regions:
+                            if len(pr.bounds_3d_blender) != 2:
+                                continue
+                            p0 = [min(float(pr.bounds_3d_blender[0][k]), float(pr.bounds_3d_blender[1][k])) for k in range(3)]
+                            p1 = [max(float(pr.bounds_3d_blender[0][k]), float(pr.bounds_3d_blender[1][k])) for k in range(3)]
+                            # Only clamp if expanded box overlaps protected box
+                            if all(exp1[k] >= p0[k] and p1[k] >= exp0[k] for k in range(3)):
+                                for k in range(3):
+                                    # Clamp only axes where original target_bounds does NOT overlap protected box
+                                    if t1[k] < p0[k]:
+                                        exp1[k] = min(exp1[k], p0[k])
+                                    elif t0[k] > p1[k]:
+                                        exp0[k] = max(exp0[k], p1[k])
+                        proj_aabbs.append([exp0, exp1])
+                    else:
+                        proj_aabbs.append(tb_ms)
+                else:
+                    proj_aabbs.append(tb_ms)
         for eb in self.extra_target_aabbs_blender or []:
             if len(eb) == 2:
                 proj_aabbs.append(eb)
@@ -482,6 +545,9 @@ class RepairTransaction:
             target_region_aabb_blender=target_aabb,
             extra_target_aabbs_blender=self.extra_target_aabbs_blender,
             allow_partial_repair_acceptance=self.allow_partial_repair_acceptance,
+            deform_diagnostics=(
+                self.tool_result if self.proposal.operation_name == "deform_localized_region" else None
+            ),
         )
         self.step.eval_ms = round((time.monotonic() - eval_core_t0) * 1000.0, 2)
         self.step.outcome = self.verdict.outcome
@@ -492,8 +558,25 @@ class RepairTransaction:
         self.step.metrics_after["repair_outcome"] = self.verdict.outcome.value
         if self.step.residual_analysis:
             self.step.metrics_after["residual_analysis"] = self.step.residual_analysis
+        if self.verdict.deformation_metrics:
+            self.step.metrics_after["deformation_metrics"] = dict(self.verdict.deformation_metrics)
         self.step.protected_eval = self.verdict.protected_eval.model_dump()
         self.step.rejection_reasons = list(self.verdict.rejection_reasons)
+
+        if self.dry_run_no_commit:
+            # Multi-candidate evaluation mode: keep sandbox accepted mesh untouched;
+            # optionally preserve candidate GLB/BLEND for winning promotion or visual strip.
+            if self.preserve_candidate_glb and cand_glb.exists():
+                self.saved_candidate_glb_path = cand_glb
+                self.saved_candidate_blend_path = cand_blend if cand_blend.exists() else None
+            else:
+                if self.candidate_dir is not None:
+                    self.sandbox.cleanup_candidate_dir(self.candidate_dir)
+            self.step.verdict = "accepted" if self.verdict.accepted else "rejected"
+            self.step.candidate_glb_path = str(self.saved_candidate_glb_path or "")
+            self.sandbox.update_journal(active_tx_state="", active_step_id="", active_candidate_dir="")
+            _persist_step(self.db, self.step)
+            return self.step, self.verdict
 
         if not self.verdict.accepted:
             reason = "; ".join(self.verdict.rejection_reasons[:5]) or "acceptance_gate_rejected"

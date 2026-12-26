@@ -267,3 +267,26 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 | `Repaired Re-Exported GLB` | `8,894,276` | `247,037` | `247,037` | `494,090` | `0` | `0` | `0` | `False` |
 
 - **Standalone Embedded Report**: `milestone4a1_proof/milestone4a1_report.html` (`4.83 MB`, all PNGs base64-embedded).
+
+## 7. Milestone 4B Protected Deformation, Multi-View Silhouette & Seam Cleanup Verification (2026-12-26)
+
+- **Offscreen Full Regression Suite**: **`98 passed, 1 skipped in 99.85s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Phase 4B Tier 1 + Tier 2 Suite**: **`10 passed in 12.74s`** (`test_phase4b_unit.py`: 7; `test_phase4b_blender_integration.py`: 3, including FingerA/FingerB 5 mm gap isolation with FingerB moving exact `0.0`).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 5.73s`**.
+- **Visible Desktop Validation (`scripts/validate_phase3_desktop.py`)**: **`max_stall_ms=228.8 ms`, `stalls_over_250ms=0`, `gl_errors=0`**, `0` orphaned `blender`/`llama-server` processes.
+- **Tier 3 Frozen Validation (`scripts/run_phase4b_validation.py --stage all`, `798.99s`, peak RSS `116.1 MiB`, code frozen before holdouts & real-world)**:
+  - **Controlled Dev Deformation (9/11 `fully_repaired`, `worst_v=+0.000`, `locked_disp=0.000000`; 2 honestly kept baseline)**:
+    - Passed: `def_oversized_protrusion` (`0.965→0.978`), `def_curved_silhouette` (`0.960→0.965`), `def_outward_bulge` (`0.961→0.967`), `def_inward_dent` (`0.967→0.981`), `def_incorrect_taper` (`0.801→0.813`), `def_distorted_curved_horn` (`0.873→0.898`), `def_distorted_tail` (`0.902→0.910`), `def_thin_protected_neighbor` (`0.946→0.955`), `def_nearby_disconnected_surfaces` (`0.827→0.852`).
+    - Kept baseline (strict safety gates): `def_undersized_protrusion` (`self_intersection` `19→38..53`), `def_hard_mechanical_edges` (`min_shrink < 0.35`).
+  - **Negative Controls & Conflict/Perspective Guards (4/4 PASS)**: `neg_4b_intentional_asymmetry`, `neg_4b_conflicting_multiview` (declined opposite-sign), `neg_4b_ambiguous_perspective` (declined), `neg_4b_already_correct`.
+  - **Milestone 4A.1 Residual Seam Cleanup (3/3 PASS)**: `t3_duplicated_rear_exhaust` (**`fully_repaired`**, `0.912→0.991`, `3.0%` rem, `lock=0.0`), `duplicated_asymmetry` (**`fully_repaired`**, `0.960→0.993`, `5.1%` rem, `lock=0.0`), `gen_angled_excess_fin` (`improved_but_incomplete`, `0.978→0.991`, tiny 6 mm stub).
+  - **7 Deliberately Unsafe Candidate Rollbacks (7/7 PASS)**: excessive displacement, locked-region movement, real `triangle inversion (82)`, new self-intersection/component, surface collapse, cross-view regression, excessive cumulative drift.
+  - **Fresh Holdout Suite (code frozen, reported separately — 2/4 `fully_repaired`, 2/4 kept baseline)**:
+    - Passed: `holdout_mechanical_flange_dent` (`0.972→0.984`, `worst_v=+0.000`, `lock=0.0`), `holdout_close_fingers_isolation` (`0.818→0.866`, `worst_v=+0.000`, adjacent finger `0.000000`).
+    - Kept baseline: `holdout_organic_shoulder_bulge` (`iou_d=0.000`), `holdout_curved_blade_taper` (`stretch=3.45..4.56 > 2.5`).
+  - **Real-World Read-Only Audit & Disposable-Copy Benchmarks (`all_originals_intact=True`)**:
+    - `Treasure Chest Test` *(disposable copy)*: `import=1.06s`, `mask=4.75s` (`16,721` masked v), `mean_iou=0.926`, `elig_t1=0`.
+    - `Drake Creature Test` *(disposable copy, dense 771k-vert mesh)*: `import=3.59s`, **`mask=17.03s`** (`82,302` masked v), `mean_iou=0.886`, `elig_t1=0`.
+    - `Scout Human Test` *(read-only)*: `79,974v / 159,948t`, 4 refs.
+    - `Scout Head Test` *(read-only)*: `287,012v / 573,964t`, 4 refs.
+- **Standalone Embedded Report**: `milestone4b_proof/milestone4b_report.html` (`4.17 MB`, 14 frozen-camera PNG panels base64-embedded).

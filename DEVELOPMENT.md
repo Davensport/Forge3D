@@ -81,4 +81,11 @@ See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) for the Phase 3 readiness c
 
 # Skip real Blender subprocess tests if running quick unit checks
 .\.venv\Scripts\python.exe -m pytest -v -m "not blender"
+
+# Phase 4B unit + Blender integration tests (10 checks)
+.\.venv\Scripts\python.exe -m pytest -v tests/test_phase4b_unit.py tests/test_phase4b_blender_integration.py
+
+# Phase 4B Tier 3 validation (dev only, or full suite incl. holdouts + real-world audit)
+.\.venv\Scripts\python.exe .\scripts\run_phase4b_validation.py --stage dev
+.\.venv\Scripts\python.exe .\scripts\run_phase4b_validation.py --stage all
 ```

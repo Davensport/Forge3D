@@ -38,11 +38,14 @@ from forge3d.refinement.authority import (
     authorize_repair,
     check_reference_alignment_compatibility,
 )
+from forge3d.refinement.candidates import generate_deformation_candidates
 from forge3d.refinement.clustering import consolidate_findings_to_clusters
 from forge3d.refinement.cutter import build_boolean_cutter_candidates, build_safe_boolean_cutter
+from forge3d.refinement.evaluator import compute_candidate_rank_score
 from forge3d.refinement.sandbox import WorkingCopySandbox, compute_file_sha256
 from forge3d.refinement.schemas import (
     ApprovalMode,
+    CandidateEvaluationRecord,
     DefectCluster,
     EvidenceTier,
     OperationRiskTier,
@@ -54,6 +57,7 @@ from forge3d.refinement.schemas import (
     RepairProposal,
     TransactionState,
 )
+from forge3d.refinement.silhouette_solver import build_silhouette_correction_plan
 from forge3d.refinement.transaction import (
     RepairTransaction,
     _geo_metrics_dict,
@@ -63,7 +67,7 @@ from forge3d.refinement.transaction import (
 
 logger = logging.getLogger(__name__)
 
-# Deterministic ordering: T0 hygiene -> T1 guarded cleanup -> T2 controlled boolean proof
+# Deterministic ordering: T0 hygiene -> T1 guarded cleanup -> T2 controlled boolean proof -> T2 silhouette deformation
 _DEFECT_PRIORITY_ORDER: dict[str, int] = {
     "degenerate_triangles": 1,
     "duplicate_vertices": 2,
@@ -74,6 +78,10 @@ _DEFECT_PRIORITY_ORDER: dict[str, int] = {
     "excess_silhouette": 7,
     "duplicated_asymmetry": 8,
     "unintentional_symmetry": 8,
+    "missing_silhouette": 9,
+    "contour_deviation": 9,
+    "silhouette_protrusion": 9,
+    "silhouette_dent": 9,
 }
 
 
@@ -293,15 +301,57 @@ def _propose_repairs_for_cluster(
             )
         return proposals
 
+    if dcls in ("missing_silhouette", "contour_deviation", "silhouette_protrusion", "silhouette_dent"):
+        plan = build_silhouette_correction_plan(
+            cluster=cluster,
+            mesh_path=mesh_path,
+            render_result=render_result,
+            comparison=comparison,
+            protected_regions=protected_regions,
+        )
+        if not plan.safe:
+            return [
+                RepairProposal(
+                    cluster_id=cluster.cluster_id,
+                    defect_class=dcls,
+                    operation_name="deform_localized_region",
+                    risk_tier=OPERATION_RISK_TIERS["deform_localized_region"],
+                    params={"decline_reasons": plan.decline_reasons, "conflict_detected": plan.conflict_detected},
+                    rationale=f"Declined unsafe deformation for {dcls}: {'; '.join(plan.decline_reasons)}",
+                    requires_reference_alignment=True,
+                    target_bboxes_by_view=target_boxes,
+                )
+            ]
+        cands = generate_deformation_candidates(plan)
+        proposals = []
+        for label, params in cands:
+            proposals.append(
+                RepairProposal(
+                    cluster_id=cluster.cluster_id,
+                    defect_class=dcls,
+                    operation_name="deform_localized_region",
+                    risk_tier=OPERATION_RISK_TIERS["deform_localized_region"],
+                    params=params,
+                    rationale=f"Multi-view geodesic deformation ({label}) for verified {dcls} ({cluster.primary_view}).",
+                    requires_reference_alignment=True,
+                    target_bboxes_by_view=target_boxes,
+                )
+            )
+        return proposals
+
     single = _propose_repair_for_cluster(cluster, mesh_path, render_result, comparison, protected_regions, geometry)
     return [single] if single is not None else []
 
 
 def _compute_run_outcome(summary: RefinementRunSummary) -> RepairOutcome:
     """Derive honest run-level RepairOutcome without letting partial repairs masquerade as complete."""
-    acc_steps = [s for s in summary.steps if s.verdict == "accepted"]
-    if acc_steps:
-        if any(s.outcome == RepairOutcome.IMPROVED_BUT_INCOMPLETE for s in acc_steps):
+    latest_by_cluster: dict[str, RefinementStepRecord] = {}
+    for s in summary.steps:
+        if s.verdict == "accepted":
+            base_cid = s.cluster_id[:-5] if s.cluster_id.endswith("_stub") else s.cluster_id
+            latest_by_cluster[base_cid] = s
+    if latest_by_cluster:
+        if any(s.outcome == RepairOutcome.IMPROVED_BUT_INCOMPLETE for s in latest_by_cluster.values()):
             return RepairOutcome.IMPROVED_BUT_INCOMPLETE
         return RepairOutcome.FULLY_REPAIRED
     if summary.rollback_count > 0:
@@ -327,6 +377,8 @@ class RefinementEngine:
         is_isolated_validation_fixture: bool = False,
         known_aligned_camera: bool = False,
         render_resolution: int = 512,
+        enable_deformation: bool = False,
+        enable_residual_stub_cleanup: bool = True,
         geo_config: GeometryCheckConfig | None = None,
     ) -> None:
         self.blender_executable = blender_executable
@@ -337,6 +389,8 @@ class RefinementEngine:
         self.is_isolated_validation_fixture = is_isolated_validation_fixture
         self.known_aligned_camera = known_aligned_camera
         self.render_resolution = render_resolution
+        self.enable_deformation = enable_deformation
+        self.enable_residual_stub_cleanup = enable_residual_stub_cleanup
         self.geo_config = geo_config or GeometryCheckConfig()
 
     def _inspect_state(
@@ -571,6 +625,194 @@ class RefinementEngine:
                     )
                     approved_flag = bool(human_approved_ops and prop_queue[0].operation_name in human_approved_ops)
 
+                    # Milestone 4B bounded multi-candidate search for deformation proposals
+                    if prop_queue and prop_queue[0].operation_name == "deform_localized_region":
+                        if not self.enable_deformation or not prop_queue[0].params.get("mask_spec"):
+                            # Decline cleanly (preserve finding for human review)
+                            summary.proposals.append(prop_queue[0])
+                            dec_skip = authorize_repair(
+                                cls, prop_queue[0], self.approval_mode, tracker, self.budget,
+                                steps_taken=step_idx, elapsed_seconds=time.monotonic() - t0,
+                                sandbox_disk_mb=sandbox.disk_usage_mb(), alignment_result=al_res,
+                                is_isolated_validation_fixture=self.is_isolated_validation_fixture,
+                                human_approved_proposal=approved_flag,
+                            )
+                            summary.decisions.append(dec_skip)
+                            step_idx += 1
+                            blk = list(dec_skip.blocking_reasons)
+                            for dr in prop_queue[0].params.get("decline_reasons") or []:
+                                blk.append(f"deformation_declined:{dr}")
+                            declined_rec = RefinementStepRecord(
+                                run_id=summary.run_id, step_index=step_idx,
+                                cluster_id=cls.cluster_id, defect_class=cls.defect_class,
+                                evidence_tier=cls.evidence_tier.value,
+                                evidence_quality=cls.evidence_quality.value,
+                                localization_class=cls.localization_class.value,
+                                operation_name="deform_localized_region",
+                                risk_tier=OPERATION_RISK_TIERS["deform_localized_region"].value,
+                                params=prop_queue[0].params,
+                                tx_state=TransactionState.DECLINED, verdict="declined",
+                                outcome=RepairOutcome.REQUIRES_HUMAN_REVIEW,
+                                blocking_reasons=blk,
+                                metrics_before=_geo_metrics_dict(cur_geo, cur_comp),
+                            )
+                            _persist_step(self.db, declined_rec)
+                            summary.steps.append(declined_rec)
+                            summary.declined_steps += 1
+                            summary.total_steps = step_idx
+                            attempted_done_keys.add(stable_key)
+                            continue
+
+                        dec0 = authorize_repair(
+                            cls, prop_queue[0], self.approval_mode, tracker, self.budget,
+                            steps_taken=step_idx, elapsed_seconds=time.monotonic() - t0,
+                            sandbox_disk_mb=sandbox.disk_usage_mb(), alignment_result=al_res,
+                            is_isolated_validation_fixture=self.is_isolated_validation_fixture,
+                            human_approved_proposal=approved_flag,
+                        )
+                        summary.decisions.append(dec0)
+                        summary.proposals.append(prop_queue[0])
+                        if not dec0.authorized:
+                            step_idx += 1
+                            declined_rec = RefinementStepRecord(
+                                run_id=summary.run_id, step_index=step_idx,
+                                cluster_id=cls.cluster_id, defect_class=cls.defect_class,
+                                evidence_tier=cls.evidence_tier.value,
+                                evidence_quality=cls.evidence_quality.value,
+                                localization_class=cls.localization_class.value,
+                                operation_name="deform_localized_region",
+                                risk_tier=OPERATION_RISK_TIERS["deform_localized_region"].value,
+                                params=prop_queue[0].params,
+                                tx_state=TransactionState.DECLINED, verdict="declined",
+                                outcome=RepairOutcome.REQUIRES_HUMAN_REVIEW,
+                                blocking_reasons=list(dec0.blocking_reasons),
+                                metrics_before=_geo_metrics_dict(cur_geo, cur_comp),
+                            )
+                            _persist_step(self.db, declined_rec)
+                            summary.steps.append(declined_rec)
+                            summary.declined_steps += 1
+                            summary.total_steps = step_idx
+                            attempted_done_keys.add(stable_key)
+                            continue
+
+                        if not bridge.is_connected:
+                            bridge.launch_and_connect(self.blender_executable, mode=BlenderMode.BACKGROUND)
+
+                        cand_records: list[dict[str, Any]] = [
+                            CandidateEvaluationRecord(
+                                candidate_id="cand_0_baseline",
+                                label="baseline_unchanged",
+                                is_baseline=True,
+                                passed_mandatory_gates=True,
+                                outcome=RepairOutcome.UNCHANGED,
+                                rank_score=0.0,
+                                target_metric_before=float(cur_comp.mean_silhouette_iou or 0.0) if cur_comp else 0.0,
+                                target_metric_after=float(cur_comp.mean_silhouette_iou or 0.0) if cur_comp else 0.0,
+                                target_metric_delta=0.0,
+                            ).model_dump()
+                        ]
+                        best_tx: RepairTransaction | None = None
+                        best_score = 0.0
+                        best_label = "baseline_unchanged"
+                        cand_limit = max(1, min(len(prop_queue), self.budget.max_candidates_per_target))
+                        all_txs: list[RepairTransaction] = []
+                        for ci, cprop in enumerate(prop_queue[:cand_limit], start=1):
+                            step_idx += 1
+                            ctx = RepairTransaction(
+                                bridge=bridge, blender_executable=self.blender_executable,
+                                sandbox=sandbox, run_id=summary.run_id, step_index=step_idx,
+                                cluster=cls, proposal=cprop, attempt_number=ci,
+                                before_geo=cur_geo, original_geo=orig_geo,
+                                before_comp=cur_comp, original_comp=orig_comp,
+                                before_renders=cur_ren, reference_paths=refs,
+                                protected_regions=prot, db=self.db,
+                                operation_timeout_seconds=self.budget.operation_timeout_seconds,
+                                render_resolution=self.render_resolution,
+                                cancel_event=cancel_event,
+                                skip_post_render=skip_render,
+                                allow_partial_repair_acceptance=self.budget.allow_partial_repair_acceptance,
+                                dry_run_no_commit=True,
+                                preserve_candidate_glb=True,
+                                geo_config=self.geo_config,
+                            )
+                            cstep, cver = ctx.execute()
+                            all_txs.append(ctx)
+                            rscore = compute_candidate_rank_score(cver) if cver is not None else None
+                            clbl = str((cprop.params.get("mask_spec") or {}).get("target_group_name") or f"cand_{ci}")
+                            crec = CandidateEvaluationRecord(
+                                candidate_id=f"cand_{ci}",
+                                label=clbl,
+                                params={"displacement_scale_norm": cprop.params.get("displacement_scale_norm"), "falloff": (cprop.params.get("mask_spec") or {}).get("falloff_profile")},
+                                passed_mandatory_gates=bool(cver and cver.accepted),
+                                outcome=cver.outcome if cver else RepairOutcome.ROLLED_BACK,
+                                rank_score=rscore,
+                                target_metric_before=cver.target_metric_before if cver else 0.0,
+                                target_metric_after=cver.target_metric_after if cver else 0.0,
+                                target_metric_delta=cver.target_metric_delta if cver else 0.0,
+                                max_locked_displacement_norm=cver.protected_eval.max_locked_displacement_norm if cver else 0.0,
+                                worst_view_iou_delta=float((cver.deformation_metrics or {}).get("worst_view_iou_delta", 0.0)) if cver else 0.0,
+                                rejection_reasons=list(cver.rejection_reasons) if cver else [cstep.rollback_reason],
+                                eval_ms=cstep.eval_ms,
+                                candidate_glb_path=str(ctx.saved_candidate_glb_path or ""),
+                            )
+                            cand_records.append(crec.model_dump())
+                            if rscore is not None and rscore > best_score:
+                                best_score = rscore
+                                best_tx = ctx
+                                best_label = clbl
+
+                        # Commit winning candidate atomically OR keep unchanged baseline
+                        if best_tx is not None and best_tx.saved_candidate_glb_path and best_tx.saved_candidate_glb_path.exists():
+                            sandbox.promote_candidate_atomically(
+                                best_tx.saved_candidate_glb_path,
+                                best_tx.saved_candidate_blend_path,
+                                best_tx.step_index,
+                            )
+                            best_tx.step.verdict = "accepted"
+                            best_tx.step.tx_state = TransactionState.COMMITTED
+                            best_tx.step.candidate_records = cand_records
+                            best_tx.step.candidate_glb_path = str(sandbox.accepted_glb_path)
+                            _persist_step(self.db, best_tx.step)
+                            summary.steps.append(best_tx.step)
+                            summary.accepted_steps += 1
+                            summary.total_steps = step_idx
+                            tracker.record_attempt(stable_key, succeeded=True)
+                            accepted_this_cluster = True
+                            iter_idx += 1
+                            cur_geo, cur_comp, cur_ren, clusters = self._inspect_state(
+                                sandbox.accepted_glb_path, refs,
+                                sandbox.renders_dir / f"iter_{iter_idx:03d}",
+                                sandbox.run_dir / f"overlays_iter_{iter_idx:03d}",
+                                extra_findings=advisory_ai_findings, skip_render=skip_render,
+                                fixed_normalization=baseline_fixed_norm, cancel_event=cancel_event,
+                            )
+                            summary.clusters = clusters
+                            attempted_done_keys.add(stable_key)
+                            sandbox.prune_work_artifacts(self.budget.max_checkpoints_retained)
+                            ran_any = True
+                            # Clean losing candidate dirs
+                            for otx in all_txs:
+                                if otx is not best_tx and otx.candidate_dir is not None:
+                                    sandbox.cleanup_candidate_dir(otx.candidate_dir)
+                            break
+                        else:
+                            # Keep unchanged baseline (never force an unsafe edit!)
+                            if all_txs:
+                                last_step = all_txs[-1].step
+                                last_step.verdict = "rejected"
+                                last_step.tx_state = TransactionState.ROLLED_BACK
+                                last_step.candidate_records = cand_records
+                                _persist_step(self.db, last_step)
+                                summary.steps.append(last_step)
+                                summary.rejected_steps += 1
+                                summary.rollback_count += 1
+                            summary.total_steps = step_idx
+                            for otx in all_txs:
+                                if otx.candidate_dir is not None:
+                                    sandbox.cleanup_candidate_dir(otx.candidate_dir)
+                            attempted_done_keys.add(stable_key)
+                            continue
+
                     accepted_this_cluster = False
                     for prop_idx, prop in enumerate(prop_queue):
                         summary.proposals.append(prop)
@@ -674,6 +916,104 @@ class RefinementEngine:
                                 fixed_normalization=baseline_fixed_norm,
                                 cancel_event=cancel_event,
                             )
+
+                            # Guarded post-boolean embedded carved-stub cleanup (Milestone 4B residual cleanup)
+                            if (
+                                self.enable_residual_stub_cleanup
+                                and prop.operation_name == "boolean_carve_region"
+                                and verdict is not None
+                                and verdict.residual_analysis is not None
+                                and verdict.residual_analysis.embedded_carved_stubs
+                                and step_idx < self.budget.max_steps_per_run
+                                and self.is_isolated_validation_fixture
+                            ):
+                                stub_boxes = [
+                                    s.bounds_3d_blender for s in verdict.residual_analysis.embedded_carved_stubs
+                                ]
+                                stub_cluster = cls.model_copy(
+                                    update={
+                                        "cluster_id": f"{cls.cluster_id}_stub",
+                                        "defect_class": "embedded_carved_stub",
+                                    }
+                                )
+                                stub_prop = RepairProposal(
+                                    cluster_id=stub_cluster.cluster_id,
+                                    defect_class=stub_cluster.defect_class,
+                                    operation_name="blend_seam_and_cleanup_residual",
+                                    risk_tier=OPERATION_RISK_TIERS["blend_seam_and_cleanup_residual"],
+                                    params={
+                                        "mode": "remove_embedded_carved_stub",
+                                        "allowed_stub_bboxes_blender": stub_boxes,
+                                        "protected_bounds_blender": [p.bounds_3d_blender for p in prot],
+                                        "max_stub_area_ratio": 0.12,
+                                    },
+                                    rationale=f"Remove {len(stub_boxes)} unreferenced embedded carved boolean stub(s).",
+                                    requires_reference_alignment=True,
+                                    cutter_spec=prop.cutter_spec,
+                                    target_bboxes_by_view=prop.target_bboxes_by_view,
+                                )
+                                sdec = authorize_repair(
+                                    stub_cluster,
+                                    stub_prop,
+                                    self.approval_mode,
+                                    tracker,
+                                    self.budget,
+                                    steps_taken=step_idx,
+                                    elapsed_seconds=time.monotonic() - t0,
+                                    sandbox_disk_mb=sandbox.disk_usage_mb(),
+                                    alignment_result=al_res,
+                                    is_isolated_validation_fixture=self.is_isolated_validation_fixture,
+                                    human_approved_proposal=approved_flag,
+                                )
+                                summary.proposals.append(stub_prop)
+                                summary.decisions.append(sdec)
+                                if sdec.authorized:
+                                    step_idx += 1
+                                    stx = RepairTransaction(
+                                        bridge=bridge,
+                                        blender_executable=self.blender_executable,
+                                        sandbox=sandbox,
+                                        run_id=summary.run_id,
+                                        step_index=step_idx,
+                                        cluster=stub_cluster,
+                                        proposal=stub_prop,
+                                        attempt_number=1,
+                                        before_geo=cur_geo,
+                                        original_geo=orig_geo,
+                                        before_comp=cur_comp,
+                                        original_comp=orig_comp,
+                                        before_renders=cur_ren,
+                                        reference_paths=refs,
+                                        protected_regions=prot,
+                                        db=self.db,
+                                        operation_timeout_seconds=self.budget.operation_timeout_seconds,
+                                        render_resolution=self.render_resolution,
+                                        cancel_event=cancel_event,
+                                        extra_target_aabbs_blender=stub_boxes,
+                                        skip_post_render=skip_render,
+                                        allow_partial_repair_acceptance=self.budget.allow_partial_repair_acceptance,
+                                        geo_config=self.geo_config,
+                                    )
+                                    sstep, sverdict = stx.execute()
+                                    summary.steps.append(sstep)
+                                    summary.total_steps = step_idx
+                                    if sstep.verdict == "accepted":
+                                        summary.accepted_steps += 1
+                                        iter_idx += 1
+                                        cur_geo, cur_comp, cur_ren, clusters = self._inspect_state(
+                                            sandbox.accepted_glb_path,
+                                            refs,
+                                            sandbox.renders_dir / f"iter_{iter_idx:03d}",
+                                            sandbox.run_dir / f"overlays_iter_{iter_idx:03d}",
+                                            extra_findings=advisory_ai_findings,
+                                            skip_render=skip_render,
+                                            fixed_normalization=baseline_fixed_norm,
+                                            cancel_event=cancel_event,
+                                        )
+                                    else:
+                                        summary.rejected_steps += 1
+                                        if sstep.tx_state == TransactionState.ROLLED_BACK:
+                                            summary.rollback_count += 1
 
                             # Guarded post-boolean detached unreferenced fragment cleanup (only when explicitly detected!)
                             if (
@@ -888,6 +1228,103 @@ class RefinementEngine:
                                             fixed_normalization=baseline_fixed_norm,
                                             cancel_event=cancel_event,
                                         )
+                                        # Guarded post-boolean embedded carved-stub cleanup after retry carve
+                                        if (
+                                            self.enable_residual_stub_cleanup
+                                            and c_verdict is not None
+                                            and c_verdict.residual_analysis is not None
+                                            and c_verdict.residual_analysis.embedded_carved_stubs
+                                            and step_idx < self.budget.max_steps_per_run
+                                            and self.is_isolated_validation_fixture
+                                        ):
+                                            stub_boxes = [
+                                                s.bounds_3d_blender
+                                                for s in c_verdict.residual_analysis.embedded_carved_stubs
+                                            ]
+                                            stub_cluster = cls.model_copy(
+                                                update={
+                                                    "cluster_id": f"{cls.cluster_id}_stub",
+                                                    "defect_class": "embedded_carved_stub",
+                                                }
+                                            )
+                                            stub_prop = RepairProposal(
+                                                cluster_id=stub_cluster.cluster_id,
+                                                defect_class=stub_cluster.defect_class,
+                                                operation_name="blend_seam_and_cleanup_residual",
+                                                risk_tier=OPERATION_RISK_TIERS["blend_seam_and_cleanup_residual"],
+                                                params={
+                                                    "mode": "remove_embedded_carved_stub",
+                                                    "allowed_stub_bboxes_blender": stub_boxes,
+                                                    "protected_bounds_blender": [p.bounds_3d_blender for p in prot],
+                                                    "max_stub_area_ratio": 0.12,
+                                                },
+                                                rationale=f"Remove {len(stub_boxes)} unreferenced embedded carved boolean stub(s).",
+                                                requires_reference_alignment=True,
+                                                cutter_spec=prop.cutter_spec,
+                                                target_bboxes_by_view=prop.target_bboxes_by_view,
+                                            )
+                                            sdec = authorize_repair(
+                                                stub_cluster,
+                                                stub_prop,
+                                                self.approval_mode,
+                                                tracker,
+                                                self.budget,
+                                                steps_taken=step_idx,
+                                                elapsed_seconds=time.monotonic() - t0,
+                                                sandbox_disk_mb=sandbox.disk_usage_mb(),
+                                                alignment_result=al_res,
+                                                is_isolated_validation_fixture=self.is_isolated_validation_fixture,
+                                                human_approved_proposal=approved_flag,
+                                            )
+                                            summary.proposals.append(stub_prop)
+                                            summary.decisions.append(sdec)
+                                            if sdec.authorized:
+                                                step_idx += 1
+                                                stx = RepairTransaction(
+                                                    bridge=bridge,
+                                                    blender_executable=self.blender_executable,
+                                                    sandbox=sandbox,
+                                                    run_id=summary.run_id,
+                                                    step_index=step_idx,
+                                                    cluster=stub_cluster,
+                                                    proposal=stub_prop,
+                                                    attempt_number=1,
+                                                    before_geo=cur_geo,
+                                                    original_geo=orig_geo,
+                                                    before_comp=cur_comp,
+                                                    original_comp=orig_comp,
+                                                    before_renders=cur_ren,
+                                                    reference_paths=refs,
+                                                    protected_regions=prot,
+                                                    db=self.db,
+                                                    operation_timeout_seconds=self.budget.operation_timeout_seconds,
+                                                    render_resolution=self.render_resolution,
+                                                    cancel_event=cancel_event,
+                                                    extra_target_aabbs_blender=stub_boxes,
+                                                    skip_post_render=skip_render,
+                                                    allow_partial_repair_acceptance=self.budget.allow_partial_repair_acceptance,
+                                                    geo_config=self.geo_config,
+                                                )
+                                                sstep, _sverdict = stx.execute()
+                                                summary.steps.append(sstep)
+                                                summary.total_steps = step_idx
+                                                if sstep.verdict == "accepted":
+                                                    summary.accepted_steps += 1
+                                                    iter_idx += 1
+                                                    cur_geo, cur_comp, cur_ren, clusters = self._inspect_state(
+                                                        sandbox.accepted_glb_path,
+                                                        refs,
+                                                        sandbox.renders_dir / f"iter_{iter_idx:03d}",
+                                                        sandbox.run_dir / f"overlays_iter_{iter_idx:03d}",
+                                                        extra_findings=advisory_ai_findings,
+                                                        skip_render=skip_render,
+                                                        fixed_normalization=baseline_fixed_norm,
+                                                        cancel_event=cancel_event,
+                                                    )
+                                                else:
+                                                    summary.rejected_steps += 1
+                                                    if sstep.tx_state == TransactionState.ROLLED_BACK:
+                                                        summary.rollback_count += 1
                                         summary.clusters = clusters
                                         attempted_done_keys.add(stable_key)
                                         sandbox.prune_work_artifacts(self.budget.max_checkpoints_retained)

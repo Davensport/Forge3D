@@ -90,6 +90,7 @@ class ResidualAnalysisResult(BaseModel):
 
     new_disconnected_components: int = 0
     detached_unreferenced_fragments: list[ResidualFragmentInfo] = Field(default_factory=list)
+    embedded_carved_stubs: list[ResidualFragmentInfo] = Field(default_factory=list)
     protected_thin_components: list[ResidualFragmentInfo] = Field(default_factory=list)
     residual_sliver_count: int = 0
     before_target_diff_px: int = 0
@@ -98,6 +99,104 @@ class ResidualAnalysisResult(BaseModel):
     remaining_openings_count: int = 0
     has_visible_residual_remnant: bool = False
     notes: list[str] = Field(default_factory=list)
+
+
+class FalloffProfile(str, Enum):
+    """Distance-weighted falloff profile for localized geodesic deformation."""
+
+    LINEAR = "linear"
+    SMOOTHSTEP = "smoothstep"
+    GAUSSIAN = "gaussian"
+    CUSTOM_BOUNDED = "custom_bounded"
+
+
+class DeformationMaskSpec(BaseModel):
+    """Persistent, reproducible geodesic vertex-group deformation mask specification."""
+
+    mask_id: str = Field(default_factory=lambda: new_id("mask"))
+    target_bounds_blender: list[list[float]] | None = None
+    target_seed_points_blender: list[list[float]] = Field(default_factory=list)
+    falloff_radius_norm: float = Field(default=0.12, gt=0.0, le=0.5)
+    falloff_profile: FalloffProfile = FalloffProfile.SMOOTHSTEP
+    custom_falloff_power: float = Field(default=2.0, gt=0.1, le=8.0)
+    protected_bounds_blender: list[list[list[float]]] = Field(default_factory=list)
+    exclusion_bounds_blender: list[list[list[float]]] = Field(default_factory=list)
+    respect_component_boundaries: bool = True
+    preserve_sharp_edges: bool = True
+    sharp_angle_deg: float = Field(default=35.0, ge=5.0, le=175.0)
+    preserve_material_boundaries: bool = True
+    preserve_uv_seams: bool = True
+    preserve_thin_features: bool = True
+    target_group_name: str = ""
+    lock_group_name: str = ""
+
+    def resolved_target_group_name(self) -> str:
+        return self.target_group_name or f"Forge3D_Target_{self.mask_id}"
+
+    def resolved_lock_group_name(self) -> str:
+        return self.lock_group_name or f"Forge3D_Lock_{self.mask_id}"
+
+
+class DeformationMaskStats(BaseModel):
+    """Measured vertex counts and weights for a built deformation mask."""
+
+    target_group_name: str = ""
+    lock_group_name: str = ""
+    target_vertex_count: int = 0
+    transition_vertex_count: int = 0
+    locked_vertex_count: int = 0
+    isolated_component_vertex_count: int = 0
+    feature_protected_vertex_count: int = 0
+    max_weight: float = 0.0
+    falloff_radius_world: float = 0.0
+    affected_objects: list[str] = Field(default_factory=list)
+
+
+class DeformationControlPoint(BaseModel):
+    """3D localized anchor guiding contour-pull deformation."""
+
+    position_blender: list[float]
+    displacement_blender: list[float]
+    radius_norm: float = Field(default=0.10, gt=0.005, le=0.5)
+
+
+class SilhouetteCorrectionPlan(BaseModel):
+    """Multi-view constrained geometric silhouette correction plan."""
+
+    safe: bool = False
+    defect_class: str = ""
+    primary_view: str = ""
+    corroborating_views: list[str] = Field(default_factory=list)
+    conflict_detected: bool = False
+    mode: str = "contour_pull"
+    mask_spec: DeformationMaskSpec | None = None
+    control_points: list[DeformationControlPoint] = Field(default_factory=list)
+    direction_blender: list[float] | None = None
+    displacement_scale_norm: float = 0.0
+    target_bounds_blender: list[list[float]] | None = None
+    decline_reasons: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class CandidateEvaluationRecord(BaseModel):
+    """Evaluation summary for one candidate in bounded multi-candidate refinement."""
+
+    candidate_id: str
+    label: str
+    is_baseline: bool = False
+    params: dict[str, Any] = Field(default_factory=dict)
+    passed_mandatory_gates: bool = False
+    outcome: RepairOutcome = RepairOutcome.REJECTED
+    rank_score: float | None = None
+    target_metric_before: float = 0.0
+    target_metric_after: float = 0.0
+    target_metric_delta: float = 0.0
+    max_locked_displacement_norm: float = 0.0
+    worst_view_iou_delta: float = 0.0
+    remaining_discrepancy_ratio: float = 0.0
+    rejection_reasons: list[str] = Field(default_factory=list)
+    eval_ms: float = 0.0
+    candidate_glb_path: str = ""
 
 
 class TransactionState(str, Enum):
@@ -243,6 +342,7 @@ class RefinementBudget(BaseModel):
     operation_timeout_seconds: float = Field(default=90.0, gt=0.0)
     max_disk_mb: float = Field(default=1024.0, gt=10.0)
     max_checkpoints_retained: int = Field(default=10, ge=2, le=100)
+    max_candidates_per_target: int = Field(default=3, ge=1, le=6)
     stall_epsilon: float = Field(default=1e-4, ge=0.0)
     stall_consecutive_limit: int = Field(default=2, ge=1, le=10)
     allow_partial_repair_acceptance: bool = True
@@ -273,6 +373,7 @@ class AcceptanceVerdict(BaseModel):
     rejection_reasons: list[str] = Field(default_factory=list)
     protected_eval: ProtectedRegionEvaluation = Field(default_factory=ProtectedRegionEvaluation)
     residual_analysis: ResidualAnalysisResult | None = None
+    deformation_metrics: dict[str, Any] = Field(default_factory=dict)
 
 
 class RefinementStepRecord(BaseModel):
@@ -303,6 +404,8 @@ class RefinementStepRecord(BaseModel):
     metrics_after: dict[str, Any] = Field(default_factory=dict)
     protected_eval: dict[str, Any] = Field(default_factory=dict)
     residual_analysis: dict[str, Any] = Field(default_factory=dict)
+    candidate_records: list[dict[str, Any]] = Field(default_factory=list)
+    mask_stats: dict[str, Any] = Field(default_factory=dict)
     operation_ms: float = 0.0
     render_ms: float = 0.0
     eval_ms: float = 0.0

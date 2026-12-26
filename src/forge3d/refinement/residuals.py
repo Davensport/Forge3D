@@ -247,11 +247,15 @@ def _extract_per_object_geometric_components(
             bmax = pts.max(axis=0)
             e0 = uniq[cf[:, 1]] - uniq[cf[:, 0]]
             e1 = uniq[cf[:, 2]] - uniq[cf[:, 0]]
-            area = float(np.sum(0.5 * np.linalg.norm(np.cross(e0, e1), axis=1)))
+            face_areas = 0.5 * np.linalg.norm(np.cross(e0, e1), axis=1)
+            face_ctrs = (uniq[cf[:, 0]] + uniq[cf[:, 1]] + uniq[cf[:, 2]]) / 3.0
+            area = float(np.sum(face_areas))
             comps.append(
                 {
                     "obj_name": obj_name,
                     "pts_bl": pts,
+                    "face_centroids_bl": face_ctrs,
+                    "face_areas": face_areas,
                     "face_count": int(f_cnts[ci]),
                     "area": area,
                     "bmin": bmin,
@@ -260,6 +264,113 @@ def _extract_per_object_geometric_components(
             )
     comps.sort(key=lambda c: c["area"], reverse=True)
     return comps
+
+
+def detect_embedded_carved_stubs(
+    *,
+    after_mesh_path: str | Path,
+    after_renders: InspectionRenderResult | None = None,
+    after_comp: ReferenceComparisonSummary | None = None,
+    reference_paths: dict[str, Path] | None = None,
+    target_bounds_blender: list[list[float]] | None = None,
+    protected_regions: list[ProtectedRegionSpec] | None = None,
+    max_stub_area_ratio: float = 0.12,
+    ref_support_threshold: float = 0.35,
+) -> list[ResidualFragmentInfo]:
+    """Identify flush embedded carved boolean stubs that are NOT reference-supported.
+
+    Safety invariants:
+      - Only inspects vertices strictly OUTSIDE all protected_regions when checking ref support.
+      - Never flags any component that is the sole occupant (or >=75% majority) of a protected AABB.
+    """
+    if target_bounds_blender is None or len(target_bounds_blender) != 2:
+        return []
+    comps = _extract_per_object_geometric_components(Path(after_mesh_path))
+    if len(comps) <= 1:
+        return []
+
+    total_area = max(1e-8, sum(c["area"] for c in comps))
+    g_min = np.min([c["bmin"] for c in comps], axis=0)
+    g_max = np.max([c["bmax"] for c in comps], axis=0)
+    diag = max(1e-6, float(np.linalg.norm(g_max - g_min)))
+
+    p0 = np.asarray(target_bounds_blender[0], dtype=np.float64)
+    p1 = np.asarray(target_bounds_blender[1], dtype=np.float64)
+    t_min = np.minimum(p0, p1) - 0.03 * diag
+    t_max = np.maximum(p0, p1) + 0.03 * diag
+
+    prot_aabbs: list[tuple[np.ndarray, np.ndarray]] = []
+    for pr in protected_regions or []:
+        if len(pr.bounds_3d_blender) == 2:
+            pb0 = np.asarray(pr.bounds_3d_blender[0], dtype=np.float64)
+            pb1 = np.asarray(pr.bounds_3d_blender[1], dtype=np.float64)
+            prot_aabbs.append((np.minimum(pb0, pb1), np.maximum(pb0, pb1)))
+
+    stubs: list[ResidualFragmentInfo] = []
+    for idx, comp in enumerate(comps[1:], start=1):
+        a_ratio = comp["area"] / total_area
+        if a_ratio > max_stub_area_ratio:
+            continue
+        if not _aabb_intersects(comp["bmin"], comp["bmax"], t_min, t_max):
+            continue
+
+        # Check protected-box sole/majority-occupant guard using face-centroid surface area
+        # (prevents subdivided stubs poking into low-poly boxes from tripping raw vertex counts)
+        sole_or_majority = False
+        intersects_prot = False
+        for pb0, pb1 in prot_aabbs:
+            if not _aabb_intersects(comp["bmin"], comp["bmax"], pb0, pb1):
+                continue
+            intersects_prot = True
+            t_in = np.all((comp["face_centroids_bl"] >= pb0 - 1e-3) & (comp["face_centroids_bl"] <= pb1 + 1e-3), axis=1)
+            this_area_in = float(np.sum(comp["face_areas"][t_in])) if np.any(t_in) else 0.0
+            other_area_in = 0.0
+            for j, ocomp in enumerate(comps):
+                if j == idx:
+                    continue
+                o_in = np.all((ocomp["face_centroids_bl"] >= pb0 - 1e-3) & (ocomp["face_centroids_bl"] <= pb1 + 1e-3), axis=1)
+                if np.any(o_in):
+                    other_area_in += float(np.sum(ocomp["face_areas"][o_in]))
+            if other_area_in <= 1e-8 or (
+                this_area_in > 0.0 and (other_area_in / (other_area_in + this_area_in)) < 0.50
+            ):
+                sole_or_majority = True
+                break
+        if sole_or_majority:
+            continue
+
+        # Filter to exterior vertices strictly outside protected regions for honest ref-support test
+        ext_mask = np.ones(len(comp["pts_bl"]), dtype=bool)
+        for pb0, pb1 in prot_aabbs:
+            in_pb = np.all((comp["pts_bl"] >= pb0 - 1e-3) & (comp["pts_bl"] <= pb1 + 1e-3), axis=1)
+            ext_mask &= ~in_pb
+        ext_pts = comp["pts_bl"][ext_mask]
+        if len(ext_pts) < 3:
+            continue
+        ref_ov = _project_points_ref_support(ext_pts, after_renders, after_comp, reference_paths)
+        if ref_ov >= ref_support_threshold:
+            continue
+
+        dims = comp["bmax"] - comp["bmin"]
+        stubs.append(
+            ResidualFragmentInfo(
+                fragment_id=f"stub_{idx:03d}",
+                object_name=comp["obj_name"],
+                bounds_3d_blender=[
+                    [round(float(x), 5) for x in comp["bmin"]],
+                    [round(float(x), 5) for x in comp["bmax"]],
+                ],
+                face_count=comp["face_count"],
+                area_ratio=round(a_ratio, 5),
+                thickness_norm=round(float(np.min(dims)) / diag, 5),
+                reference_supported=False,
+                reference_overlap_ratio=round(ref_ov, 4),
+                intersects_protected=intersects_prot,
+                eligible_for_cleanup=True,
+                classification="embedded_carved_stub",
+            )
+        )
+    return stubs
 
 
 def analyze_post_edit_residuals(
@@ -355,10 +466,22 @@ def analyze_post_edit_residuals(
             elif thick_norm < 0.06 and ref_sup:
                 protected_thin.append(info)
 
+    embedded_stubs = detect_embedded_carved_stubs(
+        after_mesh_path=after_mesh_path,
+        after_renders=after_renders,
+        after_comp=after_comp,
+        reference_paths=reference_paths,
+        target_bounds_blender=target_bounds_blender,
+        protected_regions=protected_regions,
+    )
+    if embedded_stubs:
+        notes.append(f"embedded_carved_stubs={len(embedded_stubs)}")
+
     has_remnant = (
         rem_ratio > 0.12
         or rem_openings > 0
         or len(detached_unref) > 0
+        or len(embedded_stubs) > 0
     )
     if new_slivers > 0:
         notes.append(f"new_sliver_triangles_in_target={new_slivers}")
@@ -372,6 +495,7 @@ def analyze_post_edit_residuals(
     return ResidualAnalysisResult(
         new_disconnected_components=new_comp_cnt,
         detached_unreferenced_fragments=detached_unref,
+        embedded_carved_stubs=embedded_stubs,
         protected_thin_components=protected_thin,
         residual_sliver_count=new_slivers,
         before_target_diff_px=bef_diff_px,

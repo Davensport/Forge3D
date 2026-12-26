@@ -29,6 +29,9 @@ OPERATION_RISK_TIERS: dict[str, OperationRiskTier] = {
     "remove_small_floaters_guarded": OperationRiskTier.T1,
     "boolean_carve_region": OperationRiskTier.T2,
     "clean_boolean_residual_fragments": OperationRiskTier.T2,
+    "build_deformation_mask": OperationRiskTier.T0,
+    "deform_localized_region": OperationRiskTier.T2,
+    "blend_seam_and_cleanup_residual": OperationRiskTier.T2,
 }
 
 # Operation-specific defect eligibility (a Verified defect does NOT authorize every tool!)
@@ -38,10 +41,15 @@ ELIGIBLE_OPERATIONS_BY_DEFECT: dict[str, frozenset[str]] = {
     "inconsistent_normals": frozenset({"recalculate_normals"}),
     "boundary_holes": frozenset({"fill_small_holes"}),
     "small_floaters": frozenset({"remove_small_floaters_guarded"}),
-    "filled_opening": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
-    "excess_silhouette": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
-    "duplicated_asymmetry": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
-    "unintentional_symmetry": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
+    "filled_opening": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments", "blend_seam_and_cleanup_residual"}),
+    "excess_silhouette": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments", "deform_localized_region", "blend_seam_and_cleanup_residual"}),
+    "missing_silhouette": frozenset({"deform_localized_region"}),
+    "contour_deviation": frozenset({"deform_localized_region"}),
+    "silhouette_protrusion": frozenset({"deform_localized_region", "boolean_carve_region"}),
+    "silhouette_dent": frozenset({"deform_localized_region"}),
+    "duplicated_asymmetry": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments", "deform_localized_region", "blend_seam_and_cleanup_residual"}),
+    "unintentional_symmetry": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments", "deform_localized_region", "blend_seam_and_cleanup_residual"}),
+    "embedded_carved_stub": frozenset({"blend_seam_and_cleanup_residual"}),
 }
 
 _ALLOWED_LOCALIZATIONS = frozenset(

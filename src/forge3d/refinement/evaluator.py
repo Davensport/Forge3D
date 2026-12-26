@@ -175,6 +175,43 @@ def compute_spatial_protected_evaluation(
     diag = max(1e-6, float(np.linalg.norm(vb_bl.max(axis=0) - vb_bl.min(axis=0))))
     cell_size = max(1e-4, diag * 0.02)
 
+    # When authorized residual stub/fragment deletion runs, exclude ONLY the vertices belonging
+    # to small disconnected components (<15% total area) whose entire AABB sits inside an
+    # extra_target_aabbs_blender box so deleting an overlapping stub does not report inf on the
+    # untouched protected main body.
+    vb_eval = vb_bl
+    if extra_target_aabbs_blender:
+        try:
+            from forge3d.refinement.residuals import _extract_per_object_geometric_components
+
+            b_comps = _extract_per_object_geometric_components(Path(before_mesh_path))
+            tot_area = max(1e-8, sum(c["area"] for c in b_comps))
+            ex_boxes: list[tuple[np.ndarray, np.ndarray]] = []
+            for eb in extra_target_aabbs_blender:
+                if len(eb) == 2:
+                    ep0 = np.asarray(eb[0], dtype=np.float64)
+                    ep1 = np.asarray(eb[1], dtype=np.float64)
+                    ex_boxes.append((np.minimum(ep0, ep1), np.maximum(ep0, ep1)))
+            stub_pts_list = []
+            for comp in b_comps[1:]:
+                if (comp["area"] / tot_area) >= 0.15:
+                    continue
+                if any(
+                    bool(np.all(comp["bmin"] >= eb0 - 3e-3) and np.all(comp["bmax"] <= eb1 + 3e-3))
+                    for eb0, eb1 in ex_boxes
+                ):
+                    stub_pts_list.append(comp["pts_bl"])
+            if stub_pts_list:
+                q_eps = 1e-5
+                stub_all = np.vstack(stub_pts_list)
+                q_stub = set(map(tuple, np.floor(stub_all / q_eps + 0.5).astype(np.int64).tolist()))
+                q_vb = np.floor(vb_bl / q_eps + 0.5).astype(np.int64).tolist()
+                keep_mask = np.array([tuple(row) not in q_stub for row in q_vb], dtype=bool)
+                if np.any(keep_mask):
+                    vb_eval = vb_bl[keep_mask]
+        except Exception:
+            vb_eval = vb_bl
+
     region_disps: dict[str, float] = {}
     worst_disp_norm = 0.0
 
@@ -184,9 +221,9 @@ def compute_spatial_protected_evaluation(
         p0 = np.asarray(preg.bounds_3d_blender[0], dtype=np.float64)
         p1 = np.asarray(preg.bounds_3d_blender[1], dtype=np.float64)
         bmin, bmax = np.minimum(p0, p1), np.maximum(p0, p1)
-        src_mask = _pts_in_aabb(vb_bl, bmin, bmax, eps=1e-4)
+        src_mask = _pts_in_aabb(vb_eval, bmin, bmax, eps=1e-4)
         dst_mask = _pts_in_aabb(va_bl, bmin, bmax, eps=max(1e-3, diag * 0.02))
-        src_pts = vb_bl[src_mask]
+        src_pts = vb_eval[src_mask]
         dst_pts = va_bl[dst_mask] if np.any(dst_mask) else va_bl
         if len(src_pts) == 0:
             region_disps[preg.label] = 0.0
@@ -319,6 +356,36 @@ def _target_metric_pair(
         a = float(after_geo.geometric_disconnected_components or after_geo.disconnected_components)
         return "geometric_disconnected_components", b, a, (a < b)
 
+    if operation_name == "deform_localized_region":
+        if before_comp is not None and after_comp is not None:
+            b_iou = float(before_comp.mean_silhouette_iou or 0.0)
+            a_iou = float(after_comp.mean_silhouette_iou or 0.0)
+            if primary_view:
+                bv = next((v for v in before_comp.views if v.view == primary_view), None)
+                av = next((v for v in after_comp.views if v.view == primary_view), None)
+                if bv is not None and av is not None:
+                    b_viou, a_viou = float(bv.silhouette_iou), float(av.silhouette_iou)
+                    return "primary_view_silhouette_iou", b_viou, a_viou, (
+                        ((a_viou - b_viou) >= 0.008 and (a_iou - b_iou) > 0.002)
+                        or ((a_viou - b_viou) >= 0.004 and (a_iou - b_iou) >= 0.008)
+                    )
+            return "mean_silhouette_iou", b_iou, a_iou, ((a_iou - b_iou) >= 0.005)
+        return "deform_silhouette_iou", 0.0, 0.0, False
+
+    if operation_name == "blend_seam_and_cleanup_residual":
+        if before_comp is not None and after_comp is not None:
+            b_iou = float(before_comp.mean_silhouette_iou or 0.0)
+            a_iou = float(after_comp.mean_silhouette_iou or 0.0)
+            if primary_view:
+                bv = next((v for v in before_comp.views if v.view == primary_view), None)
+                av = next((v for v in after_comp.views if v.view == primary_view), None)
+                if bv is not None and av is not None:
+                    return "primary_view_silhouette_iou", float(bv.silhouette_iou), float(av.silhouette_iou), (
+                        float(av.silhouette_iou) > float(bv.silhouette_iou) + 0.0005 and a_iou >= b_iou - 0.0005
+                    )
+            return "mean_silhouette_iou", b_iou, a_iou, (a_iou > b_iou + 0.001)
+        return "seam_cleanup_iou", 0.0, 0.0, False
+
     if operation_name == "boolean_carve_region":
         if before_comp is not None and after_comp is not None:
             b_open = _count_total_openings(before_comp)
@@ -367,6 +434,7 @@ def evaluate_repair_candidate(
     protected_mask_iou_min: float = 0.995,
     max_locked_displacement_norm: float = 1e-4,
     allow_partial_repair_acceptance: bool = True,
+    deform_diagnostics: dict[str, Any] | None = None,
 ) -> AcceptanceVerdict:
     """Evaluate all mandatory acceptance categories independently and classify exact RepairOutcome."""
     checks: list[CategoryCheckResult] = []
@@ -663,9 +731,16 @@ def evaluate_repair_candidate(
         unrel_ok = face_drop <= 0.02 and area_delta <= 0.02
         thresh_txt = "face_drop<=2%, area_d<=2%"
     else:
-        # boolean_carve_region removes intended solid core/dup, check against total collapse
-        unrel_ok = after_geo.face_count >= max(4, int(before_geo.face_count * 0.25)) and area_delta <= 0.50
-        thresh_txt = "no collapse (faces>=25%, area_d<=50%)"
+        # boolean_carve_region, deform_localized_region, blend_seam_and_cleanup_residual
+        if operation_name == "deform_localized_region":
+            unrel_ok = after_geo.face_count == before_geo.face_count and area_delta <= 0.35
+            thresh_txt = "topology preserved, area_d<=35%"
+        elif operation_name == "blend_seam_and_cleanup_residual":
+            unrel_ok = after_geo.face_count >= max(4, int(before_geo.face_count * 0.25)) and area_delta <= 0.35
+            thresh_txt = "no collapse (faces>=25%, area_d<=35%)"
+        else:
+            unrel_ok = after_geo.face_count >= max(4, int(before_geo.face_count * 0.25)) and area_delta <= 0.50
+            thresh_txt = "no collapse (faces>=25%, area_d<=50%)"
     _add(
         "unrelated_geometry_unchanged",
         "Unrelated Geometry Bounds",
@@ -683,13 +758,14 @@ def evaluate_repair_candidate(
             av = next((v for v in after_comp.views if v.view == bv.view), None)
             if av is not None:
                 worst_view_d = min(worst_view_d, float(av.silhouette_iou) - float(bv.silhouette_iou))
-        mv_ok = (iou_delta >= global_iou_delta_min) and (worst_view_d >= -0.015)
+        worst_limit = -0.008 if operation_name == "deform_localized_region" else -0.015
+        mv_ok = (iou_delta >= global_iou_delta_min) and (worst_view_d >= worst_limit)
         _add(
             "multiview_reference_consistent",
             "Multi-View Reference Consistency",
             mv_ok,
             f"mean_iou_d={iou_delta:+.4f}, worst_view_d={worst_view_d:+.4f}",
-            f"mean>={global_iou_delta_min:+.3f}, worst>=-0.015",
+            f"mean>={global_iou_delta_min:+.3f}, worst>={worst_limit:+.3f}",
             "silhouette consistency regressed" if not mv_ok else "",
         )
     else:
@@ -728,13 +804,14 @@ def evaluate_repair_candidate(
 
     # 12. Residual geometry & target discrepancy analysis (honest FULLY_REPAIRED vs IMPROVED_BUT_INCOMPLETE)
     residual_res: ResidualAnalysisResult | None = None
-    if operation_name in ("boolean_carve_region", "clean_boolean_residual_fragments"):
+    if operation_name in ("boolean_carve_region", "clean_boolean_residual_fragments", "blend_seam_and_cleanup_residual"):
+        res_before_comp = (original_comp or before_comp) if operation_name == "blend_seam_and_cleanup_residual" else before_comp
         residual_res = analyze_post_edit_residuals(
             before_mesh_path=before_mesh_path,
             after_mesh_path=after_mesh_path,
             before_geo=before_geo,
             after_geo=after_geo,
-            before_comp=before_comp,
+            before_comp=res_before_comp,
             after_comp=after_comp,
             after_renders=after_renders,
             reference_paths=reference_paths,
@@ -750,6 +827,116 @@ def evaluate_repair_candidate(
             f"new_slivers={residual_res.residual_sliver_count}, unref_frags={len(residual_res.detached_unreferenced_fragments)}",
             "new_slivers<=8",
             "excessive new high-aspect sliver triangles in target region" if not sliver_ok else "",
+        )
+
+    # 13. Milestone 4B deformation-specific quality gates (inversion, edge distortion, volume drift, contour error)
+    deform_metrics: dict[str, Any] = {}
+    if before_comp is not None and after_comp is not None:
+        b_bd = before_comp.mean_boundary_distance_norm
+        a_bd = after_comp.mean_boundary_distance_norm
+        if b_bd is not None and a_bd is not None:
+            deform_metrics["contour_distance_mean_before"] = round(float(b_bd), 5)
+            deform_metrics["contour_distance_mean_after"] = round(float(a_bd), 5)
+        deform_metrics["mean_iou_delta"] = round(float((after_comp.mean_silhouette_iou or 0.0) - (before_comp.mean_silhouette_iou or 0.0)), 5)
+        worst_d = 0.0
+        for bv in before_comp.views:
+            av = next((v for v in after_comp.views if v.view == bv.view), None)
+            if av is not None:
+                worst_d = min(worst_d, float(av.silhouette_iou) - float(bv.silhouette_iou))
+        deform_metrics["worst_view_iou_delta"] = round(worst_d, 5)
+
+    if operation_name == "deform_localized_region":
+        vb_g, fb_d, _, _ = load_combined_raw_mesh(Path(before_mesh_path))
+        va_g, fa_d, _, _ = load_combined_raw_mesh(Path(after_mesh_path))
+        inv_cnt = 0
+        collapse_cnt = 0
+        max_stretch = 1.0
+        min_shrink = 1.0
+        vol_delta_ratio = 0.0
+        if len(fb_d) == len(fa_d) and len(fb_d) > 0 and len(vb_g) == len(va_g):
+            vb = gltf_to_blender(vb_g)
+            va = gltf_to_blender(va_g)
+            # Vectorized signed volume delta on closed meshes (order-invariant!)
+            if before_geo.geometric_watertight or before_geo.watertight:
+                vol_b = abs(float(np.sum(np.einsum("ij,ij->i", vb[fb_d[:, 0]], np.cross(vb[fb_d[:, 1]], vb[fb_d[:, 2]])) / 6.0)))
+                vol_a = abs(float(np.sum(np.einsum("ij,ij->i", va[fa_d[:, 0]], np.cross(va[fa_d[:, 1]], va[fa_d[:, 2]])) / 6.0)))
+                if vol_b > 1e-8:
+                    vol_delta_ratio = (vol_a - vol_b) / vol_b
+
+            if isinstance(deform_diagnostics, dict) and "inverted_faces_count" in deform_diagnostics:
+                # Exact pre/post bmesh metrics captured before Blender GLB export re-indexes vertices/faces,
+                # plus independent GLB-level degenerate & winding regression checks.
+                inv_cnt = int(deform_diagnostics.get("inverted_faces_count", 0))
+                collapse_cnt = int(deform_diagnostics.get("collapsed_faces_count", 0))
+                max_stretch = float(deform_diagnostics.get("max_edge_stretch_ratio", 1.0))
+                min_shrink = float(deform_diagnostics.get("min_edge_shrink_ratio", 1.0))
+                inv_cnt += max(0, _g_bad_n(after_geo) - _g_bad_n(before_geo))
+                collapse_cnt += max(0, after_geo.degenerate_triangle_count - before_geo.degenerate_triangle_count)
+            elif np.array_equal(fb_d, fa_d):
+                # Fallback ONLY when face/vertex ordering is verified identical (e.g., direct unit tests)
+                diag_b = max(1e-6, float(np.linalg.norm(vb.max(axis=0) - vb.min(axis=0))))
+                v_disp = np.linalg.norm(va - vb, axis=1)
+                moved_f = (v_disp[fb_d[:, 0]] > 1e-6 * diag_b) | (v_disp[fb_d[:, 1]] > 1e-6 * diag_b) | (v_disp[fb_d[:, 2]] > 1e-6 * diag_b)
+                if np.any(moved_f):
+                    fm = fb_d[moved_f]
+                    b0, b1, b2 = vb[fm[:, 0]], vb[fm[:, 1]], vb[fm[:, 2]]
+                    a0, a1, a2 = va[fm[:, 0]], va[fm[:, 1]], va[fm[:, 2]]
+                    nb = np.cross(b1 - b0, b2 - b0)
+                    na = np.cross(a1 - a0, a2 - a0)
+                    ab = 0.5 * np.linalg.norm(nb, axis=1)
+                    aa = 0.5 * np.linalg.norm(na, axis=1)
+                    valid_b = ab > 1e-6 * (diag_b * diag_b)
+                    collapse_cnt = int(np.sum(valid_b & (aa < 1e-8 * (diag_b * diag_b))))
+                    valid_both = valid_b & (aa > 1e-10)
+                    if np.any(valid_both):
+                        nb_u = nb[valid_both] / np.linalg.norm(nb[valid_both], axis=1, keepdims=True)
+                        na_u = na[valid_both] / np.linalg.norm(na[valid_both], axis=1, keepdims=True)
+                        dots = np.sum(nb_u * na_u, axis=1)
+                        inv_cnt = int(np.sum(dots < -0.1))
+                    for i0, i1 in ((0, 1), (1, 2), (2, 0)):
+                        lb = np.linalg.norm(vb[fm[:, i1]] - vb[fm[:, i0]], axis=1)
+                        la = np.linalg.norm(va[fm[:, i1]] - va[fm[:, i0]], axis=1)
+                        ve = lb > 1e-6 * diag_b
+                        if np.any(ve):
+                            rat = la[ve] / lb[ve]
+                            max_stretch = max(max_stretch, float(np.max(rat)))
+                            min_shrink = min(min_shrink, float(np.min(rat)))
+            else:
+                inv_cnt += max(0, _g_bad_n(after_geo) - _g_bad_n(before_geo))
+                collapse_cnt += max(0, after_geo.degenerate_triangle_count - before_geo.degenerate_triangle_count)
+
+        deform_metrics.update({
+            "inverted_face_count": inv_cnt,
+            "collapsed_face_count": collapse_cnt,
+            "max_edge_stretch": round(max_stretch, 4),
+            "min_edge_shrink": round(min_shrink, 4),
+            "volume_delta_ratio": round(vol_delta_ratio, 5),
+        })
+        _add(
+            "no_triangle_inversion",
+            "Triangle Inversion & Collapse",
+            (inv_cnt == 0 and collapse_cnt == 0),
+            f"inverted={inv_cnt}, collapsed={collapse_cnt}",
+            "inverted==0, collapsed==0",
+            f"triangle inversion ({inv_cnt}) or collapse ({collapse_cnt})" if (inv_cnt > 0 or collapse_cnt > 0) else "",
+        )
+        ed_ok = (max_stretch <= 2.5 and min_shrink >= 0.35)
+        _add(
+            "edge_distortion_within_bounds",
+            "Edge-Length Distortion",
+            ed_ok,
+            f"stretch={max_stretch:.3f}, shrink={min_shrink:.3f}",
+            "stretch<=2.5, shrink>=0.35",
+            f"excessive edge distortion (stretch={max_stretch:.2f}, shrink={min_shrink:.2f})" if not ed_ok else "",
+        )
+        vol_ok = abs(vol_delta_ratio) <= 0.25
+        _add(
+            "volume_change_within_bounds",
+            "Volume Drift Bounds",
+            vol_ok,
+            f"vol_delta={vol_delta_ratio * 100:+.2f}%",
+            "abs(delta)<=25%",
+            f"excessive volume drift ({vol_delta_ratio * 100:+.1f}%)" if not vol_ok else "",
         )
 
     all_passed = all(c.passed for c in checks)
@@ -776,4 +963,24 @@ def evaluate_repair_candidate(
         rejection_reasons=rejections,
         protected_eval=prot_eval,
         residual_analysis=residual_res,
+        deformation_metrics=deform_metrics,
     )
+
+
+def compute_candidate_rank_score(verdict: AcceptanceVerdict) -> float | None:
+    """Rank strictly passing candidates ONLY; returns None if ANY mandatory safety gate failed."""
+    if not verdict.accepted or not all(c.passed for c in verdict.category_checks):
+        return None
+    dm = verdict.deformation_metrics or {}
+    iou_d = float(dm.get("mean_iou_delta", 0.0))
+    bd_bef = dm.get("contour_distance_mean_before")
+    bd_aft = dm.get("contour_distance_mean_after")
+    bd_imp = (float(bd_bef) - float(bd_aft)) if (bd_bef is not None and bd_aft is not None) else 0.0
+    max_str = float(dm.get("max_edge_stretch", 1.0))
+    lock_d = float(verdict.protected_eval.max_locked_displacement_norm)
+    rem_ratio = float(verdict.residual_analysis.remaining_target_discrepancy_ratio) if verdict.residual_analysis else 0.0
+    disc_imp = max(0.0, 1.0 - rem_ratio) if verdict.residual_analysis else 0.0
+    raw_score = iou_d * 100.0 + disc_imp * 10.0 + bd_imp * 50.0 - max(0.0, max_str - 1.2) * 0.5 - lock_d * 1000.0
+    if iou_d > 0.0:
+        return round(max(0.01, raw_score), 5)
+    return round(raw_score, 5)
