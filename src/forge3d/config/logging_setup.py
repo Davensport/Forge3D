@@ -22,9 +22,14 @@ class JsonlFormatter(logging.Formatter):
         payload = {
             "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
             "level": record.levelname,
+            "thread_name": record.threadName,
+            "thread_id": record.thread,
             "logger": record.name,
             "message": record.getMessage(),
         }
+        stage_event = getattr(record, "stage_event", None)
+        if isinstance(stage_event, dict):
+            payload["stage_event"] = stage_event
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)
@@ -57,7 +62,7 @@ class CallbackLogHandler(logging.Handler):
             return errs[-limit:]
 
     def emit(self, record: logging.LogRecord) -> None:
-        ts = datetime.fromtimestamp(record.created).strftime("%H:%M:%S")
+        ts = datetime.fromtimestamp(record.created).strftime("%H:%M:%S.%f")[:-3]
         level = record.levelname
         msg = self.format(record)
         with self._lock:
@@ -95,7 +100,7 @@ def configure_logging(log_dir: Path | None = None, level: int = logging.INFO) ->
 
     if not _CONFIGURED:
         text_fmt = logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            "%(asctime)s.%(msecs)03d [%(levelname)s] [%(threadName)s:%(thread)d] %(name)s: %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
 

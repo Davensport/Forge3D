@@ -48,7 +48,7 @@ class BlenderIPCError(RuntimeError):
 class BlenderIPCClient:
     """Thread-safe persistent localhost TCP client for forge3d_bridge."""
 
-    def __init__(self, host: str, port: int, token: str, timeout: float = 90.0) -> None:
+    def __init__(self, host: str, port: int, token: str, timeout: float = 60.0) -> None:
         self.host = host
         self.port = port
         self._token = token

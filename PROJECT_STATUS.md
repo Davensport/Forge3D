@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 2 — Local AI Image-to-3D Generation *(Complete & Verified on RTX 4070 Ti SUPER)*  
+**Current Phase**: Phase 2.1 — Application Freeze Fix & Real-World Desktop Validation *(Complete & Verified on RTX 4070 Ti SUPER)*  
 **Last Updated**: 2026-12-26  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
@@ -31,6 +31,20 @@
   - **4-View High (s42, 50 steps, 380³)**: `load=22.03s`, `infer=59.51s`, `mc=45.25s`, `total=104.75s`, `peak=5,820 MiB`, `348,860v / 697,720t` (`4` non-manifold, `99` degen, `2` components, watertight=`False`) — crisper flat surfaces/edges; denser mesh with minor marching-cubes defects
   - **Offline test**: External socket connect to `huggingface.co:443` actively blocked; `0` files created in empty temp `HF_HOME`/`TORCH_HOME`
   - **Live mid-inference cancel & recovery**: Cancelled at step `5/30` in `1.33s` (`0` DB rows written), then completed recovery run (`seed=99`, `83,668v / 167,336t`, `21.78s`) on same worker
+
+### Phase 2.1 — Critical Freeze Root Cause, Async Pipeline & Recovery (Complete)
+- [x] **Root Cause Identified**: `MainWindow._on_gen_candidate_ready` ran `load_model_file` synchronously on the Qt main thread. Calling `geom.vertex_normals` in Trimesh without `scipy` triggered `summed_loop()` (`O(V × F)`, ~`366.3 billion` comparisons for the 247k-vert / 494k-tri Treasure Chest), permanently stalling the GUI even though AI generation, Live Blender import, checkpoint save, and DB completion had all finished in `114.9s`.
+- [x] **O(F) Vectorized Mesh Loader & Validator**: Replaced Trimesh lazy normals/edge/component calls with `np.bincount` angle-weighted normals, 1D packed-`int64` edge sorting, and `.tolist()` Union-Find (`~0.14s` vs `~10 min` freeze); added GLSL normal zero-length guard.
+- [x] **Fully Non-Blocking Desktop Architecture**: Added async viewport loading (`load_model_async` / `load_compare_model_async`), reusable `BackgroundTaskWorker` (`src/forge3d/ui/async_tasks.py`) covering Blender IPC, checkpoints, exports, AI load/unload, cleanup copies, and SHA-256 verification.
+- [x] **Watchdog & Stage Diagnostics**: Millisecond thread-identified logging (`[threadName:threadId]`), `log_stage` timers on every generation/load/GL stage, and `GuiResponsivenessWatchdog` capturing full thread stack traces into `%APPDATA%\Forge3D\logs\gui_freeze_dumps.log` on `>= 2.0s` stalls (surfaced in **Diagnostics** page).
+- [x] **Blender Clean Startup & Parent Watchdog**: Removed only untouched factory-startup `Cube` (`8v/6f`) in clean Forge3D sessions (`FORGE3D_CLEAN_STARTUP=1`, preserving all user-created objects); decoupled raw mesh preservation from Blender post-import failures; added `blender_session_changed` live status updates; added `FORGE3D_PARENT_PID` watchdog in `worker_server.py` (and terminated leaked `01:25 AM` worker, freeing `6.6 GiB` VRAM).
+- [x] **Project Recovery & `Treasure Chest Test`**: Added `src/forge3d/project/recovery.py` + **File → Recover Interrupted Jobs & Candidates…**; recovered `H:\Forge3D\Projects\Treasure Chest Test` (WAL committed, `247,094v / 494,204t` raw mesh preserved, added cube-free checkpoint `recovered_gen_c1_s42_clean`).
+- [x] **Visible Desktop Validation (`scripts/validate_phase2_1_desktop.py`)**:
+  - Stage A (open recovered 247k Treasure Chest): `max_stall_ms=78.0 ms`, `0` stalls > 250ms, `0` GL errors
+  - Stage B (`Balanced + Viewport Only`, 247k/494k): `max_stall_ms=173.3 ms`, `0` freeze dumps, `Completed`
+  - Stage C (`Balanced + Live Blender + Checkpoint`, 247k/494k): `max_stall_ms=95.1 ms`, `0` freeze dumps, `Blender: Live`, `0` startup Cube
+  - Stage D (`High + Live Blender + Checkpoint`, **546k/1.09M tris**): `max_stall_ms=195.6 ms`, `0` freeze dumps, `Blender: Live`, `2` objects preserved, zero orphaned processes on close
+  - Progress bar now resets cleanly from indeterminate to `100%` (`0%` on failure) in `BottomPanel.set_job_summary`.
 
 ## Actual Disk Footprint (2026-12-26)
 

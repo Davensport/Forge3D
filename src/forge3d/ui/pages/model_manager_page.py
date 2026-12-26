@@ -295,16 +295,47 @@ class ModelManagerPage(QWidget):
         self.models_updated.emit()
 
     def _on_verify(self) -> None:
+        from forge3d.ui.async_tasks import BackgroundTaskWorker
+
         e = self._selected_entry()
         if e is None:
             return
-        res = self._service().verify_model(e.model_id)
-        if res.ok:
-            QMessageBox.information(self, "Verification Passed", f"{e.display_name}:\n{res.message}")
-        else:
-            QMessageBox.warning(self, "Verification Failed", f"{e.display_name}:\n{res.message}")
-        self.refresh()
-        self.models_updated.emit()
+        if getattr(self, "_verify_worker", None) is not None and self._verify_worker.isRunning():
+            return
+        self.verify_btn.setEnabled(False)
+        self.dl_status_lbl.setVisible(True)
+        self.dl_status_lbl.setStyleSheet("")
+        self.dl_status_lbl.setText(f"Verifying SHA-256 & header for {e.display_name}…")
+
+        svc = self._service()
+        worker = BackgroundTaskWorker(
+            f"verify_{e.model_id}",
+            lambda mid=e.model_id: svc.verify_model(mid),
+            parent=self,
+        )
+        self._verify_worker = worker
+
+        def _ok(res) -> None:
+            self.dl_status_lbl.setText(res.message)
+            if res.ok:
+                self.dl_status_lbl.setStyleSheet(f"color: {ACCENT_EMERALD};")
+                QMessageBox.information(self, "Verification Passed", f"{e.display_name}:\n{res.message}")
+            else:
+                self.dl_status_lbl.setStyleSheet(f"color: {ERR_CRIMSON};")
+                QMessageBox.warning(self, "Verification Failed", f"{e.display_name}:\n{res.message}")
+            self.refresh()
+            self.models_updated.emit()
+
+        def _err(msg: str, _tb: str) -> None:
+            self.dl_status_lbl.setText(f"Verification error: {msg}")
+            self.dl_status_lbl.setStyleSheet(f"color: {ERR_CRIMSON};")
+            QMessageBox.warning(self, "Verification Error", msg)
+            self.refresh()
+
+        worker.task_succeeded.connect(_ok)
+        worker.task_failed.connect(_err)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_load(self) -> None:
         e = self._selected_entry()

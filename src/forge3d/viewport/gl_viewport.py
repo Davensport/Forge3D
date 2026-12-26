@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import numpy as np
 from OpenGL import GL
-from PySide6.QtCore import Qt, QPoint, QRect, Signal
+from PySide6.QtCore import Qt, QPoint, QRect, QThread, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPixmap, QResizeEvent, QWheelEvent
 from PySide6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
 from forge3d.core.models import MeshStats
+from forge3d.diagnostics.watchdog import log_stage
 from forge3d.viewport.camera import OrbitCamera
 from forge3d.viewport.mesh_loader import LoadedModel, SubMeshData, load_model_file
 
@@ -82,7 +84,8 @@ void main() {
         return;
     }
 
-    vec3 N = normalize(v_norm);
+    float nlen = length(v_norm);
+    vec3 N = (nlen > 1e-6) ? (v_norm / nlen) : vec3(0.0, 1.0, 0.0);
     if (!gl_FrontFacing) {
         N = -N;
     }
@@ -263,6 +266,27 @@ class _ViewportOverlayWidget(QWidget):
             painter.end()
 
 
+class _MeshLoadThread(QThread):
+    """Loads & converts a 3D mesh file into flat NumPy buffers strictly off the Qt GUI thread."""
+
+    completed = Signal(int, object, str)  # req_id, LoadedModel | None, error_str
+
+    def __init__(self, req_id: int, path: Path, parent=None) -> None:
+        super().__init__(parent)
+        self.req_id = req_id
+        self.path = path
+        self.setObjectName(f"MeshLoad-{req_id}")
+
+    def run(self) -> None:
+        threading.current_thread().name = f"MeshLoad-{self.req_id}"
+        try:
+            loaded = load_model_file(self.path)
+            self.completed.emit(self.req_id, loaded, "")
+        except Exception as exc:
+            logger.exception("Async mesh load failed for %s", self.path)
+            self.completed.emit(self.req_id, None, str(exc))
+
+
 class GLViewportWidget(QOpenGLWidget):
     """Interactive OpenGL 3.3 Core studio viewport with shading, compare, and reference overlays."""
 
@@ -282,6 +306,11 @@ class GLViewportWidget(QOpenGLWidget):
         self._compare_model: LoadedModel | None = None
         self._model_dirty = False
         self._compare_dirty = False
+        self._async_req_id = 0
+        self._async_cmp_req_id = 0
+        self._active_loaders: list[_MeshLoadThread] = []
+        self._main_callbacks: dict[int, tuple[bool, Callable[[LoadedModel], None] | None, Callable[[str], None] | None]] = {}
+        self._cmp_callbacks: dict[int, tuple[Callable[[LoadedModel], None] | None, Callable[[str], None] | None]] = {}
 
         self._gpu_model: _GpuModel | None = None
         self._gpu_compare: _GpuModel | None = None
@@ -346,6 +375,84 @@ class GLViewportWidget(QOpenGLWidget):
         self._compare_model = None if path is None else load_model_file(path)
         self._compare_dirty = True
         self.update()
+
+    def load_model_async(
+        self,
+        path: str | Path,
+        frame_camera: bool = False,
+        on_loaded: Callable[[LoadedModel], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> int:
+        """Load a mesh off the GUI thread and queue VBO upload on the next paintGL tick."""
+        target = Path(path)
+        self._async_req_id += 1
+        req_id = self._async_req_id
+        self._main_callbacks[req_id] = (frame_camera, on_loaded, on_error)
+        loader = _MeshLoadThread(req_id, target, parent=self)
+        loader.completed.connect(self._on_async_main_loaded)
+        loader.finished.connect(lambda l=loader: self._retire_loader(l))
+        self._active_loaders.append(loader)
+        loader.start()
+        return req_id
+
+    def load_compare_model_async(
+        self,
+        path: str | Path | None,
+        on_loaded: Callable[[LoadedModel], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> int:
+        self._async_cmp_req_id += 1
+        req_id = self._async_cmp_req_id
+        if path is None:
+            self._compare_model = None
+            self._compare_dirty = True
+            self.update()
+            return req_id
+        self._cmp_callbacks[req_id] = (on_loaded, on_error)
+        loader = _MeshLoadThread(req_id, Path(path), parent=self)
+        loader.completed.connect(self._on_async_compare_loaded)
+        loader.finished.connect(lambda l=loader: self._retire_loader(l))
+        self._active_loaders.append(loader)
+        loader.start()
+        return req_id
+
+    def _retire_loader(self, loader: _MeshLoadThread) -> None:
+        if loader in self._active_loaders:
+            self._active_loaders.remove(loader)
+        loader.deleteLater()
+
+    def _on_async_main_loaded(self, req_id: int, loaded: LoadedModel | None, error: str) -> None:
+        frame_cam, on_ok, on_err = self._main_callbacks.pop(req_id, (False, None, None))
+        if req_id != self._async_req_id:
+            return  # Superseded by a newer request
+        if error or loaded is None:
+            if on_err:
+                on_err(error or "Failed to load mesh.")
+            return
+        was_empty = self._model is None or self._model.is_empty
+        self.set_model(loaded, frame_camera=(frame_cam or was_empty))
+        if on_ok:
+            on_ok(loaded)
+
+    def _on_async_compare_loaded(self, req_id: int, loaded: LoadedModel | None, error: str) -> None:
+        on_ok, on_err = self._cmp_callbacks.pop(req_id, (None, None))
+        if req_id != self._async_cmp_req_id:
+            return
+        if error or loaded is None:
+            if on_err:
+                on_err(error or "Failed to load compare mesh.")
+            return
+        self._compare_model = loaded
+        self._compare_dirty = True
+        self.update()
+        if on_ok:
+            on_ok(loaded)
+
+    def shutdown_async_loaders(self, timeout_ms: int = 2000) -> None:
+        for loader in list(self._active_loaders):
+            if loader.isRunning():
+                loader.wait(timeout_ms)
+        self._active_loaders.clear()
 
     def set_compare_mode(self, mode: CompareMode) -> None:
         self.compare_mode = mode
@@ -628,13 +735,15 @@ class GLViewportWidget(QOpenGLWidget):
 
         # Lazy GPU uploads inside paintGL where context is guaranteed current
         if self._model_dirty:
-            self._delete_gpu_model(self._gpu_model)
-            self._gpu_model = self._upload_model(self._model)
-            self._model_dirty = False
+            with log_stage(logger, "gl_vbo_upload", f"main verts={self._model.stats.vertex_count if self._model else 0}"):
+                self._delete_gpu_model(self._gpu_model)
+                self._gpu_model = self._upload_model(self._model)
+                self._model_dirty = False
         if self._compare_dirty:
-            self._delete_gpu_model(self._gpu_compare)
-            self._gpu_compare = self._upload_model(self._compare_model)
-            self._compare_dirty = False
+            with log_stage(logger, "gl_vbo_upload", f"compare verts={self._compare_model.stats.vertex_count if self._compare_model else 0}"):
+                self._delete_gpu_model(self._gpu_compare)
+                self._gpu_compare = self._upload_model(self._compare_model)
+                self._compare_dirty = False
 
         dpr = self.devicePixelRatioF()
         pw = max(1, int(self.width() * dpr))

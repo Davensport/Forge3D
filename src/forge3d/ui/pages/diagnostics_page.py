@@ -20,8 +20,9 @@ from forge3d.hardware.detector import detect_environment
 class DiagnosticsPage(QWidget):
     blender_selftest_requested = Signal()
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, watchdog=None, parent=None) -> None:
         super().__init__(parent)
+        self._watchdog = watchdog
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
@@ -67,6 +68,19 @@ class DiagnosticsPage(QWidget):
             self.report_edit.setPlainText(report.to_pretty_text())
         except Exception as exc:
             self.report_edit.setPlainText(f"Environment detection failed: {exc}")
+
+        if self._watchdog is not None:
+            snap = self._watchdog.snapshot()
+            wd_txt = (
+                "\nGUI RESPONSIVENESS WATCHDOG\n"
+                "---------------------------\n"
+                f"Max Event-Loop Stall : {snap['max_stall_ms']:.1f} ms\n"
+                f"Last Stall           : {snap['last_stall_ms']:.1f} ms\n"
+                f"Stalls > 250 ms      : {snap['stalls_over_250ms']}\n"
+                f"Freeze Dumps Logged  : {snap['freeze_dump_count']}\n"
+                f"Freeze Dump Log      : {snap['freeze_log_path']}\n"
+            )
+            self.report_edit.appendPlainText(wd_txt)
 
         errs = get_ui_log_handler().recent_errors(limit=50)
         if errs:

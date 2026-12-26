@@ -578,6 +578,30 @@ def _handle_client(conn: socket.socket, state: AIWorkerState, expected_token: st
             pass
 
 
+def _parent_watchdog(parent_pid: int, state: AIWorkerState, srv: socket.socket) -> None:
+    """Exit cleanly and release CUDA VRAM if the owning Forge3D parent process dies unexpectedly."""
+    import psutil
+
+    while state.running:
+        time.sleep(2.0)
+        try:
+            if not psutil.pid_exists(parent_pid):
+                print(f"[AIWorker] Parent PID {parent_pid} exited; shutting down orphan worker.", flush=True)
+                state.cancel_event.set()
+                state.running = False
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                try:
+                    state.unload_model()
+                except Exception:
+                    pass
+                os._exit(0)
+        except Exception:
+            pass
+
+
 def main() -> int:
     if os.environ.get("FORGE3D_STRICT_OFFLINE") == "1":
         _install_strict_offline_guard()
@@ -593,6 +617,11 @@ def main() -> int:
     srv.listen(8)
     srv.settimeout(0.5)
     port = int(srv.getsockname()[1])
+
+    parent_pid_raw = os.environ.get("FORGE3D_PARENT_PID", "").strip()
+    if parent_pid_raw.isdigit() and int(parent_pid_raw) > 0:
+        wd = threading.Thread(target=_parent_watchdog, args=(int(parent_pid_raw), state, srv), daemon=True)
+        wd.start()
 
     pf = Path(port_file)
     pf.parent.mkdir(parents=True, exist_ok=True)

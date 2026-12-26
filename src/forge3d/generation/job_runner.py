@@ -23,6 +23,7 @@ from forge3d.core.models import (
     new_id,
     utc_now_iso,
 )
+from forge3d.diagnostics.watchdog import log_stage
 from forge3d.generation.backends.base import (
     GenerationBackendAdapter,
     GenerationCancelledError,
@@ -47,6 +48,7 @@ class GenerationJobWorker(QThread):
     state_changed = Signal(str, str)  # GenerationJobState.value, message
     progress_updated = Signal(int, int, bool, float, float, float)  # step, total, indeterminate, elapsed, vram_mb, peak_vram_mb
     candidate_ready = Signal(object)  # CandidateResult
+    blender_session_changed = Signal()
     log_line = Signal(str)
     finished_job = Signal(object)  # GenerationJobResult
 
@@ -105,6 +107,8 @@ class GenerationJobWorker(QThread):
         candidates: list[CandidateResult] = []
         used_view_names: list[str] = []
         retained_view_names: list[str] = []
+        job_warnings: list[str] = []
+        threading.current_thread().name = f"GenWorker-{job.id[-6:]}"
 
         try:
             # 1. Prepare references
@@ -112,16 +116,17 @@ class GenerationJobWorker(QThread):
             self._emit_state(GenerationJobState.PREPARING_REFERENCES, "Preparing aspect-preserving reference cutouts…")
             self.progress_updated.emit(0, 0, True, self._elapsed(), self._cur_vram_mb, self._peak_vram_mb)
             prep_dir = self.project.root_dir / "references" / "prepared_gen" / job.id
-            bundle = prepare_references_for_generation(
-                project=self.project,
-                model_entry=self.model_entry,
-                input_mode=self.params.input_mode,
-                bg_mode=self.params.background_mode,
-                border_ratio=self.params.border_ratio,
-                output_dir=prep_dir,
-                target_size=512,
-                require_front=True,
-            )
+            with log_stage(logger, "preparing_references", f"job={job.id}"):
+                bundle = prepare_references_for_generation(
+                    project=self.project,
+                    model_entry=self.model_entry,
+                    input_mode=self.params.input_mode,
+                    bg_mode=self.params.background_mode,
+                    border_ratio=self.params.border_ratio,
+                    output_dir=prep_dir,
+                    target_size=512,
+                    require_front=True,
+                )
             used_view_names = list(bundle.used_views.keys())
             retained_view_names = [f"{r.source_slot}:{r.source_filename}" for r in bundle.retained_views]
             self.log_line.emit(
@@ -131,7 +136,8 @@ class GenerationJobWorker(QThread):
             # 2. Validate AI environment
             self._check_cancel()
             self._emit_state(GenerationJobState.VALIDATING_ENVIRONMENT, "Checking isolated AI worker & CUDA availability…")
-            env = self.backend.env_info()
+            with log_stage(logger, "validating_environment", f"job={job.id}"):
+                env = self.backend.env_info()
             if not env.get("cuda_available", False):
                 raise RuntimeError("CUDA GPU is not available inside the AI inference environment.")
             free_mb = float(env.get("vram_free_mb", 0.0))
@@ -147,11 +153,12 @@ class GenerationJobWorker(QThread):
                 f"Loading {self.model_entry.display_name} into VRAM (offload={self.params.low_vram_offload})…",
             )
             self.progress_updated.emit(0, 0, True, self._elapsed(), self._cur_vram_mb, self._peak_vram_mb)
-            load_res = self.backend.load_model(
-                entry=self.model_entry,
-                models_dir=self.models_dir,
-                low_vram_offload=self.params.low_vram_offload,
-            )
+            with log_stage(logger, "loading_model", f"model={self.model_entry.model_id}"):
+                load_res = self.backend.load_model(
+                    entry=self.model_entry,
+                    models_dir=self.models_dir,
+                    low_vram_offload=self.params.low_vram_offload,
+                )
             load_sec = float(load_res.get("load_seconds", 0.0))
             self._cur_vram_mb = float(load_res.get("vram_allocated_mb", 0.0))
             self._peak_vram_mb = max(self._peak_vram_mb, float(load_res.get("peak_vram_mb", 0.0)))
@@ -193,14 +200,15 @@ class GenerationJobWorker(QThread):
                         self._peak_vram_mb,
                     )
 
-                gen_res = self.backend.generate_candidate(
-                    entry=self.model_entry,
-                    references=bundle,
-                    params=self.params,
-                    seed=cand_seed,
-                    output_glb_path=raw_glb,
-                    event_cb=_on_ev,
-                )
+                with log_stage(logger, "candidate_inference_and_extraction", f"c={idx + 1} seed={cand_seed}"):
+                    gen_res = self.backend.generate_candidate(
+                        entry=self.model_entry,
+                        references=bundle,
+                        params=self.params,
+                        seed=cand_seed,
+                        output_glb_path=raw_glb,
+                        event_cb=_on_ev,
+                    )
                 duration_sec = float(gen_res.get("duration_seconds", 0.0))
                 inference_sec = float(gen_res.get("inference_seconds", 0.0))
                 extraction_sec = float(gen_res.get("mesh_extraction_seconds", 0.0))
@@ -209,14 +217,16 @@ class GenerationJobWorker(QThread):
 
                 # 5. Non-destructive mesh validation
                 self._emit_state(GenerationJobState.VALIDATING_MESH, f"Validating raw candidate {idx + 1} geometry…")
-                report = validate_generated_mesh(raw_glb)
+                with log_stage(logger, "validating_mesh", raw_glb.name):
+                    report = validate_generated_mesh(raw_glb)
                 if not report.valid:
                     raise RuntimeError(
                         f"Generated mesh failed validation: {'; '.join(report.issues) or 'invalid geometry'}"
                     )
 
                 # Persist sidecar JSON metadata + SQLite record
-                meta_payload = {
+                with log_stage(logger, "persisting_candidate_records", gen_id):
+                    meta_payload = {
                     "generation_id": gen_id,
                     "job_id": job.id,
                     "created_at": utc_now_iso(),
@@ -236,43 +246,43 @@ class GenerationJobWorker(QThread):
                     "raw_mesh_path": str(raw_glb),
                     "validation": report.model_dump(mode="json"),
                 }
-                atomic_write_text(meta_path, json.dumps(meta_payload, indent=2), keep_backup=False)
+                    atomic_write_text(meta_path, json.dumps(meta_payload, indent=2), keep_backup=False)
 
-                gen_rec = GenerationRecord(
-                    id=gen_id,
-                    job_id=job.id,
-                    backend_id=self.backend.backend_id,
-                    model_id=self.model_entry.model_id,
-                    model_version=self.model_entry.version,
-                    seed=cand_seed,
-                    candidate_index=idx,
-                    views_used_json=json.dumps(used_view_names),
-                    params_json=json.dumps(self.params.model_dump(mode="json")),
-                    raw_mesh_path=str(raw_glb),
-                    metadata_json_path=str(meta_path),
-                    duration_seconds=duration_sec,
-                    inference_seconds=inference_sec,
-                    mesh_extraction_seconds=extraction_sec,
-                    load_seconds=load_sec if idx == 0 else 0.0,
-                    peak_vram_mb=cand_peak_vram,
-                    vertex_count=report.vertex_count,
-                    triangle_count=report.triangle_count,
-                    validation_json=json.dumps(report.model_dump(mode="json")),
-                )
-                self.project.record_generation(gen_rec)
-                self.project.record_operation(
-                    OperationRecord(
+                    gen_rec = GenerationRecord(
+                        id=gen_id,
                         job_id=job.id,
-                        tool_name=f"generate:{self.model_entry.model_id}",
-                        status="ok",
-                        duration_ms=round(duration_sec * 1000.0, 1),
-                        summary=(
-                            f"Candidate {idx + 1} (seed {cand_seed}, {report.vertex_count:,} verts, "
-                            f"{report.triangle_count:,} tris, infer {inference_sec:.1f}s + "
-                            f"mc {extraction_sec:.1f}s, peak {cand_peak_vram:.0f} MiB)"
-                        ),
+                        backend_id=self.backend.backend_id,
+                        model_id=self.model_entry.model_id,
+                        model_version=self.model_entry.version,
+                        seed=cand_seed,
+                        candidate_index=idx,
+                        views_used_json=json.dumps(used_view_names),
+                        params_json=json.dumps(self.params.model_dump(mode="json")),
+                        raw_mesh_path=str(raw_glb),
+                        metadata_json_path=str(meta_path),
+                        duration_seconds=duration_sec,
+                        inference_seconds=inference_sec,
+                        mesh_extraction_seconds=extraction_sec,
+                        load_seconds=load_sec if idx == 0 else 0.0,
+                        peak_vram_mb=cand_peak_vram,
+                        vertex_count=report.vertex_count,
+                        triangle_count=report.triangle_count,
+                        validation_json=json.dumps(report.model_dump(mode="json")),
                     )
-                )
+                    self.project.record_generation(gen_rec)
+                    self.project.record_operation(
+                        OperationRecord(
+                            job_id=job.id,
+                            tool_name=f"generate:{self.model_entry.model_id}",
+                            status="ok",
+                            duration_ms=round(duration_sec * 1000.0, 1),
+                            summary=(
+                                f"Candidate {idx + 1} (seed {cand_seed}, {report.vertex_count:,} verts, "
+                                f"{report.triangle_count:,} tris, infer {inference_sec:.1f}s + "
+                                f"mc {extraction_sec:.1f}s, peak {cand_peak_vram:.0f} MiB)"
+                            ),
+                        )
+                    )
 
                 cand_result = CandidateResult(
                     generation_id=gen_id,
@@ -288,33 +298,56 @@ class GenerationJobWorker(QThread):
                     validation=report,
                 )
                 candidates.append(cand_result)
+
+                # Update active model path to newest valid candidate BEFORE optional Blender post-import
+                with log_stage(logger, "importing_forge3d", raw_glb.name):
+                    self._emit_state(GenerationJobState.IMPORTING_FORGE3D, f"Registering candidate {idx + 1} in project…")
+                    self.project.metadata.active_model_rel_path = str(raw_glb.relative_to(self.project.root_dir))
+                    self.project.save()
                 self.candidate_ready.emit(cand_result)
 
-                # Update active model path to newest valid candidate
-                self._emit_state(GenerationJobState.IMPORTING_FORGE3D, f"Registering candidate {idx + 1} in project…")
-                self.project.metadata.active_model_rel_path = str(raw_glb.relative_to(self.project.root_dir))
-                self.project.save()
-
-                # Optional Blender import & checkpoint per candidate
+                # Optional Blender import & checkpoint per candidate (errors NEVER discard saved raw mesh)
                 if self.params.blender_target != "viewport_only" and self.blender_bridge is not None:
                     self._emit_state(GenerationJobState.IMPORTING_BLENDER, f"Importing candidate {idx + 1} into Blender…")
-                    self._import_into_blender(raw_glb, cand_seed, idx)
+                    try:
+                        self._import_into_blender(raw_glb, cand_seed, idx)
+                    except Exception as bl_exc:
+                        self.blender_session_changed.emit()
+                        warn_msg = (
+                            f"Candidate {idx + 1} saved in Forge3D, but Blender import/checkpoint failed: {bl_exc}"
+                        )
+                        logger.error(warn_msg)
+                        job_warnings.append(warn_msg)
+                        self.log_line.emit(f"[warning] {warn_msg}")
+                        self.project.record_operation(
+                            OperationRecord(
+                                job_id=job.id,
+                                tool_name="blender_post_import",
+                                status="error",
+                                summary=str(bl_exc),
+                            )
+                        )
 
             if self.params.auto_unload_model:
-                self.backend.unload_model()
+                with log_stage(logger, "auto_unload_model", self.model_entry.model_id):
+                    self.backend.unload_model()
                 self.log_line.emit("Auto-unloaded AI model weights from GPU memory.")
 
             elapsed = self._elapsed()
             job.status = "completed"
             job.completed_steps = job.total_steps
             job.elapsed_seconds = elapsed
-            job.current_step = "Completed"
+            job.current_step = "Completed with warnings" if job_warnings else "Completed"
+            if job_warnings:
+                job.error_message = "; ".join(job_warnings)
             self.project.record_job(job)
 
             msg = (
                 f"Generated {len(candidates)} candidate(s) in {elapsed:.1f}s "
                 f"(views={used_view_names}, peak VRAM={self._peak_vram_mb:.0f} MiB)."
             )
+            if job_warnings:
+                msg += f" Warnings: {'; '.join(job_warnings)}"
             self._emit_state(GenerationJobState.COMPLETED, msg)
             self.finished_job.emit(
                 GenerationJobResult(
@@ -324,6 +357,7 @@ class GenerationJobWorker(QThread):
                     candidates=candidates,
                     used_views=used_view_names,
                     retained_views=retained_view_names,
+                    warnings=job_warnings,
                 )
             )
 
@@ -407,24 +441,35 @@ class GenerationJobWorker(QThread):
             if not self.blender_executable:
                 raise RuntimeError("No Blender executable configured for live import.")
             if not self.blender_bridge.is_connected or self.blender_bridge.mode != BlenderMode.LIVE:
-                self.blender_bridge.launch_and_connect(self.blender_executable, mode=BlenderMode.LIVE)
+                with log_stage(logger, "launching_blender_live"):
+                    self.blender_bridge.launch_and_connect(
+                        self.blender_executable, mode=BlenderMode.LIVE, startup_timeout=30.0
+                    )
+                self.blender_session_changed.emit()
         elif not self.blender_bridge.is_connected:
             if not self.blender_executable:
                 raise RuntimeError("No Blender executable configured for background import.")
-            self.blender_bridge.launch_and_connect(self.blender_executable, mode=BlenderMode.BACKGROUND)
+            with log_stage(logger, "launching_blender_background"):
+                self.blender_bridge.launch_and_connect(
+                    self.blender_executable, mode=BlenderMode.BACKGROUND, startup_timeout=30.0
+                )
+            self.blender_session_changed.emit()
 
-        self.blender_bridge.execute_tool(
-            "import_generated_asset",
-            {
-                "path": str(raw_glb),
-                "collection_name": "Forge3D_Generated",
-                "assign_clay_material": True,
-            },
-        )
+        with log_stage(logger, "importing_blender", raw_glb.name):
+            self.blender_bridge.execute_tool(
+                "import_generated_asset",
+                {
+                    "path": str(raw_glb),
+                    "collection_name": "Forge3D_Generated",
+                    "assign_clay_material": True,
+                },
+                timeout=60.0,
+            )
         self._emit_state(GenerationJobState.SAVING_CHECKPOINT, f"Saving Blender checkpoint for candidate {idx + 1}…")
-        chk: CheckpointRecord = self.blender_bridge.save_checkpoint(
-            self.project,
-            label=f"gen_c{idx + 1}_s{seed}",
-            step_name=self.model_entry.model_id,
-        )
+        with log_stage(logger, "saving_checkpoint", f"gen_c{idx + 1}_s{seed}"):
+            chk: CheckpointRecord = self.blender_bridge.save_checkpoint(
+                self.project,
+                label=f"gen_c{idx + 1}_s{seed}",
+                step_name=self.model_entry.model_id,
+            )
         self.log_line.emit(f"Saved checkpoint: {chk.label}")

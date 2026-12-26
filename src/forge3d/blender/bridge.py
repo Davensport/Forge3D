@@ -63,7 +63,7 @@ class BlenderBridge:
         blender_executable: str,
         mode: BlenderMode,
         blend_file: Path | None = None,
-        startup_timeout: float = 25.0,
+        startup_timeout: float = 30.0,
     ) -> dict[str, Any]:
         with self._lock:
             if self.is_connected:
@@ -74,17 +74,29 @@ class BlenderBridge:
                 blend_file=blend_file,
                 startup_timeout=startup_timeout,
             )
-            client = BlenderIPCClient(host=host, port=port, token=token)
+            client = BlenderIPCClient(host=host, port=port, token=token, timeout=60.0)
             client.connect()
             self.client = client
-            return client.call("ping")
+            return client.call("ping", timeout=10.0)
 
     def execute_tool(self, tool_name: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
         validated = self.registry.validate_call(tool_name, params)
         with self._lock:
             if not self.is_connected or self.client is None:
                 raise BlenderIPCError("Blender bridge is not connected. Launch Live or Background Blender first.")
-            return self.client.call(tool_name, validated, timeout=timeout)
+            eff_timeout = timeout
+            if eff_timeout is None:
+                if tool_name == "ping":
+                    eff_timeout = 10.0
+                elif tool_name in {"import_generated_asset", "save_checkpoint", "export_glb", "export_blend"}:
+                    eff_timeout = 60.0
+            try:
+                return self.client.call(tool_name, validated, timeout=eff_timeout)
+            except BlenderIPCError:
+                if not self.process.is_running() and self.client is not None:
+                    self.client.close()
+                    self.client = None
+                raise
 
     def _disconnect_locked(self, graceful: bool = True) -> None:
         if self.client is not None:

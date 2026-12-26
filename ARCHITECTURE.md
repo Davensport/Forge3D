@@ -115,7 +115,14 @@ A running headless Blender process cannot become a GUI process in-place. Forge3D
   logs/                 # Per-project logs
 ```
 
-## 7. Future Extension Points (Phases 2–9)
+## 7. Phase 2.1 Non-Blocking Desktop & Recovery Architecture
+
+- **Vectorized Mesh Loading (`src/forge3d/viewport/mesh_loader.py`)**: Pure NumPy `O(F)` angle-weighted normals (`np.bincount`), packed-`int64` edge sorting, and fast `.tolist()` Union-Find eliminate Trimesh's `O(V × F)` pure-Python `scipy`-missing fallback on dense AI meshes.
+- **Async Viewport & Background Task Runner**: `GLViewportWidget.load_model_async()` / `load_compare_model_async()` parse meshes on `_MeshLoadThread` and upload VAOs/VBOs strictly inside `paintGL()` on the Qt GUI thread. `BackgroundTaskWorker` (`src/forge3d/ui/async_tasks.py`) keeps Blender IPC, checkpoints, exports, AI load/unload, cleanup copies, and SHA-256 verification off the main thread.
+- **Stage Diagnostics & GUI Watchdog (`src/forge3d/diagnostics/watchdog.py`)**: Millisecond thread-identified logging, `log_stage` timers on pipeline stages, and `GuiResponsivenessWatchdog` (`100ms` heartbeat, `2.0s` freeze threshold writing full thread stack traces to `%APPDATA%\Forge3D\logs\gui_freeze_dumps.log`).
+- **Process Hygiene & Recovery**: `FORGE3D_PARENT_PID` watchdog inside `worker_server.py` prevents orphaned GPU workers after force-closes; `FORGE3D_CLEAN_STARTUP=1` removes only Blender's untouched factory-startup `Cube` (`8v/6f`); Blender post-import errors are decoupled from raw mesh saving; `src/forge3d/project/recovery.py` reconciles interrupted jobs and unregistered raw `.glb` candidates on project open/restart.
+
+## 8. Future Extension Points (Phases 3–9)
 
 - **AI Generation Backends (Phase 2)**: Implement an adapter interface (`generate_mesh(references, params, progress_cb, cancel_event)`) backed by isolated worker processes (`Hunyuan3D-2mv`, `TRELLIS`, `TripoSG`, `Step1X-3D`, or local ComfyUI server). Sequential load/unload protects the 16 GB VRAM budget.
 - **Autonomous VLM Agent (Phases 3–4)**: Multi-view inspection renders + quantitative geometry metrics (`trimesh` + Blender `bmesh`) + silhouette overlap drive Pydantic-validated tool calls against `ToolRegistry`. Best accepted checkpoint is always preserved with stall detection.

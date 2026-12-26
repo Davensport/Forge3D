@@ -101,6 +101,7 @@ class BlenderProcessManager:
         env["FORGE3D_IPC_TOKEN"] = token
         env["FORGE3D_IPC_PORT_FILE"] = str(port_file)
         env["FORGE3D_ADDON_ROOT"] = str(addon_root)
+        env["FORGE3D_CLEAN_STARTUP"] = "1" if blend_file is None else "0"
 
         cmd = [str(exe)]
         if mode == BlenderMode.BACKGROUND:

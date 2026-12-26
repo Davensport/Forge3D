@@ -123,6 +123,7 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
             env["TRANSFORMERS_OFFLINE"] = "1"
             env["HF_DATASETS_OFFLINE"] = "1"
             env["FORGE3D_STRICT_OFFLINE"] = "1"
+            env["FORGE3D_PARENT_PID"] = str(os.getpid())
 
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             logger.info("Starting isolated AI worker: %s %s", py_exe, worker_script)
@@ -296,12 +297,12 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
         with self._lock:
             if self.is_running() and self._port > 0:
                 try:
-                    self._request_once("shutdown", timeout=8.0)
+                    self._request_once("shutdown", timeout=3.0)
                 except Exception:
                     pass
                 try:
                     if self._proc is not None:
-                        self._proc.wait(timeout=5.0)
+                        self._proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     self._emergency_stop_locked()
             self._proc = None

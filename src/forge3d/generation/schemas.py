@@ -139,3 +139,4 @@ class GenerationJobResult(BaseModel):
     candidates: list[CandidateResult] = Field(default_factory=list)
     used_views: list[str] = Field(default_factory=list)
     retained_views: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

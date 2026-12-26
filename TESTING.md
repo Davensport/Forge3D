@@ -21,6 +21,7 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase2_model_manager.py` | unit + installed | Model catalog completeness, download plan, local HTTP Range cancel/resume (`.part` preservation), SHA-256 & safetensors header verification, safe removal, plus real installed-model manifest & strict offline socket guard check (skips cleanly if weights absent) |
 | `tests/test_phase2_generation.py` | unit + AI worker | Aspect-preserving 512×512 preprocessing, all 5 multiview routing combinations, zero-dependency Union-Find mesh validator & non-destructive cleanup, 13-stage job runner lifecycle/cancel/OOM/invalid mesh rejection, real `.venv-ai` worker auth/missing-model/crash-recovery |
 | `tests/test_phase2_blender_assets.py` | `blender` + unit | Real headless Blender 5.2 asymmetric test totem creation, 4-view orthographic RGBA rendering (`front`/`back`/`left`/`right` distinction), non-destructive `import_generated_asset` into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay`, and `BlenderIPCClient` stale-socket reconnect regression test |
+| `tests/test_phase2_1_freeze_and_recovery.py` | unit + `blender` | Fast `O(F)` mesh loader (no SciPy fallback), `GuiResponsivenessWatchdog` stall/stack-dump verification, raw mesh preservation on Blender post-import failure, interrupted job & orphan candidate recovery, and clean startup Cube removal preserving user-created `"Cube"` |
 
 ### Selective Runs
 
@@ -62,7 +63,20 @@ Executed offline (`FORGE3D_STRICT_OFFLINE=1`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_
   2. `blender_addon/forge3d_bridge/server.py` dropped idle sockets after `120s` (hit after `134s` during 4-View High generation) — fixed by ignoring `socket.timeout` on idle reads plus single `ConnectionError` reconnect retry in `src/forge3d/blender/protocol.py`.
   3. Viewport `Left`/`Right` camera preset yaw signs swapped in `src/forge3d/viewport/camera.py` to match anatomical `+X` Left / `-X` Right.
 
-## 4. Manual Phase 1 Verification Checklist
+## 4. Phase 2.1 Visible Desktop Responsiveness Measurements (`scripts/validate_phase2_1_desktop.py`)
+
+Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with continuous `200ms` interactive orbiting and `GuiResponsivenessWatchdog` (`100ms` heartbeat, `2.0s` freeze threshold) using the real `Treasure Chest Test` 4-view references:
+
+| Stage | Workflow | Peak VRAM | Mesh Density | Max Event-Loop Stall | Stalls > 250ms | Freeze Dumps | Blender Badge |
+| --- | --- | ---: | --- | ---: | ---: | ---: | --- |
+| A | Open recovered `Treasure Chest Test` | — | 247,094v / 494,204t | **`78.0 ms`** | 0 | 0 | Disconnected |
+| B | `Balanced` + Viewport Only | 5,687 MiB | 247,094v / 494,204t | **`173.3 ms`** | 0 | 0 | Disconnected |
+| C | `Balanced` + Live Blender + Checkpoint | 5,687 MiB | 247,094v / 494,204t | **`95.1 ms`** | 0 | 0 | `Blender: Live` (1 obj, no Cube) |
+| D | `High` + Live Blender + Checkpoint | 5,820 MiB | 546,072v / 1,092,156t | **`195.6 ms`** | 0 | 0 | `Blender: Live` (2 obj preserved) |
+
+*Note: Immediately after Stage D completed, the validation script itself ran one raw synchronous `win.bridge.execute_tool("inspect_mesh")` directly on `MainThread` (outside `BackgroundTaskWorker`) against the `1.6M`-triangle combined scene, which the watchdog accurately caught and logged as a `2.13s` dump in `%APPDATA%\Forge3D\logs\gui_freeze_dumps.log` — confirming the watchdog operates in real time.*
+
+## 5. Manual Phase 1 Verification Checklist
 
 1. Launch via `launch_forge3d.bat` or `.\launch_forge3d.ps1`.
 2. Confirm dark studio layout, resizable/collapsible Left, Right, and Bottom panels, and clean typography.

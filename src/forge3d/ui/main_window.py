@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import traceback
 from pathlib import Path
+from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QByteArray, QObject, Signal
 from PySide6.QtGui import QAction
@@ -44,6 +46,7 @@ from forge3d.core.models import (
     MeshStats,
     ProcessingMode,
 )
+from forge3d.diagnostics.watchdog import GuiResponsivenessWatchdog
 from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
 from forge3d.generation.job_runner import GenerationJobWorker
 from forge3d.generation.schemas import CandidateResult, GenerationJobResult, GenerationParams
@@ -52,6 +55,8 @@ from forge3d.hardware.monitor import HardwareMonitor
 from forge3d.models.manager import ModelManagerService
 from forge3d.project.exporter import resolve_safe_export_path
 from forge3d.project.manager import ProjectManager
+from forge3d.project.recovery import apply_project_recovery, scan_project_for_recovery
+from forge3d.ui.async_tasks import BackgroundTaskWorker
 from forge3d.ui.pages.asset_library_page import AssetLibraryPage
 from forge3d.ui.pages.blender_page import BlenderPage
 from forge3d.ui.pages.diagnostics_page import DiagnosticsPage
@@ -139,6 +144,8 @@ class MainWindow(QMainWindow):
         self.project: ProjectManager | None = None
         self._worker: ProgressiveJobWorker | None = None
         self._gen_worker: GenerationJobWorker | None = None
+        self._bg_tasks: list[BackgroundTaskWorker] = []
+        self.auto_apply_recovery: bool = False
 
         self.setWindowTitle(f"{__app_name__} v{__version__} — Local 3D Asset Studio")
         self.resize(1480, 900)
@@ -149,6 +156,10 @@ class MainWindow(QMainWindow):
             installs = detect_blender_installations()
             if installs:
                 self.settings.blender_executable = installs[0].executable
+
+        # GUI responsiveness watchdog (detects >= 2.0s stalls & dumps thread stacks)
+        self.watchdog = GuiResponsivenessWatchdog(interval_ms=100, freeze_threshold_s=2.0, parent=self)
+        self.watchdog.start()
 
         self._build_menus()
         self._build_shell()
@@ -178,6 +189,7 @@ class MainWindow(QMainWindow):
         self._add_action(file_m, "New Project…", self.new_project, "Ctrl+N")
         self._add_action(file_m, "Open Project…", self.open_project, "Ctrl+O")
         self._add_action(file_m, "Save Project", self.save_project, "Ctrl+S")
+        self._add_action(file_m, "Recover Interrupted Jobs && Candidates…", self.recover_current_project)
         file_m.addSeparator()
         self._add_action(file_m, "Import GLB / OBJ / STL…", self.import_model_dialog)
         self._add_action(file_m, "Export GLB…", self.export_glb)
@@ -309,7 +321,7 @@ class MainWindow(QMainWindow):
         self.model_manager_page = ModelManagerPage(self.settings, backend=self.ai_backend)
         self.blender_page = BlenderPage(self.settings, self.bridge.registry)
         self.settings_page = SettingsPage(self.settings)
-        self.diagnostics_page = DiagnosticsPage()
+        self.diagnostics_page = DiagnosticsPage(watchdog=self.watchdog)
 
         self.page_indices["library"] = self.stack.addWidget(self.library_page)
         self.page_indices["queue"] = self.stack.addWidget(self.queue_page)
@@ -436,6 +448,66 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._show_error("Save Failed", exc)
 
+    def _run_bg_task(
+        self,
+        task_name: str,
+        fn: Callable[[], Any],
+        on_success: Callable[[Any], None] | None = None,
+        on_error: Callable[[str, str], None] | None = None,
+        busy_message: str = "",
+    ) -> BackgroundTaskWorker:
+        """Execute blocking IPC or heavy CPU work on a named QThread without stalling the GUI."""
+        if busy_message:
+            self.statusBar().showMessage(busy_message)
+        worker = BackgroundTaskWorker(task_name, fn, parent=self)
+        self._bg_tasks.append(worker)
+
+        def _cleanup() -> None:
+            if worker in self._bg_tasks:
+                self._bg_tasks.remove(worker)
+            worker.deleteLater()
+
+        if on_success is not None:
+            worker.task_succeeded.connect(on_success)
+        if on_error is not None:
+            worker.task_failed.connect(on_error)
+        else:
+            worker.task_failed.connect(
+                lambda msg, tb, name=task_name: self._show_error(f"{name.replace('_', ' ').title()} Failed", RuntimeError(msg), tb)
+            )
+        worker.finished.connect(_cleanup)
+        worker.start()
+        return worker
+
+    def _load_viewport_async(self, path: str | Path, frame_camera: bool = False) -> None:
+        self.viewport_panel.viewport.load_model_async(
+            path,
+            frame_camera=frame_camera,
+            on_error=lambda err: logger.warning("Async viewport load failed for %s: %s", path, err),
+        )
+
+    def recover_current_project(self) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Open a project first to run recovery.")
+            return
+        proj = self.project
+        report = scan_project_for_recovery(proj)
+        if not report.has_recoverable_items:
+            QMessageBox.information(self, "Project Healthy", "No interrupted jobs or unregistered candidates found.")
+            return
+        res = apply_project_recovery(proj, report)
+        self._refresh_project_tables()
+        if proj.metadata.active_model_rel_path:
+            active_path = proj.root_dir / proj.metadata.active_model_rel_path
+            if active_path.exists():
+                self._load_viewport_async(active_path, frame_camera=True)
+        QMessageBox.information(
+            self,
+            "Recovery Complete",
+            f"Recovered {len(res['recovered_candidates'])} candidate(s) and reconciled "
+            f"{len(res['updated_jobs'])} interrupted job(s).",
+        )
+
     def _set_active_project(self, proj: ProjectManager) -> None:
         if self.project is not None:
             self.project.close()
@@ -448,15 +520,35 @@ class MainWindow(QMainWindow):
         self.right_panel.set_project(proj)
         self.library_page.set_project(proj)
         self.queue_page.set_project(proj)
+
+        # Check for interrupted jobs or orphaned raw candidates on open/restart
+        try:
+            rep = scan_project_for_recovery(proj)
+            if rep.has_recoverable_items:
+                should_recover = self.auto_apply_recovery
+                if not should_recover and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                    ans = QMessageBox.question(
+                        self,
+                        "Recover Interrupted Work?",
+                        f"Forge3D detected recoverable state in '{proj.metadata.name}':\n\n"
+                        f"{rep.summary_text()}\n\n"
+                        "Recover and register completed candidate files now? (No files will be deleted.)",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    should_recover = ans == QMessageBox.StandardButton.Yes
+                if should_recover:
+                    apply_project_recovery(proj, rep)
+                    self.statusBar().showMessage(f"Recovered project state: {rep.summary_text()}", 6000)
+        except Exception as exc:
+            logger.warning("Project recovery scan failed: %s", exc)
+
         self._refresh_project_tables()
 
         if proj.metadata.active_model_rel_path:
             active_path = proj.root_dir / proj.metadata.active_model_rel_path
             if active_path.exists() and active_path.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
-                try:
-                    self.viewport_panel.viewport.load_model(active_path, frame_camera=True)
-                except Exception as exc:
-                    logger.warning("Could not auto-load active model %s: %s", active_path, exc)
+                self._load_viewport_async(active_path, frame_camera=True)
         self.navigate_to("workspace")
         self.statusBar().showMessage(f"Active project: {proj.root_dir}", 4000)
 
@@ -488,10 +580,16 @@ class MainWindow(QMainWindow):
         src = Path(path)
         try:
             load_path = self.project.import_mesh_copy(src) if self.project is not None else src
-            self.viewport_panel.viewport.load_model(load_path, frame_camera=True)
+            self._load_viewport_async(load_path, frame_camera=True)
             if self.bridge.is_connected:
-                self.bridge.execute_tool("reset_scene")
-                self.bridge.execute_tool("import_model", {"path": str(load_path)})
+                self._run_bg_task(
+                    "import_model_blender",
+                    lambda lp=str(load_path): (
+                        self.bridge.execute_tool("reset_scene"),
+                        self.bridge.execute_tool("import_model", {"path": lp}),
+                    ),
+                    busy_message=f"Importing {load_path.name} into Blender…",
+                )
             self.left_panel.refresh_assets()
             self.statusBar().showMessage(f"Imported model: {load_path.name}", 4000)
         except Exception as exc:
@@ -500,10 +598,7 @@ class MainWindow(QMainWindow):
     def _load_asset_path(self, path_str: str) -> None:
         p = Path(path_str)
         if p.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
-            try:
-                self.viewport_panel.viewport.load_model(p, frame_camera=True)
-            except Exception as exc:
-                self._show_error("Viewport Load Failed", exc)
+            self._load_viewport_async(p, frame_camera=True)
         elif p.suffix.lower() == ".blend":
             self.open_checkpoint_in_live_blender(
                 CheckpointRecord(label=p.stem, blend_path=str(p))
@@ -521,7 +616,7 @@ class MainWindow(QMainWindow):
             dest = self.project.import_mesh_copy(Path(path_str))
             self.left_panel.refresh_assets()
             if dest.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
-                self.viewport_panel.viewport.load_model(dest, frame_camera=True)
+                self._load_viewport_async(dest, frame_camera=True)
                 self.navigate_to("workspace")
             self.statusBar().showMessage(f"Imported copy: {dest.name}", 4000)
         except Exception as exc:
@@ -566,9 +661,13 @@ class MainWindow(QMainWindow):
                 return
             if ans == QMessageBox.StandardButton.Yes:
                 target = resolve_safe_export_path(target.parent, target.stem, ext)
-        try:
-            res = self.bridge.execute_tool(tool_name, {"path": str(target)})
-            stats = self.bridge.execute_tool("inspect_mesh")
+        def _do_export() -> tuple[dict, dict]:
+            res = self.bridge.execute_tool(tool_name, {"path": str(target)}, timeout=60.0)
+            stats = self.bridge.execute_tool("inspect_mesh", timeout=30.0)
+            return res, stats
+
+        def _on_exported(payload: tuple[dict, dict]) -> None:
+            res, stats = payload
             if self.project is not None:
                 self.project.record_export(
                     ExportRecord(
@@ -581,11 +680,21 @@ class MainWindow(QMainWindow):
                 )
             self.statusBar().showMessage(f"Exported {target}", 5000)
             QMessageBox.information(self, "Export Complete", f"Successfully exported:\n{target}")
-        except Exception as exc:
-            self._show_error("Export Failed", exc)
+
+        self._run_bg_task(
+            f"export_{ext.lstrip('.')}",
+            _do_export,
+            on_success=_on_exported,
+            busy_message=f"Exporting {target.name}…",
+        )
 
     # --- Blender Bridge Controls ---
-    def launch_blender(self, mode: BlenderMode, exe_override: str = "") -> None:
+    def launch_blender(
+        self,
+        mode: BlenderMode,
+        exe_override: str = "",
+        on_connected: Callable[[], None] | None = None,
+    ) -> None:
         exe = exe_override or self.settings.blender_executable
         if not exe:
             installs = detect_blender_installations()
@@ -600,32 +709,55 @@ class MainWindow(QMainWindow):
                 "Could not locate blender.exe. Please configure it in Blender Connection or Settings.",
             )
             return
-        try:
-            self.statusBar().showMessage(f"Launching Blender ({mode.value})…")
-            ping = self.bridge.launch_and_connect(exe, mode=mode)
+
+        def _on_ok(ping: dict) -> None:
             self._update_blender_ui_state()
             msg = f"Connected to Blender {ping.get('blender_version', '')} ({mode.value}, PID {ping.get('pid')})"
             self.blender_page.set_status(msg)
             self.statusBar().showMessage(msg, 5000)
-        except Exception as exc:
+            if on_connected is not None:
+                on_connected()
+
+        def _on_err(err: str, tb: str) -> None:
             self._update_blender_ui_state()
-            self._show_error("Failed to Launch Blender", exc)
+            self._show_error("Failed to Launch Blender", RuntimeError(err), tb)
+
+        self._run_bg_task(
+            f"launch_blender_{mode.value}",
+            lambda e=exe, m=mode: self.bridge.launch_and_connect(e, mode=m, startup_timeout=30.0),
+            on_success=_on_ok,
+            on_error=_on_err,
+            busy_message=f"Launching Blender ({mode.value})…",
+        )
 
     def disconnect_blender(self) -> None:
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-            self._worker.wait(3000)
-        self.bridge.disconnect(graceful=True)
-        self._update_blender_ui_state()
-        self.blender_page.set_status("Disconnected")
-        self.statusBar().showMessage("Disconnected from Blender.", 3000)
+
+        def _on_done(_res) -> None:
+            self._update_blender_ui_state()
+            self.blender_page.set_status("Disconnected")
+            self.statusBar().showMessage("Disconnected from Blender.", 3000)
+
+        self._run_bg_task(
+            "disconnect_blender",
+            lambda: self.bridge.disconnect(graceful=True),
+            on_success=_on_done,
+            busy_message="Disconnecting Blender…",
+        )
 
     def ping_blender(self) -> None:
-        try:
-            res = self.bridge.execute_tool("ping")
-            QMessageBox.information(self, "Blender Ping OK", f"Version: {res.get('blender_version')}\nPID: {res.get('pid')}\nMode: {'Background' if res.get('background') else 'Live GUI'}")
-        except Exception as exc:
-            self._show_error("Blender Ping Failed", exc)
+        self._run_bg_task(
+            "ping_blender",
+            lambda: self.bridge.execute_tool("ping", timeout=10.0),
+            on_success=lambda res: QMessageBox.information(
+                self,
+                "Blender Ping OK",
+                f"Version: {res.get('blender_version')}\nPID: {res.get('pid')}\n"
+                f"Mode: {'Background' if res.get('background') else 'Live GUI'}",
+            ),
+            busy_message="Pinging Blender bridge…",
+        )
 
     def switch_blender_mode(self) -> None:
         if not self.bridge.is_connected:
@@ -634,55 +766,78 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Project Required", "Open or create a project so a checkpoint can be saved before switching modes.")
             return
         target = BlenderMode.BACKGROUND if self.bridge.mode == BlenderMode.LIVE else BlenderMode.LIVE
-        try:
-            self.statusBar().showMessage(f"Saving checkpoint & relaunching Blender in {target.value} mode…")
-            ping = self.bridge.switch_mode(target, self.project, self.settings.blender_executable)
+        proj = self.project
+
+        def _on_ok(ping: dict) -> None:
             self._update_blender_ui_state()
             self._refresh_project_tables()
-            if self.project.preview_glb_path.exists():
-                self.viewport_panel.viewport.load_model(self.project.preview_glb_path, frame_camera=False)
+            if proj.preview_glb_path.exists():
+                self._load_viewport_async(proj.preview_glb_path, frame_camera=False)
             self.statusBar().showMessage(f"Switched to Blender {target.value} mode (PID {ping.get('pid')}).", 5000)
-        except Exception as exc:
+
+        def _on_err(err: str, tb: str) -> None:
             self._update_blender_ui_state()
-            self._show_error("Mode Switch Failed", exc)
+            self._show_error("Mode Switch Failed", RuntimeError(err), tb)
+
+        self._run_bg_task(
+            "switch_blender_mode",
+            lambda: self.bridge.switch_mode(target, proj, self.settings.blender_executable),
+            on_success=_on_ok,
+            on_error=_on_err,
+            busy_message=f"Saving checkpoint & relaunching Blender in {target.value} mode…",
+        )
 
     def sync_manual_edits(self) -> None:
         if not self.bridge.is_connected or self.project is None:
             QMessageBox.information(self, "Unavailable", "Requires an open project and connected Blender session.")
             return
-        try:
-            chk = self.bridge.save_checkpoint(self.project, label="manual_edit_sync", step_name="sync_manual_edits")
-            res = self.bridge.execute_tool("export_glb", {"path": str(self.project.preview_glb_path)})
+        proj = self.project
+
+        def _do_sync():
+            chk = self.bridge.save_checkpoint(proj, label="manual_edit_sync", step_name="sync_manual_edits")
+            res = self.bridge.execute_tool("export_glb", {"path": str(proj.preview_glb_path)}, timeout=60.0)
+            return chk, res
+
+        def _on_ok(payload) -> None:
+            chk, res = payload
             if res.get("path") and Path(res["path"]).exists():
-                self.viewport_panel.viewport.load_model(res["path"], frame_camera=False)
+                self._load_viewport_async(res["path"], frame_camera=False)
             self._refresh_project_tables()
             self.statusBar().showMessage(f"Synced manual edits (checkpoint '{chk.label}').", 4000)
-        except Exception as exc:
-            self._show_error("Sync Failed", exc)
+
+        self._run_bg_task("sync_manual_edits", _do_sync, on_success=_on_ok, busy_message="Syncing manual edits from Blender…")
 
     def run_blender_inspection(self) -> None:
-        try:
-            raw = self.bridge.execute_tool("inspect_mesh")
-            self.right_panel.update_mesh_stats(MeshStats.model_validate(raw))
-            self.statusBar().showMessage("Updated geometry inspection from Blender.", 3000)
-        except Exception as exc:
-            self._show_error("Inspection Failed", exc)
+        self._run_bg_task(
+            "inspect_blender",
+            lambda: self.bridge.execute_tool("inspect_mesh", timeout=30.0),
+            on_success=lambda raw: (
+                self.right_panel.update_mesh_stats(MeshStats.model_validate(raw)),
+                self.statusBar().showMessage("Updated geometry inspection from Blender.", 3000),
+            ),
+            busy_message="Inspecting mesh in Blender…",
+        )
 
     def run_quick_geometry_op(self, tool_name: str) -> None:
         if not self.bridge.is_connected or self.project is None:
             QMessageBox.information(self, "Unavailable", "Open a project and launch Blender first.")
             return
-        try:
-            self.bridge.save_checkpoint(self.project, label=f"pre_{tool_name}", step_name=tool_name)
-            self.bridge.execute_tool(tool_name, {})
-            glb = self.project.preview_glb_path
-            self.bridge.execute_tool("export_glb", {"path": str(glb)})
+        proj = self.project
+
+        def _do_op() -> Path:
+            self.bridge.save_checkpoint(proj, label=f"pre_{tool_name}", step_name=tool_name)
+            self.bridge.execute_tool(tool_name, {}, timeout=60.0)
+            glb = proj.preview_glb_path
+            self.bridge.execute_tool("export_glb", {"path": str(glb)}, timeout=60.0)
+            return glb
+
+        def _on_ok(glb: Path) -> None:
             if glb.exists():
-                self.viewport_panel.viewport.load_model(glb, frame_camera=False)
+                self._load_viewport_async(glb, frame_camera=False)
             self._refresh_project_tables()
             self.statusBar().showMessage(f"Executed {tool_name}.", 3000)
-        except Exception as exc:
-            self._show_error(f"Operation '{tool_name}' Failed", exc)
+
+        self._run_bg_task(f"op_{tool_name}", _do_op, on_success=_on_ok, busy_message=f"Running {tool_name} in Blender…")
 
     # --- Progressive Medieval Potion Bottle Demo ---
     def run_potion_bottle_demo(self, auto_checkpoint: bool) -> None:
@@ -691,9 +846,8 @@ class MainWindow(QMainWindow):
             return
         if not self.bridge.is_connected:
             mode = BlenderMode(self.settings.preferred_blender_mode)
-            self.launch_blender(mode)
-            if not self.bridge.is_connected:
-                return
+            self.launch_blender(mode, on_connected=lambda: self.run_potion_bottle_demo(auto_checkpoint))
+            return
         if self._worker and self._worker.isRunning():
             QMessageBox.information(self, "Job Active", "A Blender job is already running.")
             return
@@ -726,10 +880,7 @@ class MainWindow(QMainWindow):
     def _on_potion_step_done(self, idx: int, _tool: str, stats: dict, preview_glb: str) -> None:
         self.right_panel.mark_potion_step_done(idx)
         if preview_glb and Path(preview_glb).exists():
-            try:
-                self.viewport_panel.viewport.load_model(preview_glb, frame_camera=(idx == 1))
-            except Exception as exc:
-                logger.warning("Viewport preview refresh failed at step %d: %s", idx, exc)
+            self._load_viewport_async(preview_glb, frame_camera=(idx == 1))
         if stats:
             try:
                 self.right_panel.update_mesh_stats(MeshStats.model_validate(stats))
@@ -743,7 +894,7 @@ class MainWindow(QMainWindow):
         self._refresh_project_tables()
 
     def _on_job_finished(self, success: bool, message: str) -> None:
-        self.bottom_panel.set_job_summary(message)
+        self.bottom_panel.set_job_summary(message, completed=success)
         self.statusBar().showMessage(message, 6000)
         self._refresh_project_tables()
         if success and self.project is not None:
@@ -758,13 +909,8 @@ class MainWindow(QMainWindow):
         if entry is None:
             QMessageBox.warning(self, "Unknown Model", f"Model '{model_id}' not found in catalog.")
             return
-        try:
-            self.statusBar().showMessage(f"Loading {entry.display_name} into VRAM…")
-            res = self.ai_backend.load_model(
-                entry,
-                Path(self.settings.models_dir),
-                low_vram_offload=self.settings.low_vram_cpu_offload,
-            )
+
+        def _on_ok(res: dict) -> None:
             self.model_manager_page.refresh()
             self.right_panel.generation_panel.refresh_models()
             msg = (
@@ -774,19 +920,32 @@ class MainWindow(QMainWindow):
             logger.info(msg)
             self.statusBar().showMessage(msg, 6000)
             QMessageBox.information(self, "Model Loaded", msg)
-        except Exception as exc:
-            self._show_error("Failed to Load AI Model", exc)
+
+        self._run_bg_task(
+            f"load_model_{model_id}",
+            lambda: self.ai_backend.load_model(
+                entry,
+                Path(self.settings.models_dir),
+                low_vram_offload=self.settings.low_vram_cpu_offload,
+            ),
+            on_success=_on_ok,
+            busy_message=f"Loading {entry.display_name} into VRAM…",
+        )
 
     def _unload_ai_model(self) -> None:
-        try:
-            res = self.ai_backend.unload_model()
+        def _on_ok(res: dict) -> None:
             self.model_manager_page.refresh()
             self.right_panel.generation_panel.refresh_models()
             msg = f"Unloaded AI model (VRAM free: {res.get('vram_free_mb', 'n/a')} MiB)."
             logger.info(msg)
             self.statusBar().showMessage(msg, 5000)
-        except Exception as exc:
-            self._show_error("Failed to Unload AI Model", exc)
+
+        self._run_bg_task(
+            "unload_ai_model",
+            lambda: self.ai_backend.unload_model(),
+            on_success=_on_ok,
+            busy_message="Unloading AI model from VRAM…",
+        )
 
     def start_ai_generation(self, params: GenerationParams) -> None:
         if self.project is None:
@@ -816,6 +975,7 @@ class MainWindow(QMainWindow):
         self._gen_worker.state_changed.connect(self._on_gen_state_changed)
         self._gen_worker.progress_updated.connect(self._on_gen_progress)
         self._gen_worker.candidate_ready.connect(self._on_gen_candidate_ready)
+        self._gen_worker.blender_session_changed.connect(self._update_blender_ui_state)
         self._gen_worker.log_line.connect(lambda line: logger.info(line))
         self._gen_worker.finished_job.connect(self._on_gen_finished)
         self._gen_worker.start()
@@ -847,38 +1007,47 @@ class MainWindow(QMainWindow):
         )
 
     def _on_gen_candidate_ready(self, cand: CandidateResult) -> None:
-        try:
-            self.viewport_panel.viewport.load_model(cand.raw_mesh_path, frame_camera=True)
-        except Exception as exc:
-            logger.warning("Could not display generated candidate in viewport: %s", exc)
+        self._load_viewport_async(cand.raw_mesh_path, frame_camera=True)
         self._refresh_project_tables()
 
     def _on_gen_finished(self, result: GenerationJobResult) -> None:
         self.right_panel.generation_panel.set_running(False)
-        self.bottom_panel.set_job_summary(result.message)
+        self.bottom_panel.set_job_summary(result.message, completed=result.ok)
+        self._update_blender_ui_state()
         self._refresh_project_tables()
         self.model_manager_page.refresh()
         self.right_panel.generation_panel.refresh_models()
         if result.ok:
             self.control_bar.set_job_state("completed")
             self.statusBar().showMessage(result.message, 8000)
+            if result.warnings and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                QMessageBox.warning(
+                    self,
+                    "Generation Saved with Blender Warning",
+                    "Your generated mesh was saved and loaded in Forge3D, "
+                    "but a Blender post-import step encountered an error:\n\n"
+                    + "\n".join(result.warnings),
+                )
         elif result.cancelled:
             self.control_bar.set_job_state("cancelled")
             self.statusBar().showMessage(result.message, 6000)
         else:
             self.control_bar.set_job_state("failed")
-            QMessageBox.warning(self, "AI Generation Failed", result.message)
+            if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                QMessageBox.warning(self, "AI Generation Failed", result.message)
 
     def _compare_candidate_in_viewport(self, mesh_path: str) -> None:
         p = Path(mesh_path)
         if not p.exists():
             return
-        try:
-            self.viewport_panel.viewport.load_compare_model(p)
-            self.viewport_panel.viewport.set_compare_mode("split")
-            self.viewport_panel.compare_mode_combo.setCurrentIndex(2)
-        except Exception as exc:
-            self._show_error("Compare Failed", exc)
+        self.viewport_panel.viewport.load_compare_model_async(
+            p,
+            on_loaded=lambda _m: (
+                self.viewport_panel.viewport.set_compare_mode("split"),
+                self.viewport_panel.compare_mode_combo.setCurrentIndex(2),
+            ),
+            on_error=lambda err: self._show_error("Compare Failed", RuntimeError(err)),
+        )
 
     def _import_candidate_into_blender(self, mesh_path: str) -> None:
         if self.project is None:
@@ -886,10 +1055,11 @@ class MainWindow(QMainWindow):
             return
         if not self.bridge.is_connected:
             mode = BlenderMode(self.settings.preferred_blender_mode)
-            self.launch_blender(mode)
-            if not self.bridge.is_connected:
-                return
-        try:
+            self.launch_blender(mode, on_connected=lambda: self._import_candidate_into_blender(mesh_path))
+            return
+        proj = self.project
+
+        def _do_import():
             self.bridge.execute_tool(
                 "import_generated_asset",
                 {
@@ -897,12 +1067,15 @@ class MainWindow(QMainWindow):
                     "collection_name": "Forge3D_Generated",
                     "assign_clay_material": True,
                 },
+                timeout=60.0,
             )
-            chk = self.bridge.save_checkpoint(self.project, label="ai_import", step_name=Path(mesh_path).stem)
+            return self.bridge.save_checkpoint(proj, label="ai_import", step_name=Path(mesh_path).stem)
+
+        def _on_ok(chk: CheckpointRecord) -> None:
             self._refresh_project_tables()
             self.statusBar().showMessage(f"Imported into Forge3D_Generated & saved checkpoint '{chk.label}'.", 5000)
-        except Exception as exc:
-            self._show_error("Blender Import Failed", exc)
+
+        self._run_bg_task("import_candidate_blender", _do_import, on_success=_on_ok, busy_message="Importing candidate into Blender…")
 
     def _create_cleaned_candidate_copy(self, rec: GenerationRecord) -> None:
         if self.project is None:
@@ -912,12 +1085,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Missing Mesh", f"Raw mesh not found:\n{raw}")
             return
         dest = self.project.source_meshes_dir / f"{raw.stem}_clean.glb"
-        try:
-            report = create_optional_cleaned_copy(raw, dest)
+        proj = self.project
+
+        def _on_ok(report) -> None:
             rec.working_mesh_path = str(dest)
             rec.validation_json = report.model_dump_json()
-            self.project.record_generation(rec)
-            self.viewport_panel.viewport.load_model(dest, frame_camera=True)
+            proj.record_generation(rec)
+            self._load_viewport_async(dest, frame_camera=True)
             self._refresh_project_tables()
             QMessageBox.information(
                 self,
@@ -927,8 +1101,13 @@ class MainWindow(QMainWindow):
                 f"Vertices: {report.vertex_count:,}  |  Triangles: {report.triangle_count:,}\n"
                 f"Components: {report.disconnected_components}  |  Degenerate: {report.degenerate_face_count}",
             )
-        except Exception as exc:
-            self._show_error("Cleanup Copy Failed", exc)
+
+        self._run_bg_task(
+            "create_cleaned_copy",
+            lambda: create_optional_cleaned_copy(raw, dest),
+            on_success=_on_ok,
+            busy_message=f"Creating cleaned copy of {raw.name}…",
+        )
 
     # --- Live Interruption Controls ---
     def pause_job(self) -> None:
@@ -973,12 +1152,16 @@ class MainWindow(QMainWindow):
         if self.project is None or not self.bridge.is_connected:
             QMessageBox.information(self, "Unavailable", "Open a project and connect Blender first.")
             return
-        try:
-            chk = self.bridge.save_checkpoint(self.project, label="manual_checkpoint", step_name="manual")
-            self._refresh_project_tables()
-            self.statusBar().showMessage(f"Saved checkpoint: {chk.label}", 4000)
-        except Exception as exc:
-            self._show_error("Checkpoint Save Failed", exc)
+        proj = self.project
+        self._run_bg_task(
+            "save_checkpoint",
+            lambda: self.bridge.save_checkpoint(proj, label="manual_checkpoint", step_name="manual"),
+            on_success=lambda chk: (
+                self._refresh_project_tables(),
+                self.statusBar().showMessage(f"Saved checkpoint: {chk.label}", 4000),
+            ),
+            busy_message="Saving Blender checkpoint…",
+        )
 
     def restore_selected_or_latest_checkpoint(self) -> None:
         if self.project is None:
@@ -993,39 +1176,53 @@ class MainWindow(QMainWindow):
         if self.project is None or not self.bridge.is_connected:
             QMessageBox.information(self, "Unavailable", "Open a project and connect Blender first.")
             return
-        try:
-            res = self.bridge.restore_checkpoint(chk, self.project)
+        proj = self.project
+
+        def _on_ok(res: dict) -> None:
             glb = res.get("preview_glb_path")
             if glb and Path(glb).exists():
-                self.viewport_panel.viewport.load_model(glb, frame_camera=False)
+                self._load_viewport_async(glb, frame_camera=False)
             if res.get("stats"):
                 self.right_panel.update_mesh_stats(MeshStats.model_validate(res["stats"]))
             self.statusBar().showMessage(f"Restored checkpoint '{chk.label}'.", 4000)
-        except Exception as exc:
-            self._show_error("Checkpoint Restore Failed", exc)
+
+        self._run_bg_task(
+            "restore_checkpoint",
+            lambda: self.bridge.restore_checkpoint(chk, proj),
+            on_success=_on_ok,
+            busy_message=f"Restoring checkpoint '{chk.label}'…",
+        )
 
     def open_checkpoint_in_live_blender(self, chk: CheckpointRecord) -> None:
         exe = self.settings.blender_executable
         if not exe or not Path(exe).exists():
             QMessageBox.warning(self, "Blender Not Found", "Configure Blender executable in Settings first.")
             return
-        try:
-            self.bridge.launch_and_connect(exe, mode=BlenderMode.LIVE, blend_file=Path(chk.blend_path))
-            self._update_blender_ui_state()
-            self.statusBar().showMessage(f"Opened checkpoint '{chk.label}' in Live Blender.", 5000)
-        except Exception as exc:
-            self._show_error("Open Checkpoint Failed", exc)
+        self._run_bg_task(
+            "open_checkpoint_live",
+            lambda: self.bridge.launch_and_connect(exe, mode=BlenderMode.LIVE, blend_file=Path(chk.blend_path)),
+            on_success=lambda _p: (
+                self._update_blender_ui_state(),
+                self.statusBar().showMessage(f"Opened checkpoint '{chk.label}' in Live Blender.", 5000),
+            ),
+            busy_message=f"Opening '{chk.label}' in Live Blender…",
+        )
 
     def run_blender_selftest(self) -> None:
         exe = self.settings.blender_executable
         if not exe or not Path(exe).exists():
             QMessageBox.warning(self, "Blender Not Found", "No Blender executable detected.")
             return
-        try:
+
+        def _do_test() -> tuple[dict, dict]:
             tmp_bridge = BlenderBridge()
-            ping = tmp_bridge.launch_and_connect(exe, mode=BlenderMode.BACKGROUND)
-            stats = tmp_bridge.execute_tool("inspect_mesh")
+            ping = tmp_bridge.launch_and_connect(exe, mode=BlenderMode.BACKGROUND, startup_timeout=30.0)
+            stats = tmp_bridge.execute_tool("inspect_mesh", timeout=20.0)
             tmp_bridge.disconnect(graceful=True)
+            return ping, stats
+
+        def _on_ok(payload: tuple[dict, dict]) -> None:
+            ping, stats = payload
             QMessageBox.information(
                 self,
                 "Blender Self-Test Passed",
@@ -1034,8 +1231,8 @@ class MainWindow(QMainWindow):
                 f"Scene Objects: {stats.get('object_count')}\n"
                 f"Shutdown: Clean",
             )
-        except Exception as exc:
-            self._show_error("Blender Self-Test Failed", exc)
+
+        self._run_bg_task("blender_selftest", _do_test, on_success=_on_ok, busy_message="Running Blender bridge self-test…")
 
     # --- Settings / Telemetry / Layout ---
     def _update_blender_ui_state(self) -> None:
@@ -1082,8 +1279,8 @@ class MainWindow(QMainWindow):
         self.h_splitter.setSizes([280, 760, 360])
         self.v_splitter.setSizes([600, 195])
 
-    def _show_error(self, title: str, exc: Exception) -> None:
-        logger.error("%s: %s\n%s", title, exc, traceback.format_exc())
+    def _show_error(self, title: str, exc: Exception, tb_text: str = "") -> None:
+        logger.error("%s: %s\n%s", title, exc, tb_text or traceback.format_exc())
         QMessageBox.critical(self, title, f"{exc}\n\nCheck Bottom Panel → Console Logs or Diagnostics for details.")
 
     def closeEvent(self, event) -> None:
@@ -1094,17 +1291,25 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        self.watchdog.stop()
+
         if self._gen_worker and self._gen_worker.isRunning():
             self._gen_worker.cancel()
-            self._gen_worker.wait(4000)
+            self._gen_worker.wait(1500)
 
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-            self._worker.wait(3000)
+            self._worker.wait(1500)
+
+        for task in list(self._bg_tasks):
+            if task.isRunning():
+                task.wait(1000)
+
+        self.viewport_panel.viewport.shutdown_async_loaders(timeout_ms=1500)
 
         if self._hw_monitor is not None:
             self._hw_monitor.stop()
-            self._hw_monitor.wait(2000)
+            self._hw_monitor.wait(1500)
 
         self.ai_backend.shutdown()
 

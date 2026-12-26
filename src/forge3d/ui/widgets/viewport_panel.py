@@ -241,13 +241,13 @@ class ViewportPanel(QFrame):
         mode = str(self.compare_mode_combo.currentData() or "none")
         if not glb_path or mode == "none":
             self.viewport.set_compare_mode("none")
-            self.viewport.load_compare_model(None)
+            self.viewport.load_compare_model_async(None)
             return
-        try:
-            self.viewport.load_compare_model(glb_path)
-            self.viewport.set_compare_mode(mode)  # type: ignore[arg-type]
-        except Exception:
-            self.viewport.set_compare_mode("none")
+        self.viewport.load_compare_model_async(
+            glb_path,
+            on_loaded=lambda _m, m=mode: self.viewport.set_compare_mode(m),  # type: ignore[arg-type]
+            on_error=lambda _e: self.viewport.set_compare_mode("none"),
+        )
 
     def _on_ref_changed(self) -> None:
         path = str(self.ref_combo.currentData() or "")

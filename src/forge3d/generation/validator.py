@@ -11,30 +11,37 @@ from forge3d.generation.schemas import GeometryValidationReport
 
 
 def _count_components_union_find(num_verts: int, faces: np.ndarray) -> int:
-    """Zero-dependency connected component count across vertices/faces using path-compressed Union-Find."""
+    """Fast zero-dependency connected component count using path-compressed Union-Find."""
     if num_verts <= 0 or len(faces) == 0:
         return 0
     parent = list(range(num_verts))
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    for f in faces:
-        a, b, c = int(f[0]), int(f[1]), int(f[2])
+    for a, b, c in faces.tolist():
         if 0 <= a < num_verts and 0 <= b < num_verts and 0 <= c < num_verts:
-            union(a, b)
-            union(b, c)
+            ra = a
+            while parent[ra] != ra:
+                parent[ra] = parent[parent[ra]]
+                ra = parent[ra]
+            rb = b
+            while parent[rb] != rb:
+                parent[rb] = parent[parent[rb]]
+                rb = parent[rb]
+            if ra != rb:
+                parent[rb] = ra
+            rc = c
+            while parent[rc] != rc:
+                parent[rc] = parent[parent[rc]]
+                rc = parent[rc]
+            if ra != rc:
+                parent[rc] = ra
 
-    used_verts = np.unique(faces[(faces >= 0) & (faces < num_verts)])
-    roots = {find(int(v)) for v in used_verts}
+    used_verts = np.unique(faces[(faces >= 0) & (faces < num_verts)]).tolist()
+    roots: set[int] = set()
+    for v in used_verts:
+        r = v
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        roots.add(r)
     return len(roots)
 
 
@@ -116,13 +123,22 @@ def validate_generated_mesh(mesh_path: str | Path) -> GeometryValidationReport:
     if degen_count > 0:
         issues.append(f"Detected {degen_count:,} degenerate (zero-area/duplicate) triangles.")
 
-    # Non-manifold edges (edges shared by != 2 faces)
+    # Non-manifold edges (edges shared by != 2 faces) via fast 1D packed int64 sort
     non_manifold = 0
     try:
-        edges = mesh.edges_sorted
-        if len(edges) > 0:
-            _, counts = np.unique(edges, axis=0, return_counts=True)
-            non_manifold = int(np.sum(counts != 2))
+        if len(faces) > 0:
+            a = np.concatenate((faces[:, 0], faces[:, 1], faces[:, 2]))
+            b = np.concatenate((faces[:, 1], faces[:, 2], faces[:, 0]))
+            emin = np.minimum(a, b)
+            emax = np.maximum(a, b)
+            packed = (emin << 32) | emax
+            packed.sort()
+            is_new = np.empty(len(packed), dtype=bool)
+            is_new[0] = True
+            is_new[1:] = packed[1:] != packed[:-1]
+            starts = np.flatnonzero(is_new)
+            ends = np.append(starts[1:], len(packed))
+            non_manifold = int(np.sum((ends - starts) != 2))
             if non_manifold > 0:
                 issues.append(f"Detected {non_manifold:,} non-manifold or boundary edges.")
     except Exception:
