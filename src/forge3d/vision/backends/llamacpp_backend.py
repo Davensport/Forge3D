@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import io
 import json
 import logging
@@ -51,12 +52,19 @@ def _encode_image_data_uri(path: Path, bg_rgb: tuple[int, int, int] = (128, 128,
         if has_alpha:
             rgba = im.convert("RGBA")
             canvas = Image.new("RGBA", rgba.size, (*bg_rgb, 255))
-            rgb = Image.alpha_composite(canvas, rgba).convert("RGB")
+            comp = Image.alpha_composite(canvas, rgba)
+            rgb = comp.convert("RGB")
+            rgba.close()
+            canvas.close()
+            comp.close()
         else:
             rgb = im.convert("RGB")
-        buf = io.BytesIO()
-        rgb.save(buf, format="PNG")
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        try:
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        finally:
+            rgb.close()
     return f"data:image/png;base64,{b64}"
 
 
@@ -159,6 +167,39 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             return round(psutil.Process(pid).memory_info().rss / (1024**2), 1)
         except psutil.Error:
             return None
+
+    def system_memory_snapshot(self) -> dict[str, float]:
+        """Collect system RAM, swap, Forge3D process RSS, and llama-server (+ children) RSS."""
+        vm = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+        server_rss = 0.0
+        child_rss = 0.0
+        if self._owned_pid is not None:
+            try:
+                p = psutil.Process(self._owned_pid)
+                server_rss = p.memory_info().rss / (1024**2)
+                for ch in p.children(recursive=True):
+                    try:
+                        child_rss += ch.memory_info().rss / (1024**2)
+                    except psutil.Error:
+                        pass
+            except psutil.Error:
+                pass
+        try:
+            self_rss = psutil.Process(os.getpid()).memory_info().rss / (1024**2)
+        except psutil.Error:
+            self_rss = 0.0
+        return {
+            "total_ram_mb": round(vm.total / (1024**2), 1),
+            "used_ram_mb": round(vm.used / (1024**2), 1),
+            "available_ram_mb": round(vm.available / (1024**2), 1),
+            "ram_percent": round(float(vm.percent), 1),
+            "swap_used_mb": round(sw.used / (1024**2), 1),
+            "swap_percent": round(float(sw.percent), 1),
+            "server_rss_mb": round(server_rss, 1),
+            "server_children_rss_mb": round(child_rss, 1),
+            "self_rss_mb": round(self_rss, 1),
+        }
 
     def load_model(self, entry: LocalModelEntry, models_dir: Path, **kwargs: Any) -> dict[str, Any]:
         exe = self._resolve_server_exe(models_dir)
@@ -409,6 +450,16 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         if not self.is_running():
             raise RuntimeError("Local llama-server vision model is not loaded.")
         self._cancel_flag.clear()
+        vm_now = psutil.virtual_memory()
+        if (vm_now.available / (1024**2)) < 1536.0:
+            gc.collect()
+            vm_after = psutil.virtual_memory()
+            logger.warning(
+                "Host memory pressure detected before vision call (avail=%.0f MiB -> %.0f MiB after GC, %.1f%% used).",
+                vm_now.available / (1024**2),
+                vm_after.available / (1024**2),
+                vm_after.percent,
+            )
         self.last_usage = {
             "prompt_tokens": 0,
             "completion_tokens": 0,

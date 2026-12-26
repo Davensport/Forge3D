@@ -104,6 +104,37 @@ Both models ran identically on the same v2 `1024×1024` renders, mid-gray compos
 - **Battery D — Controlled Ablation (`Treasure Chest L/R`)**: 4-image paired plain text = **`3/4`** (wrongly echoed `Ref R`'s `"No diamond"` onto `Clay R`); **1-image isolated plain text = `4/4` (`100%` accurate)**.
 - **Verdict**: Architecture eliminates cross-image prior leakage and proves strong caching/specificity, **but Phase 3 is NOT yet production-ready** (`50%` blind precision, `~8–10%` blind recall, `0/3` synthetic defect recall). Next iteration: fixed canonical observation slot keys + mandatory per-slot deterministic diff + targeted feature-presence verification (never equating omission with contradiction).
 
+### Milestone 3E v4 — Observe-Then-Compare v3 Frozen 5-Suite Validation (`scripts/run_phase3e_v4_validation.py`, `Qwen3-VL-8B Q8_0`, `-c 16384`, `--load-mode none`, `mmproj_offload=True`)
+
+- **Regression & Desktop Verification**:
+  - Full offscreen pytest suite: **`62 passed, 1 skipped in 60.40s`** (`0` regressions).
+  - Visible GPU desktop validation (`scripts/validate_phase3_desktop.py`): first run right after the 44-minute benchmark recorded transient `3385.3 ms` startup stall + `max_stall_ms=273.8 ms` (`stalls_over_250ms=1`, `gl_errors=0`); warm re-run passed cleanly with **`max_stall_ms=179.7 ms`, `stalls_over_250ms=0`, `gl_errors=0`** (`5` findings, `7.09s`, `mean_iou=0.9093`).
+- **Resource Envelope & Schema Reliability**:
+  - Load `2.90s` (`server_rss=1,284.8 MiB` post-load vs `8,323 MiB` with default `mmap`); peak `llama-server` RSS `9,690.4 MiB`, peak `self` RSS `676.2 MiB` (settled to `79–87 MiB`), **peak host RAM `23,160.9 / 31,841.8 MiB (72.7%)`** (`8,680.9 MiB` free — **`-8.2 GiB` vs `obs_v2`'s `98.5%`**), swap flat (`1,088.5 → 1,093.6 MiB`).
+  - Peak VRAM **`14,301.0 MiB`** (`1,761 MiB` free); post-shutdown VRAM `3,017 MiB` (base `3,083 MiB`), RAM `13,191 MiB` (base `13,614 MiB`), `0` lingering processes.
+  - **100% first-try valid JSON**: **`0` retries, `0` grammar fallbacks** across all 13 distinct runs.
+  - **Warm `ObservationCache` (`Treasure Chest Test`)**: Cold `314.0s` → Warm **`14.7s`** (`s1=0.68s`, `s3=2.78s`, `42 hits / 0 misses`, **`21.4×` speedup**).
+  - **Localization**: **`27/27` (`100%`)** final findings retained valid 2D `bbox_2d_norm` (up from `0/2` in `obs_v2`); `26/27` projected to 3D faces and `1/27` honestly tagged `localization:2d_bbox_retained_no_depth_hit`.
+- **Stage Funnel Summary (All 5 Suites — Production Code Frozen Before Holdout)**:
+
+| Suite | Asset / Project | s1 / s2 / s3 (s) | Funnel (`Obs → 2A → 2B → S3[C/U/R] → Final`) | BBox / 3D | Outcome Notes |
+| --- | --- | --- | --- | --- | --- |
+| **1. Real-World** | Treasure Chest Test | `273.6 / 12.2 / 28.2` | `16 → 30 → 13 → [7/2/4] → 6` | `6 / 5` | **TP**: dup right gem (`confirmed` + `unintentional_symmetry` deduped), plank grooves (`count_mismatch` `confirmed` + `fused_geometry` `uncertain`). **FP**: back handle/lock/hinge claims |
+| **1. Real-World** | Drake Creature Test | `230.0 / 13.1 / 40.0` | `16 → 33 → 17 → [5/2/10] → 5` | `5 / 5` | **TP**: missing eyes/snout (`confirmed`), missing scales (`confirmed`), claw/limb count (`confirmed`). **Uncertain**: armor/tail (`2`) |
+| **1. Real-World** | Scout Human Test | `220.0 / 16.6 / 28.4` | `16 → 41 → 15 → [3/4/8] → 5` | `5 / 5` | **TP**: fused/missing eyelids (`2`, `uncertain`), fused nose/mouth (`uncertain`), fused surface relief (`confirmed`). Up from `0` in `v2` & `obs_v2` |
+| **1. Real-World** | Scout Head Test | `122.0 / 9.7 / 0.5` | `12 → 0 → 0 → [0/0/0] → 0` | `0 / 0` | Cleanest real asset (`0` findings vs `5` on Scout Human); `completeness_label` defaulted to `uncertain` |
+| **2. Existing Synth** | `clean_asym_control` | `176.2 / 10.9 / 15.1` | `16 → 18 → 13 → [1/1/11] → 2` | `2 / 2` | Stage 3 rejected `11/13` noise; **2 FP** (`1` confirmed high `panel_grooves`, `1` uncertain `top_lid`; `0` critical) |
+| **2. Existing Synth** | `missing_component` | `160.0 / 8.6 / 7.7` | `16 → 7 → 7 → [0/0/7] → 0` | `0 / 0` | **FN**: Stage 3 rejected all `7` generic slot diffs |
+| **2. Existing Synth** | `duplicated_asymmetry` | `189.2 / 14.9 / 18.4` | `16 → 21 → 16 → [0/5/11] → 4` | `4 / 4` | Stage 2A caught `unintentional_symmetry` on `upper_panel_emblem`, **Stage 3 wrongly rejected it** (`ref=absent, clay=absent`); `4` uncertain slot findings |
+| **2. Existing Synth** | `fused_geometry` | `166.4 / 11.6 / 14.5` | `16 → 10 → 10 → [3/2/5] → 4` | `4 / 4` | Caught missing/count plank grooves (`confirmed`/`uncertain`) + `top_lid` diffs |
+| **3. Fresh Holdout** | `holdout_clean_lighting_control` | `173.6 / 11.7 / 9.8` | `16 → 7 → 7 → [0/2/5] → 2` | `2 / 2` | **0 confirmed / 0 critical FPs**; `2` uncertain `panel_grooves` slot mislabels |
+| **3. Fresh Holdout** | `holdout_missing_side_pipe` | `171.3 / 11.7 / 14.4` | `16 → 17 → 11 → [0/3/8] → 2` | `2 / 2` | Flagged `side_handles_or_attachments` count `2→1` (`uncertain`, front, 21 faces — matches missing pipe!) + `1` FP `panel_grooves` |
+| **3. Fresh Holdout** | `holdout_visually_similar_shape_swap` | `148.2 / 13.1 / 13.6` | `16 → 5 → 5 → [5/0/0] → 2` | `2 / 2` | **2/2 TP confirmed**: crown count `2→1` (`200` faces) + `fused_geometry` dome vs teeth (`160` faces) |
+| **3. Fresh Holdout** | `holdout_duplicated_top_fin` | `141.5 / 10.7 / 4.8` | `16 → 6 → 4 → [0/1/3] → 1` | `1 / 1` | **TP (uncertain)**: `top_lid_or_upper_structure` count `1→2` (front, `1` face); Stage 3 rejected `extra_or_duplicated_component` |
+| **4. Neg. Controls** | `scout_head_identical_clay_self` | `127.9 / 9.1 / 0.5` | `12 → 0 → 0 → [0/0/0] → 0` | `0 / 0` | **PASS** (`0` findings, `100%` specificity) |
+
+- **Verdict**: Major engineering breakthroughs on **memory stability (`98.5% → 72.7%` peak RAM)**, **schema compliance (`0` retries)**, **caching (`21.4×`)**, **localization (`0% → 100%` 2D bboxes)**, and **real-asset detection** (chest dup gem, Drake eyes/scales/claws, Scout Human facial defects, unseen holdout shape-swap & duplicated top fin). **Still NOT production-ready** because precision/recall on generic props/machinery fall short of the `≥90% / ≥80%` engineering targets due to chest-biased canonical slot labels causing Stage 1/3 probe misinterpretation.
+
 ### Selective Runs
 
 ```powershell
