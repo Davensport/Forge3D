@@ -34,9 +34,9 @@ ipc_port*.json
 *.stl
 
 # AI model weights
-models/
-weights/
-checkpoints/
+/models/
+/weights/
+/checkpoints/
 *.pt
 *.pth
 *.safetensors
