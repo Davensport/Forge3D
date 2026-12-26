@@ -25,10 +25,12 @@ from forge3d.inspection.schemas import (
     GeometryInspectionResult,
     ReferenceComparisonSummary,
 )
+from forge3d.refinement.completion import evaluate_repair_completion, measure_surface_faceting_regression
 from forge3d.refinement.residuals import analyze_post_edit_residuals
 from forge3d.refinement.schemas import (
     AcceptanceVerdict,
     CategoryCheckResult,
+    CompletionEvaluation,
     DefectCluster,
     ProtectedRegionEvaluation,
     ProtectedRegionSpec,
@@ -368,9 +370,17 @@ def _target_metric_pair(
                     return "primary_view_silhouette_iou", b_viou, a_viou, (
                         ((a_viou - b_viou) >= 0.008 and (a_iou - b_iou) > 0.002)
                         or ((a_viou - b_viou) >= 0.004 and (a_iou - b_iou) >= 0.008)
+                        or ((a_viou - b_viou) >= 0.002 and (a_iou - b_iou) >= 0.002)
                     )
-            return "mean_silhouette_iou", b_iou, a_iou, ((a_iou - b_iou) >= 0.005)
+            return "mean_silhouette_iou", b_iou, a_iou, ((a_iou - b_iou) >= 0.002)
         return "deform_silhouette_iou", 0.0, 0.0, False
+
+    if operation_name == "relax_and_smooth_region":
+        if before_comp is not None and after_comp is not None:
+            b_iou = float(before_comp.mean_silhouette_iou or 0.0)
+            a_iou = float(after_comp.mean_silhouette_iou or 0.0)
+            return "mean_silhouette_iou", b_iou, a_iou, (a_iou >= b_iou - 0.0005)
+        return "relax_surface_continuity", 0.0, 0.0, True
 
     if operation_name == "blend_seam_and_cleanup_residual":
         if before_comp is not None and after_comp is not None:
@@ -381,9 +391,10 @@ def _target_metric_pair(
                 av = next((v for v in after_comp.views if v.view == primary_view), None)
                 if bv is not None and av is not None:
                     return "primary_view_silhouette_iou", float(bv.silhouette_iou), float(av.silhouette_iou), (
-                        float(av.silhouette_iou) > float(bv.silhouette_iou) + 0.0005 and a_iou >= b_iou - 0.0005
+                        (float(av.silhouette_iou) > float(bv.silhouette_iou) + 0.0005 and a_iou >= b_iou - 0.0005)
+                        or (float(av.silhouette_iou) >= float(bv.silhouette_iou) and a_iou >= b_iou)
                     )
-            return "mean_silhouette_iou", b_iou, a_iou, (a_iou > b_iou + 0.001)
+            return "mean_silhouette_iou", b_iou, a_iou, (a_iou >= b_iou)
         return "seam_cleanup_iou", 0.0, 0.0, False
 
     if operation_name == "boolean_carve_region":
@@ -731,10 +742,22 @@ def evaluate_repair_candidate(
         unrel_ok = face_drop <= 0.02 and area_delta <= 0.02
         thresh_txt = "face_drop<=2%, area_d<=2%"
     else:
-        # boolean_carve_region, deform_localized_region, blend_seam_and_cleanup_residual
+        # boolean_carve_region, deform_localized_region, relax_and_smooth_region, blend_seam_and_cleanup_residual
         if operation_name == "deform_localized_region":
-            unrel_ok = after_geo.face_count == before_geo.face_count and area_delta <= 0.35
-            thresh_txt = "topology preserved, area_d<=35%"
+            allow_sub = bool((deform_diagnostics or {}).get("adaptive_subdivided", False))
+            if allow_sub:
+                unrel_ok = (
+                    after_geo.face_count >= before_geo.face_count
+                    and after_geo.face_count <= int(before_geo.face_count * 1.35) + 8
+                    and area_delta <= 0.35
+                )
+                thresh_txt = "adaptive_subdivide<=35% faces, area_d<=35%"
+            else:
+                unrel_ok = after_geo.face_count == before_geo.face_count and area_delta <= 0.35
+                thresh_txt = "topology preserved, area_d<=35%"
+        elif operation_name == "relax_and_smooth_region":
+            unrel_ok = after_geo.face_count == before_geo.face_count and area_delta <= 0.05
+            thresh_txt = "topology preserved, area_d<=5%"
         elif operation_name == "blend_seam_and_cleanup_residual":
             unrel_ok = after_geo.face_count >= max(4, int(before_geo.face_count * 0.25)) and area_delta <= 0.35
             thresh_txt = "no collapse (faces>=25%, area_d<=35%)"
@@ -938,11 +961,47 @@ def evaluate_repair_candidate(
             "abs(delta)<=25%",
             f"excessive volume drift ({vol_delta_ratio * 100:+.1f}%)" if not vol_ok else "",
         )
+        new_fac, new_sev, cmp_smooth = measure_surface_faceting_regression(before_mesh_path, after_mesh_path)
+        deform_metrics["new_faceting_edges"] = new_fac
+        deform_metrics["new_severe_faceting_edges"] = new_sev
+        sev_limit = max(8, int(cmp_smooth * 0.25))
+        fac_ok = new_sev <= sev_limit
+        _add(
+            "no_severe_faceting_regression",
+            "Surface Continuity & Faceting",
+            fac_ok,
+            f"new_facet={new_fac}, severe_spikes={new_sev}",
+            f"severe<={sev_limit}",
+            f"severe surface faceting ({new_sev} edges >=60 deg)" if not fac_ok else "",
+        )
 
+    # 14. Milestone 4C strict defect-resolution completion check (separates improvement from full repair!)
+    completion_eval: CompletionEvaluation | None = None
     all_passed = all(c.passed for c in checks)
+    if operation_name == "deform_localized_region":
+        completion_eval = evaluate_repair_completion(
+            original_comp=original_comp or before_comp,
+            after_comp=after_comp,
+            original_mesh_path=original_mesh_path,
+            after_mesh_path=after_mesh_path,
+            target_bboxes_by_view=target_bboxes_by_view,
+            corroborating_views=list(cluster.corroborating_views or []),
+            protected_intact=prot_ok,
+            mesh_integrity_ok=(topo_ok and inv_ok and si_ok and all_passed),
+        )
+        deform_metrics["resolved_target_discrepancy_pct"] = completion_eval.resolved_target_discrepancy_pct
+        deform_metrics["remaining_target_discrepancy_ratio"] = completion_eval.remaining_target_discrepancy_ratio
+        deform_metrics["local_contour_err_after_norm"] = completion_eval.local_contour_err_after_norm
+        deform_metrics["new_faceting_edges"] = completion_eval.new_unintended_faceting_edges
+
     if not all_passed:
         outcome = RepairOutcome.REJECTED
         accepted = False
+    elif completion_eval is not None:
+        outcome = completion_eval.recommended_outcome
+        accepted = True if outcome == RepairOutcome.FULLY_REPAIRED else bool(allow_partial_repair_acceptance)
+        if not accepted:
+            rejections.append("partial_repair_policy:" + ";".join(completion_eval.unmet_criteria[:3]))
     elif residual_res is not None and residual_res.has_visible_residual_remnant:
         outcome = RepairOutcome.IMPROVED_BUT_INCOMPLETE
         accepted = bool(allow_partial_repair_acceptance)
@@ -963,6 +1022,7 @@ def evaluate_repair_candidate(
         rejection_reasons=rejections,
         protected_eval=prot_eval,
         residual_analysis=residual_res,
+        completion_eval=completion_eval,
         deformation_metrics=deform_metrics,
     )
 

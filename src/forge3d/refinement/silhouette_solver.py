@@ -20,7 +20,7 @@ from forge3d.inspection.comparison import (
     _transform_mask_isotropic,
     extract_foreground_mask,
 )
-from forge3d.inspection.geometry import load_combined_raw_mesh
+from forge3d.inspection.geometry import load_combined_raw_mesh, load_per_object_raw_meshes
 from forge3d.inspection.regions import gltf_to_blender
 from forge3d.inspection.renderer import InspectionRenderResult
 from forge3d.inspection.schemas import (
@@ -34,6 +34,7 @@ from forge3d.refinement.schemas import (
     FalloffProfile,
     ProtectedRegionSpec,
     SilhouetteCorrectionPlan,
+    TubeSliceTarget,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,16 +76,12 @@ def _project_blender_to_view_px(
     return rx, ry, -cam_pts[:, 2]
 
 
-def _extract_view_displacement_estimate(
+def _resolve_aligned_masks(
     vr: ViewComparisonResult,
-    cam: dict[str, Any],
-    n_scale: float,
-    n_offset: np.ndarray,
-    bbox_norm: list[float],
-    mode_sign: int,  # +1 = missing (push OUT toward ref), -1 = excess (pull IN toward ref)
-    ren_res: int,
-) -> dict[str, Any] | None:
-    """Compute world-space lateral displacement vector & magnitude from one aligned view."""
+    *,
+    known_aligned_camera: bool = False,
+) -> tuple[np.ndarray, np.ndarray, float, float, float] | None:
+    """Return (ref_mask, aligned_ren_mask, scale, tx, ty), avoiding fake registration scaling on known ortho cameras."""
     ref_p = Path(vr.reference_path)
     sil_p = Path(vr.silhouette_path or vr.render_path)
     if not ref_p.exists() or not sil_p.exists():
@@ -92,7 +89,63 @@ def _extract_view_displacement_estimate(
     ref_m = extract_foreground_mask(ref_p)
     ren_m = extract_foreground_mask(sil_p)
     rh, rw = ref_m.shape
-    aligned = _transform_mask_isotropic(ren_m, vr.registration.scale, vr.registration.tx, vr.registration.ty, rh, rw)
+    sc, tx, ty = float(vr.registration.scale), float(vr.registration.tx), float(vr.registration.ty)
+    aligned = _transform_mask_isotropic(ren_m, sc, tx, ty, rh, rw)
+    if known_aligned_camera and abs(sc - 1.0) > 0.03:
+        raw_m = (
+            cv2.resize(ren_m.astype(np.uint8) * 255, (rw, rh), interpolation=cv2.INTER_NEAREST) > 127
+            if ren_m.shape != ref_m.shape
+            else ren_m
+        )
+        ys_r = np.nonzero(np.any(ref_m, axis=1))[0]
+        ys_a = np.nonzero(np.any(aligned, axis=1))[0]
+        ys_raw = np.nonzero(np.any(raw_m, axis=1))[0]
+        if len(ys_r) and len(ys_a) and len(ys_raw):
+            err_reg = abs(int(ys_a[-1]) - int(ys_r[-1])) + abs(int(ys_a[0]) - int(ys_r[0]))
+            err_raw = abs(int(ys_raw[-1]) - int(ys_r[-1])) + abs(int(ys_raw[0]) - int(ys_r[0]))
+            if err_raw <= err_reg:
+                return ref_m, raw_m, float(rw) / float(max(1, ren_m.shape[1])), 0.0, 0.0
+    return ref_m, aligned, sc, tx, ty
+
+
+def check_reference_lr_symmetry(comparison: ReferenceComparisonSummary | None) -> tuple[bool, float]:
+    """Return (is_symmetric, mean_flip_iou) across front/back reference silhouettes (preserves intentional asymmetry!)."""
+    if comparison is None or not comparison.views:
+        return False, 0.0
+    scores: list[float] = []
+    for vr in comparison.views:
+        if vr.view not in ("front", "back"):
+            continue
+        rp = Path(vr.reference_path)
+        if not rp.exists():
+            continue
+        m = extract_foreground_mask(rp)
+        mf = np.fliplr(m)
+        u = int(np.sum(m | mf))
+        if u > 0:
+            scores.append(float(np.sum(m & mf)) / float(u))
+    if not scores:
+        return False, 0.0
+    mean_sym = float(np.mean(scores))
+    return (mean_sym >= 0.94), mean_sym
+
+
+def _extract_view_displacement_estimate(
+    vr: ViewComparisonResult,
+    cam: dict[str, Any],
+    n_scale: float,
+    n_offset: np.ndarray,
+    bbox_norm: list[float],
+    mode_sign: int,
+    ren_res: int,
+    known_aligned_camera: bool = False,
+) -> dict[str, Any] | None:
+    """Compute world-space lateral displacement vector & magnitude from one aligned view."""
+    resolved = _resolve_aligned_masks(vr, known_aligned_camera=known_aligned_camera)
+    if resolved is None:
+        return None
+    ref_m, aligned, reg_sc, _reg_tx, _reg_ty = resolved
+    rh, rw = ref_m.shape
 
     bx0, by0, bx1, by1 = bbox_norm
     rx0 = max(0, int((bx0 - 0.03) * rw))
@@ -130,7 +183,7 @@ def _extract_view_displacement_estimate(
 
     # Convert reference pixel shift -> world meters via ortho_scale / (resolution * reg.scale * norm.scale)
     ortho_scale = float(cam.get("ortho_scale", 1.28))
-    world_per_px = ortho_scale / max(1e-5, ren_res * max(0.05, vr.registration.scale) * n_scale)
+    world_per_px = ortho_scale / max(1e-5, ren_res * max(0.05, reg_sc) * n_scale)
     shift_world = shift_px * world_per_px
 
     # Compute DT-weighted unit gradient direction & radial coherence across diff pixels
@@ -215,7 +268,7 @@ def _extract_visible_anchor_vertices(
     diag_world: float,
     comb_dir_world: np.ndarray,
     max_displacement_world: float,
-    max_anchors: int = 12,
+    max_anchors: int = 36,
 ) -> tuple[np.ndarray, np.ndarray, list[list[float]] | None]:
     """Select visible surface vertices & per-anchor local displacement vectors (pure NumPy, zero SciPy)."""
     rh, rw = view_est["ref_mask"].shape
@@ -246,13 +299,18 @@ def _extract_visible_anchor_vertices(
     bmax = pts.max(axis=0)
     aabb = [[round(float(x), 5) for x in bmin], [round(float(x), 5) for x in bmax]]
 
-    # Sample up to max_anchors spread smoothly along longest axis
+    # Sample up to max_anchors spread smoothly along longest axis, ALWAYS including the max-DT peak vertex!
     dims = bmax - bmin
     long_ax = int(np.argmax(dims))
     order = np.argsort(pts[:, long_ax])
     if len(order) > max_anchors:
-        pick = np.linspace(0, len(order) - 1, max_anchors, dtype=int)
-        sel_idx = cand_idx[order[pick]]
+        pick = list(np.linspace(0, len(order) - 1, max_anchors - 1, dtype=int))
+        sel_idx_list = [int(cand_idx[order[i]]) for i in pick]
+        dt_scores = view_est["dt_map"][iy[cand_idx], ix[cand_idx]]
+        peak_vi = int(cand_idx[int(np.argmax(dt_scores))])
+        if peak_vi not in sel_idx_list:
+            sel_idx_list.append(peak_vi)
+        sel_idx = np.asarray(sel_idx_list, dtype=np.int64)
     else:
         sel_idx = cand_idx[order]
 
@@ -347,8 +405,9 @@ def build_silhouette_correction_plan(
     render_result: InspectionRenderResult | None,
     comparison: ReferenceComparisonSummary | None,
     protected_regions: list[ProtectedRegionSpec] | None = None,
-    max_displacement_norm: float = 0.10,
+    max_displacement_norm: float = 0.14,
     require_multiview: bool = True,
+    known_aligned_camera: bool = False,
 ) -> SilhouetteCorrectionPlan:
     """Build a multi-view constrained geometric silhouette deformation plan from CV evidence."""
     dcls = cluster.defect_class
@@ -404,7 +463,8 @@ def build_silhouette_correction_plan(
                 decline_reasons=["non_orthographic_camera"],
             )
         est = _extract_view_displacement_estimate(
-            vr, cam, n_scale, n_offset, bbox, mode_sign, int(cam.get("resolution", render_result.resolution))
+            vr, cam, n_scale, n_offset, bbox, mode_sign, int(cam.get("resolution", render_result.resolution)),
+            known_aligned_camera=known_aligned_camera,
         )
         if est is not None:
             view_ests.append(est)
@@ -417,7 +477,8 @@ def build_silhouette_correction_plan(
         if vr is None or cam is None:
             continue
         o_est = _extract_view_displacement_estimate(
-            vr, cam, n_scale, n_offset, bbox, -mode_sign, int(cam.get("resolution", render_result.resolution))
+            vr, cam, n_scale, n_offset, bbox, -mode_sign, int(cam.get("resolution", render_result.resolution)),
+            known_aligned_camera=known_aligned_camera,
         )
         if o_est is not None and o_est["pixel_count"] >= 40:
             opp_sign_ests.append(o_est)
@@ -471,7 +532,8 @@ def build_silhouette_correction_plan(
             if vr_p is None or cam_p is None or str(cam_p.get("camera_type", "ORTHO")).upper() != "ORTHO":
                 continue
             p_est_side = _extract_view_displacement_estimate(
-                vr_p, cam_p, n_scale, n_offset, band_bbox, mode_sign, int(cam_p.get("resolution", render_result.resolution))
+                vr_p, cam_p, n_scale, n_offset, band_bbox, mode_sign, int(cam_p.get("resolution", render_result.resolution)),
+                known_aligned_camera=known_aligned_camera,
             )
             if (
                 p_est_side is not None
@@ -587,12 +649,12 @@ def build_silhouette_correction_plan(
         ctrl_pts: list[DeformationControlPoint] = []
     else:
         # Directional bulge, dent, protrusion, tail bend -> contour_pull with per-anchor local displacements
-        core_mask = dv_mags >= 0.35 * max_local_d
+        core_mask = dv_mags >= 0.25 * max_local_d
         core_seeds = ed_arr[core_mask] if np.any(core_mask) else ed_arr
         t_min = core_seeds.min(axis=0)
         t_max = core_seeds.max(axis=0)
         span_norm = float(np.linalg.norm(t_max - t_min)) / diag_world
-        falloff_norm = float(np.clip(max(span_norm * 0.45, shift_norm * 1.35), 0.05, 0.14))
+        falloff_norm = float(np.clip(max(span_norm * 0.65, shift_norm * 1.85), 0.08, 0.20))
         plan_mode = "contour_pull"
         target_box_bl = [
             [round(float(x), 5) for x in t_min - 0.005 * diag_world],
@@ -637,6 +699,19 @@ def build_silhouette_correction_plan(
             for ap, dv in zip(ed_arr, dv_arr)
         ]
 
+    # Ensure the peak tip is ALWAYS inside core_seeds and target_box_bl BEFORE constructing mask_spec
+    if not is_radial and mode_sign < 0 and len(ed_arr) > 0:
+        peak_i = int(np.argmax(dv_mags))
+        peak_pt = ed_arr[peak_i]
+        if not any(float(np.linalg.norm(s - peak_pt)) < 1e-5 for s in core_seeds):
+            core_seeds = np.vstack([core_seeds, peak_pt[None, :]])
+            t_min = core_seeds.min(axis=0)
+            t_max = core_seeds.max(axis=0)
+            target_box_bl = [
+                [round(float(x), 5) for x in t_min - 0.008 * diag_world],
+                [round(float(x), 5) for x in t_max + 0.008 * diag_world],
+            ]
+
     mask_spec = DeformationMaskSpec(
         target_bounds_blender=target_box_bl,
         target_seed_points_blender=[[round(float(x), 5) for x in ap] for ap in core_seeds],
@@ -649,6 +724,7 @@ def build_silhouette_correction_plan(
         preserve_uv_seams=True,
         preserve_thin_features=True,
     )
+    is_sym, _sym_iou = check_reference_lr_symmetry(comparison)
     return SilhouetteCorrectionPlan(
         safe=True,
         defect_class=dcls,
@@ -660,5 +736,301 @@ def build_silhouette_correction_plan(
         direction_blender=[round(float(x), 5) for x in comb_dir],
         displacement_scale_norm=out_disp_norm,
         target_bounds_blender=mask_spec.target_bounds_blender,
+        symmetry_paired=is_sym,
         notes=notes,
+    )
+
+
+def _find_matching_1d_run(
+    row_mask: np.ndarray,
+    u_min: float,
+    u_max: float,
+    u_pad: float = 18.0,
+) -> tuple[float, float] | None:
+    """Isolate the single contiguous foreground run overlapping [u_min - u_pad, u_max + u_pad]."""
+    nz = np.flatnonzero(row_mask)
+    if len(nz) == 0:
+        return None
+    splits = np.flatnonzero(np.diff(nz) > 2) + 1
+    runs = np.split(nz, splits)
+    best: tuple[float, float] | None = None
+    best_ov = -1.0
+    for run in runs:
+        r0, r1 = float(run[0]), float(run[-1])
+        ov = min(r1, u_max + u_pad) - max(r0, u_min - u_pad)
+        if ov > best_ov:
+            best_ov = ov
+            best = (r0, r1)
+    if best is None or best_ov < -2.0:
+        return None
+    return best
+
+
+def build_tube_slice_correction_plan(
+    *,
+    clusters: list[DefectCluster],
+    mesh_path: str | Path,
+    render_result: InspectionRenderResult | None,
+    comparison: ReferenceComparisonSummary | None,
+    protected_regions: list[ProtectedRegionSpec] | None = None,
+    known_aligned_camera: bool = False,
+    n_slices: int = 12,
+) -> SilhouetteCorrectionPlan | None:
+    """Build a multi-flank transverse scaling + centerline shift plan for tubular/curved/tapered limbs."""
+    if render_result is None or comparison is None or not clusters:
+        return None
+    if not render_result.cameras_json_path.exists():
+        return None
+
+    per_obj = load_per_object_raw_meshes(Path(mesh_path))
+    if not per_obj:
+        return None
+
+    cam_data = json.loads(render_result.cameras_json_path.read_text(encoding="utf-8"))
+    norm = cam_data.get("normalization", {})
+    n_scale = float(norm.get("scale", 1.0))
+    n_offset = np.asarray(norm.get("offset", [0.0, 0.0, 0.0]), dtype=np.float64)
+    cams = cam_data.get("cameras") or {}
+    ren_res = int(render_result.resolution)
+
+    prot_boxes = [
+        (np.minimum(np.asarray(p.bounds_3d_blender[0]), np.asarray(p.bounds_3d_blender[1])),
+         np.maximum(np.asarray(p.bounds_3d_blender[0]), np.asarray(p.bounds_3d_blender[1])))
+        for p in (protected_regions or [])
+        if len(p.bounds_3d_blender) == 2
+    ]
+
+    all_v_bl = np.vstack([gltf_to_blender(v) for _nm, v, _f in per_obj if len(v) > 0])
+    diag_world = max(1e-5, float(np.linalg.norm(all_v_bl.max(axis=0) - all_v_bl.min(axis=0))))
+
+    masks_by_v: dict[str, tuple[np.ndarray, np.ndarray, float, float, float]] = {}
+    for vr in comparison.views:
+        if vr.view not in ("front", "back", "left", "right") or vr.view not in cams:
+            continue
+        if str(cams[vr.view].get("camera_type", "ORTHO")).upper() != "ORTHO":
+            continue
+        rm = _resolve_aligned_masks(vr, known_aligned_camera=known_aligned_camera)
+        if rm is not None:
+            masks_by_v[vr.view] = rm
+    if "front" not in masks_by_v and "left" not in masks_by_v:
+        return None
+
+    best_obj: tuple[str, np.ndarray, int, float] | None = None
+    for obj_nm, v_g, f in per_obj:
+        if len(v_g) < 12 or len(f) < 12:
+            continue
+        v_bl = gltf_to_blender(v_g)
+        in_p_cnt = 0
+        for p0, p1 in prot_boxes:
+            in_p_cnt += int(np.sum(np.all((v_bl >= p0 - 1e-3) & (v_bl <= p1 + 1e-3), axis=1)))
+        if in_p_cnt >= int(len(v_bl) * 0.85):
+            continue
+        diff_hits = 0
+        for vw in ("front", "left"):
+            if vw not in masks_by_v:
+                continue
+            ref_m, aligned, rsc, rtx, rty = masks_by_v[vw]
+            rh, rw = ref_m.shape
+            diff_m = ref_m ^ aligned
+            if not np.any(diff_m):
+                continue
+            hom = np.hstack((v_bl * n_scale + n_offset, np.ones((len(v_bl), 1), dtype=np.float64)))
+            cam = cams[vw]
+            cp = (np.asarray(cam["projection_matrix"]) @ (np.asarray(cam["view_matrix"]) @ hom.T)).T
+            ww = np.where(np.abs(cp[:, 3]) > 1e-8, cp[:, 3], 1.0)
+            ur = (cp[:, 0] / ww + 1.0) * 0.5
+            vr_y = (1.0 - cp[:, 1] / ww) * 0.5
+            px = np.clip(np.round(ur * ren_res * rsc + rtx).astype(np.int64), 0, rw - 1)
+            py = np.clip(np.round(vr_y * ren_res * rsc + rty).astype(np.int64), 0, rh - 1)
+            dil = cv2.dilate(diff_m.astype(np.uint8) * 255, np.ones((9, 9), np.uint8)) > 127
+            diff_hits += int(np.sum(dil[py, px]))
+        if diff_hits > 0:
+            dims = v_bl.max(axis=0) - v_bl.min(axis=0)
+            sd = np.sort(dims)
+            elong = float(sd[2] / max(1e-4, sd[1]))
+            score = float(diff_hits) * (1.2 if elong >= 1.35 else 1.0)
+            if best_obj is None or score > best_obj[3]:
+                best_obj = (obj_nm, v_bl, len(f), score)
+
+    if best_obj is None:
+        return None
+    obj_nm, v_bl, obj_face_cnt, _sc = best_obj
+
+    editable_mask = np.ones(len(v_bl), dtype=bool)
+    for p0, p1 in prot_boxes:
+        editable_mask &= ~np.all((v_bl >= p0 - 1e-4) & (v_bl <= p1 + 1e-4), axis=1)
+    v_ed = v_bl[editable_mask]
+    if len(v_ed) < 12:
+        return None
+
+    dims_obj = v_bl.max(axis=0) - v_bl.min(axis=0)
+    sd = np.sort(dims_obj)
+    elong = float(sd[2] / max(1e-4, sd[1]))
+    front_multi_flank = len(clusters) >= 2 and (
+        any(c.defect_class == "excess_silhouette" for c in clusters)
+        and (
+            any(c.defect_class == "missing_silhouette" for c in clusters)
+            or sum(1 for c in clusters if c.defect_class == "excess_silhouette") >= 2
+        )
+    )
+    if elong < 1.35 and not front_multi_flank:
+        return None
+
+    ctr_all = v_bl.mean(axis=0)
+    _u_m, _s_m, vt_m = np.linalg.svd(v_bl - ctr_all, full_matrices=False)
+    axis = vt_m[0]
+    dom_i = int(np.argmax(np.abs(axis)))
+    if axis[dom_i] < 0:
+        axis = -axis
+    axis = axis / max(1e-8, float(np.linalg.norm(axis)))
+
+    if abs(float(axis[1])) < 0.85:
+        t1 = np.cross(np.array([0.0, 1.0, 0.0]), axis)
+    else:
+        t1 = np.cross(np.array([1.0, 0.0, 0.0]), axis)
+    t1 = t1 / max(1e-8, float(np.linalg.norm(t1)))
+    t2 = np.cross(axis, t1)
+    t2 = t2 / max(1e-8, float(np.linalg.norm(t2)))
+
+    u_all = (v_bl - ctr_all) @ axis
+    u_ed = (v_ed - ctr_all) @ axis
+    u_min = float(np.percentile(u_ed, 2))
+    u_max = float(np.percentile(u_ed, 98))
+    if (u_max - u_min) < 0.08 * diag_world:
+        return None
+
+    slice_edges = np.linspace(u_min, u_max, n_slices + 1)
+    half_th = 0.5 * (u_max - u_min) / float(n_slices)
+    slices_out: list[TubeSliceTarget] = []
+    any_meaningful = False
+
+    def _measure_view_slice(vw: str, slice_pts: np.ndarray) -> tuple[float, float, np.ndarray] | None:
+        if vw not in masks_by_v or len(slice_pts) < 3:
+            return None
+        ref_m, aligned, rsc, rtx, rty = masks_by_v[vw]
+        rh, rw = ref_m.shape
+        cam = cams[vw]
+        hom = np.hstack((slice_pts * n_scale + n_offset, np.ones((len(slice_pts), 1), dtype=np.float64)))
+        cp = (np.asarray(cam["projection_matrix"]) @ (np.asarray(cam["view_matrix"]) @ hom.T)).T
+        ww = np.where(np.abs(cp[:, 3]) > 1e-8, cp[:, 3], 1.0)
+        ur = (cp[:, 0] / ww + 1.0) * 0.5
+        vr_y = (1.0 - cp[:, 1] / ww) * 0.5
+        px = ur * ren_res * rsc + rtx
+        py = vr_y * ren_res * rsc + rty
+        cam_mw = np.asarray(cam["matrix_world"], dtype=np.float64)
+        cam_r = cam_mw[:3, 0]
+        cam_u = cam_mw[:3, 1]
+        ax_sx = float(np.dot(axis, cam_r))
+        ax_sy = -float(np.dot(axis, cam_u))
+        use_row = abs(ax_sy) >= abs(ax_sx)
+
+        if use_row:
+            mid_idx = int(np.clip(round(float(np.median(py))), 0, rh - 1))
+            u0, u1 = float(px.min()), float(px.max())
+            ren_run = _find_matching_1d_run(aligned[mid_idx, :], u0, u1)
+            ref_run = _find_matching_1d_run(ref_m[mid_idx, :], u0, u1)
+        else:
+            mid_idx = int(np.clip(round(float(np.median(px))), 0, rw - 1))
+            u0, u1 = float(py.min()), float(py.max())
+            ren_run = _find_matching_1d_run(aligned[:, mid_idx], u0, u1)
+            ref_run = _find_matching_1d_run(ref_m[:, mid_idx], u0, u1)
+
+        if ren_run is None or ref_run is None:
+            return None
+        w_ren = max(2.0, ren_run[1] - ren_run[0])
+        w_ref = max(2.0, ref_run[1] - ref_run[0])
+        c_ren = 0.5 * (ren_run[0] + ren_run[1])
+        c_ref = 0.5 * (ref_run[0] + ref_run[1])
+        scale_r = float(np.clip(w_ref / w_ren, 0.35, 2.2))
+        ortho_sc = float(cam.get("ortho_scale", 1.28))
+        w_per_px = ortho_sc / max(1e-5, ren_res * max(0.05, rsc) * n_scale)
+        shift_px = c_ref - c_ren
+        tr_world = cam_r if use_row else (-cam_u)
+        return scale_r, shift_px * w_per_px, tr_world
+
+    corrob_used: set[str] = set()
+    for si in range(n_slices):
+        u0, u1 = float(slice_edges[si]), float(slice_edges[si + 1])
+        u_mid = 0.5 * (u0 + u1)
+        in_sl = (u_all >= u0 - half_th * 0.25) & (u_all <= u1 + half_th * 0.25)
+        pts_sl = v_bl[in_sl]
+        if len(pts_sl) < 3:
+            continue
+        ctr_sl = pts_sl.mean(axis=0)
+        s1_vals: list[float] = []
+        s2_vals: list[float] = []
+        shift_vec = np.zeros(3, dtype=np.float64)
+
+        for vw in ("front", "back", "left", "right"):
+            mres = _measure_view_slice(vw, pts_sl)
+            if mres is None:
+                continue
+            sc_v, sh_w, tr_w = mres
+            corrob_used.add(vw)
+            if abs(float(np.dot(tr_w, t1))) >= abs(float(np.dot(tr_w, t2))):
+                s1_vals.append(sc_v)
+            else:
+                s2_vals.append(sc_v)
+            if vw in ("front", "left"):
+                shift_vec += tr_w * float(np.clip(sh_w, -0.14 * diag_world, 0.14 * diag_world))
+
+        if not s1_vals and not s2_vals:
+            continue
+        sc1 = float(np.median(s1_vals)) if s1_vals else 1.0
+        sc2 = float(np.median(s2_vals)) if s2_vals else 1.0
+        if abs(sc1 - 1.0) >= 0.04 or abs(sc2 - 1.0) >= 0.04 or float(np.linalg.norm(shift_vec)) >= 0.008 * diag_world:
+            any_meaningful = True
+        slices_out.append(
+            TubeSliceTarget(
+                center_blender=[round(float(x), 5) for x in ctr_sl],
+                axis_blender=[round(float(x), 5) for x in axis],
+                trans1_blender=[round(float(x), 5) for x in t1],
+                trans2_blender=[round(float(x), 5) for x in t2],
+                shift_blender=[round(float(x), 5) for x in shift_vec],
+                scale1=round(sc1, 4),
+                scale2=round(sc2, 4),
+                u_coord=round(u_mid, 5),
+                half_thickness=round(half_th, 5),
+            )
+        )
+
+    if not any_meaningful or len(slices_out) < 3:
+        return None
+
+    t_min = v_ed.min(axis=0) - 0.01 * diag_world
+    t_max = v_ed.max(axis=0) + 0.01 * diag_world
+    target_box_bl = [[round(float(x), 5) for x in t_min], [round(float(x), 5) for x in t_max]]
+    pick_s = np.linspace(0, len(v_ed) - 1, min(16, len(v_ed)), dtype=int)
+    seeds_bl = [[round(float(x), 5) for x in pt] for pt in v_ed[pick_s]]
+    is_sym, _sym_iou = check_reference_lr_symmetry(comparison)
+    use_subdiv = obj_face_cnt < 900 and any(abs(sl.scale1 - 1.0) > 0.30 or abs(sl.scale2 - 1.0) > 0.30 for sl in slices_out)
+
+    mask_spec = DeformationMaskSpec(
+        target_bounds_blender=target_box_bl,
+        target_seed_points_blender=seeds_bl,
+        falloff_radius_norm=0.22,
+        falloff_profile=FalloffProfile.SMOOTHSTEP,
+        protected_bounds_blender=[p.bounds_3d_blender for p in (protected_regions or []) if len(p.bounds_3d_blender) == 2],
+        respect_component_boundaries=True,
+        preserve_sharp_edges=True,
+        preserve_material_boundaries=True,
+        preserve_uv_seams=True,
+        preserve_thin_features=True,
+    )
+    return SilhouetteCorrectionPlan(
+        safe=True,
+        defect_class=clusters[0].defect_class,
+        primary_view=clusters[0].primary_view or "front",
+        corroborating_views=sorted(corrob_used),
+        mode="tube_slice_correct",
+        mask_spec=mask_spec,
+        slice_targets=slices_out,
+        displacement_scale_norm=1.0,
+        target_bounds_blender=target_box_bl,
+        symmetry_paired=is_sym,
+        adaptive_subdivide=use_subdiv,
+        notes=[
+            f"mode=tube_slice_correct(obj={obj_nm}, elong={elong:.2f}, slices={len(slices_out)}, subdiv={use_subdiv})",
+            f"views={','.join(sorted(corrob_used))}",
+        ],
     )

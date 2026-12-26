@@ -122,10 +122,17 @@ def _feature_boundary_keys(
     sharp_angle_deg: float,
     preserve_material_boundaries: bool,
     preserve_uv_seams: bool,
+    active_smooth_keys: set[tuple[int, int, int]] | None = None,
 ) -> set[tuple[int, int, int]]:
-    """Detect geometric vertex keys lying on sharp creases, material splits, or UV seams."""
+    """Detect geometric vertex keys lying on sharp creases, material splits, or UV seams.
+
+    Smooth-shaded defect tips inside the active target region are NOT locked as sharp creases,
+    while flat-shaded mechanical edges (not e.smooth), UV seams, and material boundaries ALWAYS
+    remain strictly locked.
+    """
     protected: set[tuple[int, int, int]] = set()
     sharp_rad = math.radians(max(5.0, min(175.0, float(sharp_angle_deg))))
+    active_sk = active_smooth_keys or set()
     for e in bm.edges:
         hit = False
         if preserve_uv_seams and e.seam:
@@ -136,7 +143,14 @@ def _feature_boundary_keys(
                 hit = True
             if not hit and preserve_sharp_edges:
                 try:
-                    if not e.smooth or e.calc_face_angle(0.0) >= sharp_rad:
+                    k0 = vert_keys[e.verts[0].index]
+                    k1 = vert_keys[e.verts[1].index]
+                    both_smooth = bool(f0.smooth and f1.smooth and e.smooth)
+                    if not both_smooth:
+                        # Flat-shaded mechanical crease: ALWAYS protect!
+                        if not e.smooth or e.calc_face_angle(0.0) >= sharp_rad:
+                            hit = True
+                    elif (k0 not in active_sk or k1 not in active_sk) and e.calc_face_angle(0.0) >= sharp_rad:
                         hit = True
                 except Exception:
                     pass
@@ -229,17 +243,22 @@ def _compute_object_geodesic_weights(
         seed_radius_sq = seed_radius * seed_radius
         raw_seeds: set[tuple[int, int, int]] = set()
         hard_locked: set[tuple[int, int, int]] = set()
-        # Anchor buried attachment roots sitting inside untouched neighboring mesh objects
-        # (prevents pulling SideBoss/SidePod/CurvedHorn roots through Chassis/Head walls)
+        # Anchor buried attachment roots sitting inside ANY other scene mesh object's padded AABB
+        # (prevents pulling SideBoss/SidePod/CurvedHorn roots through Chassis/Head walls even when
+        # target_box grazes the neighboring object's surface).
+        pad_anchor = 0.004 * scene_diag
         anchor_boxes = (
-            [ob for ob in (other_object_aabbs or []) if target_box is None or not _aabb_intersects(ob[0], ob[1], target_box[0], target_box[1], eps=-1e-4)]
+            [
+                (ob[0] - Vector((pad_anchor, pad_anchor, pad_anchor)), ob[1] + Vector((pad_anchor, pad_anchor, pad_anchor)))
+                for ob in (other_object_aabbs or [])
+            ]
             if respect_comp
             else []
         )
         for k, wp in key_world_pos.items():
             is_hard = any(_point_in_aabb(wp, bmin, bmax, eps=1e-4) for bmin, bmax in hard_boxes)
             if not is_hard and anchor_boxes:
-                is_hard = any(_point_in_aabb(wp, bmin, bmax, eps=-1e-4) for bmin, bmax in anchor_boxes)
+                is_hard = any(_point_in_aabb(wp, bmin, bmax, eps=0.0) for bmin, bmax in anchor_boxes)
             if is_hard:
                 hard_locked.add(k)
                 continue
@@ -288,6 +307,13 @@ def _compute_object_geodesic_weights(
             hard_locked.update(isolated_comp_keys)
 
         # 3. Feature boundary keys (sharp creases, UV seams, material boundaries)
+        # Allow smooth-shaded defect tips near target seeds to deform cleanly while
+        # keeping flat mechanical edges, UV seams, and material splits strictly locked.
+        active_smooth_keys = set(raw_seeds)
+        if target_box is not None:
+            for k, wp in key_world_pos.items():
+                if _point_in_aabb(wp, target_box[0], target_box[1], eps=radius_world * 0.5):
+                    active_smooth_keys.add(k)
         feat_keys = _feature_boundary_keys(
             bm,
             vert_keys,
@@ -295,6 +321,7 @@ def _compute_object_geodesic_weights(
             sharp_angle_deg=sharp_deg,
             preserve_material_boundaries=preserve_mat,
             preserve_uv_seams=preserve_uv,
+            active_smooth_keys=active_smooth_keys,
         )
         # Hard-lock feature boundaries that lie OUTSIDE the core seed set so mechanical creases
         # and UV/material boundaries aren't warped during transition falloff.
@@ -486,8 +513,10 @@ def deform_localized_region(
     transition_smoothing_passes: int = 1,
     smoothing_factor: float = 0.25,
     enforce_internal_safety: bool = True,
+    slice_targets: list[dict[str, Any]] | None = None,
+    adaptive_subdivide: bool = False,
 ) -> dict[str, Any]:
-    """Execute topology-preserving localized deformation weighted by geodesic vertex-group masks."""
+    """Execute localized deformation weighted by geodesic vertex-group masks."""
     ensure_object_mode()
     objs = _target_mesh_objects(object_name)
     all_objs = get_all_scene_meshes()
@@ -501,8 +530,33 @@ def deform_localized_region(
         "proportional_adjust",
         "contour_pull",
         "surface_project",
+        "tube_slice_correct",
     ):
         raise ValueError(f"Unsupported deformation mode: {mode}")
+
+    # Parse optional tube slice targets (Milestone 4C multi-flank / curved / taper correction)
+    parsed_slices: list[dict[str, Any]] = []
+    for st_raw in slice_targets or []:
+        try:
+            ctr = Vector(tuple(float(x) for x in st_raw["center_blender"]))
+            ax = Vector(tuple(float(x) for x in st_raw["axis_blender"])).normalized()
+            t1 = Vector(tuple(float(x) for x in st_raw["trans1_blender"])).normalized()
+            t2 = Vector(tuple(float(x) for x in st_raw["trans2_blender"])).normalized()
+            sh = Vector(tuple(float(x) for x in st_raw.get("shift_blender", [0.0, 0.0, 0.0])))
+            parsed_slices.append({
+                "center": ctr,
+                "axis": ax,
+                "t1": t1,
+                "t2": t2,
+                "shift": sh,
+                "s1": float(st_raw.get("scale1", 1.0)),
+                "s2": float(st_raw.get("scale2", 1.0)),
+                "u": float(st_raw.get("u_coord", 0.0)),
+                "half_th": max(1e-4, float(st_raw.get("half_thickness", 0.05))),
+            })
+        except Exception:
+            continue
+    parsed_slices.sort(key=lambda s: s["u"])
 
     # Scale-relative displacement cap (no arbitrary world-space millimeter constants)
     max_disp_world = float(max_displacement_norm) * scene_diag
@@ -526,6 +580,7 @@ def deform_localized_region(
     total_moved = 0
     total_inverted = 0
     total_collapsed = 0
+    adaptive_subdivided_any = False
     max_actual_disp = 0.0
     max_edge_stretch = 1.0
     min_edge_shrink = 1.0
@@ -550,6 +605,39 @@ def deform_localized_region(
         weights, _locked_keys, st, hpts = _compute_object_geodesic_weights(
             obj, spec, scene_diag, write_vertex_groups=True, max_heatmap_samples=500, other_object_aabbs=other_boxes
         )
+        # Optional guarded local adaptive subdivision on coarse high-strain target zones (<=35% face growth)
+        if adaptive_subdivide and weights and len(obj.data.polygons) > 0:
+            bm_sub = bmesh.new()
+            try:
+                bm_sub.from_mesh(obj.data)
+                bm_sub.verts.ensure_lookup_table()
+                bm_sub.edges.ensure_lookup_table()
+                bm_sub.faces.ensure_lookup_table()
+                mw_s = obj.matrix_world
+                pre_f_cnt = len(bm_sub.faces)
+                max_new_edges = max(4, int(pre_f_cnt * 0.12))
+                sub_edges = []
+                for e in bm_sub.edges:
+                    if len(sub_edges) >= max_new_edges:
+                        break
+                    if e.seam or (len(e.link_faces) == 2 and e.link_faces[0].material_index != e.link_faces[1].material_index):
+                        continue
+                    k0 = _quantized_key(e.verts[0].co)
+                    k1 = _quantized_key(e.verts[1].co)
+                    if weights.get(k0, 0.0) >= 0.45 and weights.get(k1, 0.0) >= 0.45:
+                        sub_edges.append(e)
+                if sub_edges:
+                    bmesh.ops.subdivide_edges(bm_sub, edges=sub_edges, cuts=1, use_grid_fill=True)
+                    bm_sub.faces.ensure_lookup_table()
+                    if len(bm_sub.faces) <= int(pre_f_cnt * 1.35) + 8:
+                        bm_sub.to_mesh(obj.data)
+                        obj.data.update()
+                        adaptive_subdivided_any = True
+                        weights, _locked_keys, st, hpts = _compute_object_geodesic_weights(
+                            obj, spec, scene_diag, write_vertex_groups=True, max_heatmap_samples=500, other_object_aabbs=other_boxes
+                        )
+            finally:
+                bm_sub.free()
         agg_stats["target_vertex_count"] += st["target_vertex_count"]
         agg_stats["transition_vertex_count"] += st["transition_vertex_count"]
         agg_stats["locked_vertex_count"] += st["locked_vertex_count"]
@@ -631,19 +719,59 @@ def deform_localized_region(
                     if ctrl_pts:
                         num = Vector((0.0, 0.0, 0.0))
                         den = 0.0
-                        max_cw = 0.0
                         for c_pos, c_dlt, c_rad in ctrl_pts:
                             d = (wp - c_pos).length
                             if d <= c_rad * 2.5:
                                 cw = math.exp(-2.2 * (d / c_rad) ** 2)
                                 num += c_dlt * cw
                                 den += cw
-                                if cw > max_cw:
-                                    max_cw = cw
                         if den > 1e-8:
-                            dw = (num / den) * (w * max_cw)
+                            dw = (num / den) * w
                     elif dir_vec is not None:
                         dw = dir_vec * (float(displacement_scale_norm) * scene_diag * w)
+                elif eff_mode == "tube_slice_correct":
+                    if parsed_slices:
+                        # Project vertex onto longitudinal axis of first slice frame
+                        ref_ax = parsed_slices[0]["axis"]
+                        ref_c0 = parsed_slices[0]["center"]
+                        u_val = (wp - ref_c0).dot(ref_ax) + parsed_slices[0]["u"]
+                        # Find bracketing slices for smooth linear interpolation
+                        if u_val <= parsed_slices[0]["u"]:
+                            s_a = s_b = parsed_slices[0]
+                            alpha = 0.0
+                        elif u_val >= parsed_slices[-1]["u"]:
+                            s_a = s_b = parsed_slices[-1]
+                            alpha = 0.0
+                        else:
+                            s_a = s_b = parsed_slices[0]
+                            alpha = 0.0
+                            for si in range(len(parsed_slices) - 1):
+                                if parsed_slices[si]["u"] <= u_val <= parsed_slices[si + 1]["u"]:
+                                    s_a, s_b = parsed_slices[si], parsed_slices[si + 1]
+                                    du = max(1e-6, s_b["u"] - s_a["u"])
+                                    alpha = (u_val - s_a["u"]) / du
+                                    break
+                        # Smooth fade outside slice band ends
+                        band_fade = 1.0
+                        u_lo = parsed_slices[0]["u"] - parsed_slices[0]["half_th"] * 1.5
+                        u_hi = parsed_slices[-1]["u"] + parsed_slices[-1]["half_th"] * 1.5
+                        if u_val < parsed_slices[0]["u"]:
+                            band_fade = max(0.0, 1.0 - (parsed_slices[0]["u"] - u_val) / max(1e-5, parsed_slices[0]["u"] - u_lo))
+                        elif u_val > parsed_slices[-1]["u"]:
+                            band_fade = max(0.0, 1.0 - (u_val - parsed_slices[-1]["u"]) / max(1e-5, u_hi - parsed_slices[-1]["u"]))
+                        ctr_i = s_a["center"].lerp(s_b["center"], alpha)
+                        t1_i = s_a["t1"]
+                        t2_i = s_a["t2"]
+                        sc1_i = s_a["s1"] + (s_b["s1"] - s_a["s1"]) * alpha
+                        sc2_i = s_a["s2"] + (s_b["s2"] - s_a["s2"]) * alpha
+                        sh_i = s_a["shift"].lerp(s_b["shift"], alpha)
+                        rel = wp - ctr_i
+                        c1 = rel.dot(t1_i)
+                        c2 = rel.dot(t2_i)
+                        # Blend scale & shift strictly by geodesic weight w * band_fade * displacement_scale_norm
+                        step_frac = max(0.05, min(1.5, abs(float(displacement_scale_norm)))) if displacement_scale_norm != 0 else 1.0
+                        eff_w = w * band_fade * step_frac
+                        dw = t1_i * (c1 * (sc1_i - 1.0) * eff_w) + t2_i * (c2 * (sc2_i - 1.0) * eff_w) + sh_i * eff_w
                 elif eff_mode == "surface_project":
                     if proj_plane is not None:
                         p_ctr, p_nrm = proj_plane
@@ -770,6 +898,7 @@ def deform_localized_region(
         "moved_vertex_count": total_moved,
         "inverted_faces_count": total_inverted,
         "collapsed_faces_count": total_collapsed,
+        "adaptive_subdivided": adaptive_subdivided_any,
         "max_actual_displacement_norm": round(max_actual_disp / scene_diag, 6),
         "max_edge_stretch_ratio": round(max_edge_stretch, 4),
         "min_edge_shrink_ratio": round(min_edge_shrink, 4),
@@ -952,5 +1081,90 @@ def blend_seam_and_cleanup_residual(
         "removed_stub_count": removed_cnt,
         "removed_empty_objects": removed_objs,
         "skipped_reasons": skipped,
+        "stats": inspect_scene_mesh_stats(),
+    }
+
+
+def relax_and_smooth_region(
+    object_name: str = "",
+    mask_spec: dict[str, Any] | None = None,
+    passes: int = 2,
+    smoothing_factor: float = 0.25,
+) -> dict[str, Any]:
+    """T1: Masked tangential Taubin surface relaxation strictly on w > 0.
+
+    Preserves flat sharp mechanical edges, UV seams, material boundaries,
+    disconnected components, and locked vertices (w == 0 move exact 0.0).
+    """
+    ensure_object_mode()
+    objs = _target_mesh_objects(object_name)
+    all_objs = get_all_scene_meshes()
+    _gmin, _gmax, scene_diag = _scene_bounds_and_diag(all_objs)
+    obj_aabbs = {o.name: _world_aabb(o) for o in all_objs}
+    spec = dict(mask_spec or {})
+    preserve_sharp = bool(spec.get("preserve_sharp_edges", True))
+    sharp_rad = math.radians(float(spec.get("sharp_angle_deg", 35.0)))
+    n_passes = max(1, min(8, int(passes)))
+    lam = max(0.05, min(0.45, float(smoothing_factor)))
+
+    total_relaxed = 0
+    affected_objs: list[str] = []
+    for obj in objs:
+        other_boxes = [ab for nm, ab in obj_aabbs.items() if nm != obj.name]
+        weights, _locked, _st, _hpts = _compute_object_geodesic_weights(
+            obj, spec, scene_diag, write_vertex_groups=True, max_heatmap_samples=200, other_object_aabbs=other_boxes
+        )
+        if not weights:
+            continue
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bm.verts.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
+            bm.faces.ensure_lookup_table()
+            mw = obj.matrix_world
+            mw_inv = mw.inverted()
+            vert_keys, key_to_verts, key_world_pos, adj = _build_quantized_graph_bmesh(bm, mw)
+            sharp_keys: set[tuple[int, int, int]] = set()
+            if preserve_sharp:
+                for e in bm.edges:
+                    if e.seam:
+                        sharp_keys.add(vert_keys[e.verts[0].index])
+                        sharp_keys.add(vert_keys[e.verts[1].index])
+                    elif len(e.link_faces) == 2:
+                        f0, f1 = e.link_faces[0], e.link_faces[1]
+                        if f0.material_index != f1.material_index or not (f0.smooth and f1.smooth and e.smooth):
+                            sharp_keys.add(vert_keys[e.verts[0].index])
+                            sharp_keys.add(vert_keys[e.verts[1].index])
+            smooth_keys = [k for k in weights if k not in sharp_keys]
+            if not smooth_keys:
+                continue
+            cur_pos = dict(key_world_pos)
+            for _p in range(n_passes):
+                for fac in (lam, -lam * 0.94):
+                    updates: dict[tuple[int, int, int], Vector] = {}
+                    for k in smooth_keys:
+                        nbs = adj.get(k)
+                        if not nbs:
+                            continue
+                        avg = sum((cur_pos[nb] for nb, _el in nbs), Vector((0.0, 0.0, 0.0))) / float(len(nbs))
+                        updates[k] = cur_pos[k] + (avg - cur_pos[k]) * (fac * weights[k])
+                    for k, np_w in updates.items():
+                        cur_pos[k] = np_w
+                        nl = mw_inv @ np_w
+                        for vi in key_to_verts[k]:
+                            bm.verts[vi].co = nl
+            bm.normal_update()
+            bm.to_mesh(obj.data)
+            obj.data.update()
+            total_relaxed += len(smooth_keys)
+            affected_objs.append(obj.name)
+        finally:
+            bm.free()
+
+    return {
+        "affected_objects": affected_objs,
+        "relaxed_vertex_count": total_relaxed,
+        "passes": n_passes,
         "stats": inspect_scene_mesh_stats(),
     }

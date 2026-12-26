@@ -33,7 +33,7 @@ Forge3D/
     models/                       # Model catalog, resumable downloader & ModelManagerService
     generation/                   # Phase 2 preprocessor, validator, worker_server, backends, job_runner
     inspection/                   # Phase 3 renderer, O(F) geometry, CV comparison, hybrid fusion, regions, reports, eval_metrics
-    refinement/                   # Phase 4A/4A.1 sandbox, clustering, authority, cutter, residuals, evaluator, transaction, engine, visual_report, fixtures
+    refinement/                   # Phase 4A–4C sandbox, clustering, authority, cutter, residuals, evaluator, completion, iterative, transaction, engine, visual_report(_4b/_4c), fixtures(_4b/_4c)
     vision/                       # Phase 3D/3E prompts, Observe-Then-Compare v5, loopback llama.cpp/external/transformers backends
     references/                   # 9-slot definitions & OpenCV processor
     tools/                        # Extensible Pydantic-validated tool registry
@@ -85,7 +85,10 @@ See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) for the Phase 3 readiness c
 # Phase 4B unit + Blender integration tests (10 checks)
 .\.venv\Scripts\python.exe -m pytest -v tests/test_phase4b_unit.py tests/test_phase4b_blender_integration.py
 
-# Phase 4B Tier 3 validation (dev only, or full suite incl. holdouts + real-world audit)
-.\.venv\Scripts\python.exe .\scripts\run_phase4b_validation.py --stage dev
-.\.venv\Scripts\python.exe .\scripts\run_phase4b_validation.py --stage all
+# Phase 4C unit + Blender integration tests (9 checks)
+.\.venv\Scripts\python.exe -m pytest -v tests/test_phase4c_unit.py tests/test_phase4c_blender_integration.py
+
+# Phase 4C Tier 3 validation (dev / targeted, or full suite incl. unseen 4C holdouts + supervised proposals)
+.\.venv\Scripts\python.exe .\scripts\run_phase4c_validation.py --stage dev
+.\.venv\Scripts\python.exe .\scripts\run_phase4c_validation.py --stage all
 ```

@@ -160,6 +160,73 @@ class DeformationControlPoint(BaseModel):
     radius_norm: float = Field(default=0.10, gt=0.005, le=0.5)
 
 
+class TubeSliceTarget(BaseModel):
+    """Per-slice transverse scaling & centerline shift target for tubular/curved limbs."""
+
+    center_blender: list[float]
+    axis_blender: list[float]
+    trans1_blender: list[float]
+    trans2_blender: list[float]
+    shift_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    scale1: float = 1.0
+    scale2: float = 1.0
+    u_coord: float = 0.0
+    half_thickness: float = 0.05
+
+
+class CompletionEvaluation(BaseModel):
+    """Independent defect-resolution evaluation separating improvement from full repair."""
+
+    resolved_target_discrepancy_pct: float = 0.0
+    remaining_target_discrepancy_ratio: float = 1.0
+    local_contour_err_before_norm: float = 0.0
+    local_contour_err_after_norm: float = 0.0
+    remaining_excess_ratio_of_fg: float = 0.0
+    remaining_missing_ratio_of_fg: float = 0.0
+    new_unintended_faceting_edges: int = 0
+    multiview_consistent: bool = True
+    protected_intact: bool = True
+    mesh_integrity_ok: bool = True
+    global_resolved_pct: float = 0.0
+    all_criteria_met: bool = False
+    unmet_criteria: list[str] = Field(default_factory=list)
+    recommended_outcome: RepairOutcome = RepairOutcome.IMPROVED_BUT_INCOMPLETE
+
+
+class IterationRecord(BaseModel):
+    """Snapshot of one step inside a bounded iterative multi-step refinement loop."""
+
+    iteration_index: int
+    mode: str = ""
+    winner_label: str = "baseline_unchanged"
+    iou_before: float = 0.0
+    iou_after: float = 0.0
+    resolved_pct: float = 0.0
+    local_contour_err_norm: float = 0.0
+    max_edge_stretch: float = 1.0
+    min_edge_shrink: float = 1.0
+    locked_disp_norm: float = 0.0
+    faceting_edges: int = 0
+    outcome: RepairOutcome = RepairOutcome.UNCHANGED
+    accepted: bool = False
+    stop_reason: str = ""
+    candidate_summary: list[dict[str, Any]] = Field(default_factory=list)
+    preview_render_path: str = ""
+
+
+class IterativeRefinementConfig(BaseModel):
+    """Bounds & convergence guards for Milestone 4C multi-step iterative refinement."""
+
+    max_iterations: int = Field(default=6, ge=1, le=20)
+    max_wall_seconds: float = Field(default=150.0, gt=5.0)
+    max_cumulative_displacement_norm: float = Field(default=0.28, gt=0.01, le=0.60)
+    convergence_resolved_pct: float = Field(default=0.82, ge=0.50, le=1.0)
+    diminishing_returns_delta_iou: float = Field(default=0.002, ge=0.0)
+    diminishing_returns_patience: int = Field(default=2, ge=1, le=5)
+    oscillation_limit: int = Field(default=2, ge=1, le=5)
+    adaptive_step_decay: float = Field(default=0.55, gt=0.1, le=0.95)
+
+
 class SilhouetteCorrectionPlan(BaseModel):
     """Multi-view constrained geometric silhouette correction plan."""
 
@@ -171,9 +238,12 @@ class SilhouetteCorrectionPlan(BaseModel):
     mode: str = "contour_pull"
     mask_spec: DeformationMaskSpec | None = None
     control_points: list[DeformationControlPoint] = Field(default_factory=list)
+    slice_targets: list[TubeSliceTarget] = Field(default_factory=list)
     direction_blender: list[float] | None = None
     displacement_scale_norm: float = 0.0
     target_bounds_blender: list[list[float]] | None = None
+    symmetry_paired: bool = False
+    adaptive_subdivide: bool = False
     decline_reasons: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
 
@@ -373,6 +443,7 @@ class AcceptanceVerdict(BaseModel):
     rejection_reasons: list[str] = Field(default_factory=list)
     protected_eval: ProtectedRegionEvaluation = Field(default_factory=ProtectedRegionEvaluation)
     residual_analysis: ResidualAnalysisResult | None = None
+    completion_eval: CompletionEvaluation | None = None
     deformation_metrics: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -1,12 +1,12 @@
 # Forge3D — Phase 3 Closure Review & Phase 4 Architectural Plan
 
-**Status**: **Milestones 4A & 4A.1 Implemented & Verified** *(Milestones 4B–4D Pending Approval)*  
+**Status**: **Milestones 4A, 4A.1, 4B & 4C Implemented & Verified** *(Milestone 4D Pending Approval)*  
 **Last Updated**: 2026-12-26  
 **Selected Direction**: **Deterministic-First Hybrid Inspection & Transactional Refinement Architecture**  
 **Target Hardware**: Windows 11 · AMD Ryzen 9 7900X · NVIDIA RTX 4070 Ti SUPER (16 GB VRAM) · 32 GB DDR5 · Blender 5.2.3 LTS
 
 > [!IMPORTANT]
-> **Milestones 4A & 4A.1** (transactional refinement loop, Authority Gate, `WorkingCopySandbox`, `RepairTransaction`, 7 guarded Blender 5.2 repair ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, residual analysis, explicit `RepairOutcome`, frozen-camera standalone embedded HTML proofs, SQLite `refinement_runs`/`refinement_steps`, and crash recovery) are **complete and verified** (`27/27` Tier 3 checks PASS, `0` AI-only authorizations, `0` negative-control edits, `88 passed, 1 skipped` + `3/3` real-GPU pytest, `max_stall_ms=224.9 ms`, `0` GL errors). Milestones 4B–4D remain pending explicit user approval.
+> **Milestones 4A, 4A.1, 4B & 4C** (transactional refinement loop, Authority Gate, `WorkingCopySandbox`, `RepairTransaction`, guarded Blender 5.2 repair/deformation/relaxation ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, geodesic vertex-group masks, DT-gradient multi-view silhouette & tube-slice correction, strict 8-gate `DeformationCompletionCriteria`, bounded multi-step `IterativeDeformationRunner`, supervised `suggest_only` real-world proposal cards, frozen-camera standalone embedded HTML proofs, SQLite `refinement_runs`/`refinement_steps`, and crash recovery) are **complete and verified** (`107 passed, 1 skipped` + `3/3` real-GPU pytest, warm desktop `max_stall_ms=221.2 ms`, `0` GL errors, `0` orphans). Re-evaluating Milestone 4B under strict 4C criteria honestly reclassified all 11/11 prior `fully_repaired` claims to `improved_but_incomplete`; under iterative 4C: **3/11** 4B dev `fully_repaired`, **2/4** 4B holdouts `fully_repaired`, **2/3** residual seam cases `fully_repaired`, **6/6** unsafe rollbacks, **2/7** fresh unseen 4C holdouts `fully_repaired` (`5/7` honest `improved_but_incomplete`). Milestone 4D remains pending explicit user approval.
 
 ---
 

@@ -186,6 +186,14 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         int(p.get("transition_smoothing_passes", 1)),
         float(p.get("smoothing_factor", 0.25)),
         bool(p.get("enforce_internal_safety", True)),
+        p.get("slice_targets"),
+        bool(p.get("adaptive_subdivide", False)),
+    ),
+    "relax_and_smooth_region": lambda p: deform_ops.relax_and_smooth_region(
+        p.get("object_name", ""),
+        p.get("mask_spec"),
+        int(p.get("passes", 2)),
+        float(p.get("smoothing_factor", 0.25)),
     ),
     "blend_seam_and_cleanup_residual": lambda p: deform_ops.blend_seam_and_cleanup_residual(
         p.get("object_name", ""),

@@ -186,16 +186,25 @@ class DeformLocalizedRegionParams(BaseModel):
     object_name: str = ""
     mode: str = Field(
         default="contour_pull",
-        pattern="^(normal_push_pull|directional_displace|proportional_adjust|contour_pull|surface_project)$",
+        pattern="^(normal_push_pull|directional_displace|proportional_adjust|contour_pull|surface_project|tube_slice_correct)$",
     )
     mask_spec: dict[str, Any] = Field(default_factory=dict)
-    displacement_scale_norm: float = Field(default=0.03, ge=-0.5, le=0.5)
+    displacement_scale_norm: float = Field(default=0.03, ge=-0.5, le=1.5)
     max_displacement_norm: float = Field(default=0.12, gt=0.0, le=0.5)
     direction_blender: list[float] | None = Field(default=None, min_length=3, max_length=3)
     control_points_blender: list[dict[str, Any]] | None = None
+    slice_targets: list[dict[str, Any]] | None = None
+    adaptive_subdivide: bool = False
     transition_smoothing_passes: int = Field(default=1, ge=0, le=6)
     smoothing_factor: float = Field(default=0.25, ge=0.0, le=0.5)
     enforce_internal_safety: bool = True
+
+
+class RelaxAndSmoothRegionParams(BaseModel):
+    object_name: str = ""
+    mask_spec: dict[str, Any] = Field(default_factory=dict)
+    passes: int = Field(default=2, ge=1, le=8)
+    smoothing_factor: float = Field(default=0.25, ge=0.05, le=0.45)
 
 
 class BlendSeamAndCleanupResidualParams(BaseModel):
@@ -475,9 +484,16 @@ def build_default_tool_registry() -> ToolRegistry:
         ToolDefinition(
             name="deform_localized_region",
             category=ToolCategory.GEOMETRY,
-            description="T2: Topology-preserving localized deformation weighted by geodesic vertex-group masks with sharp/UV/material/component guards.",
-            phase_target="Phase 4B",
+            description="T2: Localized deformation weighted by geodesic vertex-group masks with sharp/UV/material/component guards (supports tube_slice_correct & guarded adaptive_subdivide).",
+            phase_target="Phase 4B/4C",
             params_model=DeformLocalizedRegionParams,
+        ),
+        ToolDefinition(
+            name="relax_and_smooth_region",
+            category=ToolCategory.GEOMETRY,
+            description="T1: Masked tangential Taubin surface relaxation strictly on w > 0 preserving flat mechanical creases, UV seams, and locked vertices.",
+            phase_target="Phase 4C",
+            params_model=RelaxAndSmoothRegionParams,
         ),
         ToolDefinition(
             name="blend_seam_and_cleanup_residual",

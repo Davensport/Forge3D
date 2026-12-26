@@ -28,6 +28,10 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase3d_vision_and_gpu_manager.py` | unit | `GpuResourceManager` sequential unload & pinning & OOM recovery, category prompt coverage & anti-hallucination rules, malformed JSON rejection & bounded retries, tool allowlist stripping, `llama.cpp` multimodal message interleaving, `.gguf` header verification & vision catalog |
 | `tests/test_phase4a_unit.py` | unit | 16 tests: ToolRegistry schemas for 7 repair ops (incl. `clean_boolean_residual_fragments`), AI-only hard-block, default `suggest_only`, `T2` blocked on real user projects, cross-view `DefectCluster` consolidation, perspective/alignment rejection, `WorkingCopySandbox` immutability/atomic promotion/retention, regression blocking (boundary loops, new components, fabricated normal splits, spatial SI), explicit `RepairOutcome` (`fully_repaired` vs `improved_but_incomplete`), render-vs-geometric topology separation, multi-view `min` ref-support protection, needle-sliver vs normal fan separation, SQLite persistence & crash recovery, last-checkpoint retention |
 | `tests/test_phase4a_blender_integration.py` | `blender` | 5 real headless Blender 5.2 tests: all repair handlers & guards, auto-rollback on no-op/cancel/crash relaunch, 3-pass GLB round-trip stability on mixed smooth/sharp UV+2-material cube, manifold-safe `clean_degenerate_geometry` zero hole-punching, and bit-identical `fixed_normalization` camera matrices |
+| `tests/test_phase4b_unit.py` | unit | 7 tests: Phase 4B ToolRegistry schemas, falloff math, multi-view displacement conflict detection, candidate bounds, evaluator inversion/distortion/volume/cross-view gates, embedded stub guard, and authority blocking |
+| `tests/test_phase4b_blender_integration.py` | `blender` | 3 real headless Blender 5.2 tests: FingerA/FingerB 5 mm gap geodesic isolation, vertex-group rebuild & round-trip stability, and embedded stub cleanup preserving protected body |
+| `tests/test_phase4c_unit.py` | unit | 7 tests: Phase 4C ToolRegistry schemas, strict completion criteria blocking high-IoU incomplete repairs, faceting regression spike detection, L/R reference symmetry check, 1D-run adjacent-surface isolation, tube-slice candidate scaling/subdivision, and bounded iterative config defaults |
+| `tests/test_phase4c_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: `tube_slice_correct` scaling target tube while locking adjacent neighbor, and `relax_and_smooth_region` preserving locked & sharp boxes |
 
 ## 4. Phase 3 Verification Results (2026-12-26, RTX 4070 Ti SUPER)
 
@@ -290,3 +294,46 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
     - `Scout Human Test` *(read-only)*: `79,974v / 159,948t`, 4 refs.
     - `Scout Head Test` *(read-only)*: `287,012v / 573,964t`, 4 refs.
 - **Standalone Embedded Report**: `milestone4b_proof/milestone4b_report.html` (`4.17 MB`, 14 frozen-camera PNG panels base64-embedded).
+
+## 8. Milestone 4C Honest Completion Criteria, Iterative Refinement & Supervised Proposals Verification (2026-12-26)
+
+- **Offscreen Full Regression Suite**: **`107 passed, 1 skipped in 124.10s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Phase 4C Tier 1 + Tier 2 Suite**: **`9 passed in 5.56s`** (`test_phase4c_unit.py`: 7; `test_phase4c_blender_integration.py`: 2).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 6.75s`**.
+- **Visible Desktop Validation (`scripts/validate_phase3_desktop.py`)**: Cold run right after pytest recorded one transient `max_stall_ms=253.1 ms` (`stalls_over_250ms=1`, `gl_errors=0`); warm re-run passed **`max_stall_ms=221.2 ms`, `stalls_over_250ms=0`, `gl_errors=0`** (`5` findings, `8.27s`, `mean_iou=0.9263`), `0` orphaned `blender`/`llama-server` processes.
+- **Tier 3 Frozen Validation (`scripts/run_phase4c_validation.py --stage all`, `3,364.41s`, peak RSS `124.7 MiB`, `all_originals_intact=True`, `ai_only_authorized_count=0`)**:
+  - **4B Re-Evaluation Under Strict 4C Criteria**: **All `11/11`** prior 4B `fully_repaired` claims honestly reclassified → `improved_but_incomplete` (`8.4%–44.4%` target discrepancy resolved).
+  - **4B Dev Suite (Iterative 4C — `3/11` `fully_repaired`, `7/11` `improved_but_incomplete`, `1/11` `unchanged`, `locked_disp=0.000000` on all)**:
+
+| Case | Outcome | IoU Delta | Resolved | Iters | Notes / Unmet Criteria |
+| --- | --- | --- | ---: | ---: | --- |
+| `def_incorrect_taper` | `fully_repaired` | `0.801→0.984 (+0.183)` | `92.9%` | 2 | converged |
+| `def_outward_bulge` | `fully_repaired` | `0.961→0.991 (+0.030)` | `84.2%` | 3 | converged |
+| `def_curved_silhouette` | `fully_repaired` | `0.960→0.990 (+0.030)` | `84.1%` | 2 | converged |
+| `def_oversized_protrusion` | `improved_but_incomplete` | `0.965→0.991 (+0.025)` | `77.5%` | 5 | `wall_budget(222.8s)`, `faceting(+60>4)` |
+| `def_distorted_curved_horn` | `improved_but_incomplete` | `0.873→0.971 (+0.098)` | `81.9%` | 5 | `p90=0.0254`, `excess=2.18%`, `faceting(+5>4)` |
+| `def_distorted_tail` | `improved_but_incomplete` | `0.902→0.970 (+0.068)` | `73.8%` | 5 | `res<75%`, `p90=0.0180`, `excess=4.02%` |
+| `def_nearby_disconnected_surfaces` | `improved_but_incomplete` | `0.827→0.971 (+0.144)` | `88.8%` | 5 | `missing=2.40%`, `faceting(+9>4)` |
+| `def_thin_protected_neighbor` | `improved_but_incomplete` | `0.946→0.977 (+0.031)` | `66.4%` | 5 | `res<75%`, `p90=0.0332`, `ex=1.92%`, `mi=2.06%` |
+| `def_inward_dent` | `improved_but_incomplete` | `0.967→0.982 (+0.015)` | `50.0%` | 3 | oscillation stop, `faceting(+9>4)` |
+| `def_hard_mechanical_edges` | `improved_but_incomplete` | `0.940→0.960 (+0.020)` | `40.5%` | 5 | `wall_budget(218.8s)`, `faceting(+33>4)` |
+| `def_undersized_protrusion` | `unchanged` | `0.951` (baseline) | `0.0%` | 3 | no candidate passed mandatory gates |
+
+  - **Negative Controls (`4/4 PASS`)**: `neg_4b_intentional_asymmetry` (`0.993`), `neg_4b_conflicting_multiview` (`0.964`, declined opposite-sign), `neg_4b_ambiguous_perspective` (declined), `neg_4b_already_correct` (`0.995`).
+  - **4B Holdouts Re-Tested (Regression — `2/4` `fully_repaired`, `2/4` `improved_but_incomplete`)**: `holdout_curved_blade_taper` (`0.770→0.989`, `95.6%`, `it=2`, `fully_repaired`), `holdout_close_fingers_isolation` (`0.818→0.976`, `92.7%`, `it=5`, `fully_repaired`), `holdout_organic_shoulder_bulge` (`0.958→0.985`, `67.9%`, `it=4`), `holdout_mechanical_flange_dent` (`0.972→0.983`, `46.1%`, `it=4`).
+  - **4A.1 Residual Seam Cleanup (`2/3` `fully_repaired`, `1/3` `improved_but_incomplete`)**: `t3_duplicated_rear_exhaust` (`0.912→0.991`), `duplicated_asymmetry` (`0.960→0.993`), `gen_angled_excess_fin` (`0.978→0.991`).
+  - **Unsafe Rollbacks (`6/6 PASS`)**: excessive displacement, locked-region movement, `triangle inversion (82)`, new component/SI, surface collapse, cross-view regression — all byte-identically restored.
+  - **Fresh Unseen 4C Holdouts (code frozen, reported separately — `2/7` `fully_repaired`, `5/7` `improved_but_incomplete`)**:
+
+| Case | Outcome | IoU Delta | Resolved | Iters | Notes / Unmet Criteria |
+| --- | --- | --- | ---: | ---: | --- |
+| `h4c_tapered_spike_swell` | `fully_repaired` | `0.769→0.990 (+0.221)` | `96.2%` | 2 | converged |
+| `h4c_multi_defect_twin_bulge_dent` | `fully_repaired` | `0.957→0.990 (+0.034)` | `84.4%` | 2 | converged |
+| `h4c_adjacent_tubes_close` | `improved_but_incomplete` | `0.811→0.978 (+0.167)` | `93.3%` | 6 | `missing=2.08%>1.5%` |
+| `h4c_organic_hip_bulge` | `improved_but_incomplete` | `0.964→0.988 (+0.025)` | `73.2%` | 6 | `res<75%`, `p90=0.0328` |
+| `h4c_mechanical_housing_dent` | `improved_but_incomplete` | `0.975→0.989 (+0.014)` | `66.6%` | 3 | oscillation stop, `faceting(+11>4)` |
+| `h4c_curved_antler_bend` | `improved_but_incomplete` | `0.906→0.958 (+0.052)` | `64.8%` | 2 | stopped on `front_vs_left_opposite_sign` |
+| `h4c_thin_vane_protected_neighbor` | `improved_but_incomplete` | `0.952→0.965 (+0.014)` | `36.2%` | 4 | `res<75%`, `p90=0.0664`, `ex=4.50%` |
+
+  - **Real-World Supervised Proposals (`suggest_only`, 0 real edits, all 4 sources SHA-256 intact)**: `Treasure Chest Test` (`iou=0.926`, proposal cards), `Drake Creature Test` (`iou=0.886`, proposal cards), `Scout Human Test` (`79,974v/159,948t`, 4 refs, read-only), `Scout Head Test` (`287,012v/573,964t`, 4 refs, read-only).
+- **Standalone Embedded Report**: `milestone4c_proof/milestone4c_report.html` (`11.63 MB` / `12,194,894 B`, all PNGs base64-embedded).
