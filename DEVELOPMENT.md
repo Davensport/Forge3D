@@ -29,12 +29,13 @@ Forge3D/
     core/                         # Pydantic v2 domain models & SQLite DB
     hardware/                     # Environment detection & live VRAM monitor
     project/                      # Atomic project manager & safe exporter
-    models/                       # Phase 2 local AI backend metadata catalog
+    models/                       # Model catalog, resumable downloader & ModelManagerService
+    generation/                   # Phase 2 preprocessor, validator, worker_server, backends, job_runner
     references/                   # 9-slot definitions & OpenCV processor
     tools/                        # Extensible Pydantic-validated tool registry
     blender/                      # Detector, IPC client, PID manager, bridge
-    viewport/                     # Trimesh loader, OrbitCamera, OpenGL widget
-    ui/                           # Theme, widgets, nav pages, MainWindow
+    viewport/                     # Trimesh loader, OrbitCamera, OpenGL 3.3 Core widget
+    ui/                           # Theme, icons, widgets (incl. GenerationPanel), nav pages, MainWindow
   tests/                          # Unit, Blender integration & UI smoke tests
   launch_forge3d.ps1              # PowerShell launcher
   launch_forge3d.bat              # Double-click Windows batch launcher

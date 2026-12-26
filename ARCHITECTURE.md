@@ -5,7 +5,7 @@
 1. **Three-Environment Isolation**:
    - **Desktop Orchestrator (`d:\Forge3D\.venv`, Python 3.13)**: PySide6 UI, PyOpenGL viewport, OpenCV/Pillow image processing, Trimesh inspection, SQLite metadata, Pydantic validation, Blender process orchestration.
    - **Blender Runtime (Blender 5.2.3 LTS bundled Python 3.13.13)**: Runs `blender_addon/forge3d_bridge/` using strictly stdlib + `bpy`/`bmesh`/`mathutils`. Zero third-party pip dependencies required inside Blender.
-   - **AI Inference Environment (Phase 2+)**: Separate Python venv, ComfyUI Windows Portable, or WSL2 worker process communicating over local IPC so PyTorch/CUDA/custom rasterizers never conflict with the UI or Blender.
+   - **AI Inference Environment (`d:\Forge3D\.venv-ai`, Python 3.13)**: Isolated PyTorch `2.14.1+cu126` + `hy3dgen v2.0.2` (`--no-deps`) worker process (`src/forge3d/generation/worker_server.py`) communicating over authenticated `127.0.0.1` length-prefixed JSON TCP IPC (`HF_HUB_OFFLINE=1`). Keeps PyTorch/CUDA completely isolated from the desktop UI and Blender.
 2. **Local-Only Security Boundary**:
    - IPC binds strictly to `127.0.0.1` on an ephemeral OS-assigned port (`port=0`).
    - Every launch generates a fresh 256-bit cryptographically random session token (`secrets.token_hex(32)`) passed via environment variable `FORGE3D_IPC_TOKEN` and verified using constant-time `hmac.compare_digest`.

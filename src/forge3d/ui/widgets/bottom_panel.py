@@ -184,9 +184,14 @@ class BottomPanel(QFrame):
 
     # --- Update API ---
     def update_job_progress(self, done: int, total: int, label: str, elapsed: float, eta: float | None) -> None:
-        pct = int(round((done / total) * 100)) if total > 0 else 0
-        self.progress.setValue(pct)
-        self.job_label.setText(f"[{done}/{total}] {label}")
+        if total <= 0:
+            self.progress.setRange(0, 0)
+            self.job_label.setText(label)
+        else:
+            self.progress.setRange(0, 100)
+            pct = int(round((done / total) * 100))
+            self.progress.setValue(max(0, min(100, pct)))
+            self.job_label.setText(f"[{done}/{total}] {label}")
         eta_txt = f"{eta:.1f}s" if eta is not None else "estimating…"
         self.time_label.setText(f"Elapsed: {elapsed:.1f}s  |  ETA: {eta_txt}")
 

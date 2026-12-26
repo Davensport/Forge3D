@@ -322,17 +322,16 @@ class LeftPanel(QFrame):
         v.addWidget(self.mode_combo)
 
         banner = QLabel(
-            "Phase 2 Upcoming: Local image-to-3D generation controls (Hunyuan3D-2mv, TripoSG, Step1X-3D, TRELLIS) "
-            "are disabled until Phase 2 is approved."
+            "Local AI geometry generation (Hunyuan3D-2mv) is available in the Right Panel → 'AI Generate' tab. "
+            "Texturing (Phase 5) and Autonomous Refinement (Phases 3–4) remain upcoming."
         )
         banner.setObjectName("bannerUpcoming")
         banner.setWordWrap(True)
         v.addWidget(banner)
 
-        for label_text in ("Generate 3D (Phase 2)", "Generate Multiview (Phase 2)", "Generate Textures (Phase 5)"):
-            btn = QPushButton(label_text)
-            btn.setEnabled(False)
-            v.addWidget(btn)
+        tex_btn = QPushButton("Generate Textures (Phase 5)")
+        tex_btn.setEnabled(False)
+        v.addWidget(tex_btn)
 
         v.addStretch(1)
         return w

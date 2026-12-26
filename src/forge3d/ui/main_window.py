@@ -39,11 +39,17 @@ from forge3d.core.models import (
     BlenderMode,
     CheckpointRecord,
     ExportRecord,
+    GenerationRecord,
     HardwareSnapshot,
     MeshStats,
     ProcessingMode,
 )
+from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
+from forge3d.generation.job_runner import GenerationJobWorker
+from forge3d.generation.schemas import CandidateResult, GenerationJobResult, GenerationParams
+from forge3d.generation.validator import create_optional_cleaned_copy
 from forge3d.hardware.monitor import HardwareMonitor
+from forge3d.models.manager import ModelManagerService
 from forge3d.project.exporter import resolve_safe_export_path
 from forge3d.project.manager import ProjectManager
 from forge3d.ui.pages.asset_library_page import AssetLibraryPage
@@ -129,8 +135,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings or AppSettings.load()
         self.bridge = BlenderBridge()
+        self.ai_backend = Hunyuan3DLocalBackend(self.settings.resolve_ai_worker_python())
         self.project: ProjectManager | None = None
         self._worker: ProgressiveJobWorker | None = None
+        self._gen_worker: GenerationJobWorker | None = None
 
         self.setWindowTitle(f"{__app_name__} v{__version__} — Local 3D Asset Studio")
         self.resize(1480, 900)
@@ -254,7 +262,7 @@ class MainWindow(QMainWindow):
             self._nav_buttons[key] = b
             nav_l.addWidget(b)
         nav_l.addStretch(1)
-        ver_lbl = QLabel(f"  Phase 1  •  v{__version__}")
+        ver_lbl = QLabel(f"  Phase 2  •  v{__version__}")
         ver_lbl.setObjectName("muted")
         ver_lbl.setStyleSheet("padding: 6px 10px;")
         nav_l.addWidget(ver_lbl)
@@ -275,12 +283,12 @@ class MainWindow(QMainWindow):
 
         self.left_panel = LeftPanel()
         self.viewport_panel = ViewportPanel()
-        self.right_panel = RightPanel()
+        self.right_panel = RightPanel(settings=self.settings)
 
         self.h_splitter.addWidget(self.left_panel)
         self.h_splitter.addWidget(self.viewport_panel)
         self.h_splitter.addWidget(self.right_panel)
-        self.h_splitter.setSizes([330, 740, 340])
+        self.h_splitter.setSizes([280, 760, 360])
         self.h_splitter.setStretchFactor(0, 0)
         self.h_splitter.setStretchFactor(1, 1)
         self.h_splitter.setStretchFactor(2, 0)
@@ -298,7 +306,7 @@ class MainWindow(QMainWindow):
         # Secondary pages
         self.library_page = AssetLibraryPage(self.settings)
         self.queue_page = QueuePage()
-        self.model_manager_page = ModelManagerPage(self.settings)
+        self.model_manager_page = ModelManagerPage(self.settings, backend=self.ai_backend)
         self.blender_page = BlenderPage(self.settings, self.bridge.registry)
         self.settings_page = SettingsPage(self.settings)
         self.diagnostics_page = DiagnosticsPage()
@@ -329,7 +337,21 @@ class MainWindow(QMainWindow):
         cb.export_blend_clicked.connect(self.export_blend)
 
         self.left_panel.references_changed.connect(self.viewport_panel.refresh_references)
+        self.left_panel.references_changed.connect(self.right_panel.generation_panel.refresh_view_routing)
         self.left_panel.asset_activated.connect(self._load_asset_path)
+
+        gp = self.right_panel.generation_panel
+        gp.generate_requested.connect(self.start_ai_generation)
+        gp.cancel_requested.connect(self.stop_job)
+        gp.manage_models_requested.connect(lambda: self.navigate_to("models"))
+        gp.preview_candidate_requested.connect(self._load_asset_path)
+        gp.compare_candidate_requested.connect(self._compare_candidate_in_viewport)
+        gp.import_candidate_blender_requested.connect(self._import_candidate_into_blender)
+        gp.clean_copy_requested.connect(self._create_cleaned_candidate_copy)
+
+        self.model_manager_page.models_updated.connect(gp.refresh_models)
+        self.model_manager_page.load_model_requested.connect(self._load_ai_model)
+        self.model_manager_page.unload_model_requested.connect(self._unload_ai_model)
 
         self.viewport_panel.import_model_clicked.connect(self.import_model_dialog)
         self.viewport_panel.viewport.model_loaded.connect(self.right_panel.update_mesh_stats)
@@ -450,6 +472,7 @@ class MainWindow(QMainWindow):
         self.viewport_panel.refresh_checkpoints(chks)
         self.left_panel.refresh_assets()
         self.queue_page.refresh_jobs()
+        self.right_panel.generation_panel.refresh_candidates()
 
     # --- Model Import / Export ---
     def import_model_dialog(self) -> None:
@@ -728,6 +751,185 @@ class MainWindow(QMainWindow):
         if not success and "cancelled" not in message.lower():
             QMessageBox.warning(self, "Job Finished with Issues", message)
 
+    # --- Local AI Generation (Phase 2) ---
+    def _load_ai_model(self, model_id: str) -> None:
+        svc = ModelManagerService(Path(self.settings.models_dir))
+        entry = svc.get_model(model_id)
+        if entry is None:
+            QMessageBox.warning(self, "Unknown Model", f"Model '{model_id}' not found in catalog.")
+            return
+        try:
+            self.statusBar().showMessage(f"Loading {entry.display_name} into VRAM…")
+            res = self.ai_backend.load_model(
+                entry,
+                Path(self.settings.models_dir),
+                low_vram_offload=self.settings.low_vram_cpu_offload,
+            )
+            self.model_manager_page.refresh()
+            self.right_panel.generation_panel.refresh_models()
+            msg = (
+                f"Loaded {entry.display_name} in {res.get('load_seconds', 0):.1f}s "
+                f"(VRAM alloc: {res.get('vram_allocated_mb', 0):.0f} MiB, free: {res.get('vram_free_mb', 0):.0f} MiB)."
+            )
+            logger.info(msg)
+            self.statusBar().showMessage(msg, 6000)
+            QMessageBox.information(self, "Model Loaded", msg)
+        except Exception as exc:
+            self._show_error("Failed to Load AI Model", exc)
+
+    def _unload_ai_model(self) -> None:
+        try:
+            res = self.ai_backend.unload_model()
+            self.model_manager_page.refresh()
+            self.right_panel.generation_panel.refresh_models()
+            msg = f"Unloaded AI model (VRAM free: {res.get('vram_free_mb', 'n/a')} MiB)."
+            logger.info(msg)
+            self.statusBar().showMessage(msg, 5000)
+        except Exception as exc:
+            self._show_error("Failed to Unload AI Model", exc)
+
+    def start_ai_generation(self, params: GenerationParams) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        if self._gen_worker and self._gen_worker.isRunning():
+            QMessageBox.information(self, "Generation Active", "An AI generation job is already running.")
+            return
+        svc = ModelManagerService(Path(self.settings.models_dir))
+        entry = svc.get_model(params.model_id)
+        if entry is None or not entry.installed:
+            QMessageBox.warning(self, "Model Not Installed", "Install the selected model in Model Manager first.")
+            return
+
+        self.right_panel.generation_panel.set_running(True)
+        self.control_bar.set_job_state("running")
+        self._gen_worker = GenerationJobWorker(
+            backend=self.ai_backend,
+            model_entry=entry,
+            models_dir=Path(self.settings.models_dir),
+            project=self.project,
+            params=params,
+            blender_bridge=self.bridge,
+            blender_executable=self.settings.blender_executable,
+            parent=self,
+        )
+        self._gen_worker.state_changed.connect(self._on_gen_state_changed)
+        self._gen_worker.progress_updated.connect(self._on_gen_progress)
+        self._gen_worker.candidate_ready.connect(self._on_gen_candidate_ready)
+        self._gen_worker.log_line.connect(lambda line: logger.info(line))
+        self._gen_worker.finished_job.connect(self._on_gen_finished)
+        self._gen_worker.start()
+
+    def _on_gen_state_changed(self, state: str, message: str) -> None:
+        self.right_panel.generation_panel.update_state(state, message)
+        self.statusBar().showMessage(message, 4000)
+        if state in ("running_inference", "extracting_geometry", "loading_model", "preparing_references"):
+            self.control_bar.set_job_state("running")
+        elif state in ("completed", "cancelled", "failed"):
+            self.control_bar.set_job_state(state)
+
+    def _on_gen_progress(
+        self,
+        step: int,
+        total: int,
+        indeterminate: bool,
+        elapsed: float,
+        vram_mb: float,
+        peak_vram_mb: float,
+    ) -> None:
+        self.right_panel.generation_panel.update_progress(step, total, indeterminate, elapsed, vram_mb, peak_vram_mb)
+        self.bottom_panel.update_job_progress(
+            step,
+            0 if indeterminate else total,
+            self.right_panel.generation_panel.state_lbl.text(),
+            elapsed,
+            None,
+        )
+
+    def _on_gen_candidate_ready(self, cand: CandidateResult) -> None:
+        try:
+            self.viewport_panel.viewport.load_model(cand.raw_mesh_path, frame_camera=True)
+        except Exception as exc:
+            logger.warning("Could not display generated candidate in viewport: %s", exc)
+        self._refresh_project_tables()
+
+    def _on_gen_finished(self, result: GenerationJobResult) -> None:
+        self.right_panel.generation_panel.set_running(False)
+        self.bottom_panel.set_job_summary(result.message)
+        self._refresh_project_tables()
+        self.model_manager_page.refresh()
+        self.right_panel.generation_panel.refresh_models()
+        if result.ok:
+            self.control_bar.set_job_state("completed")
+            self.statusBar().showMessage(result.message, 8000)
+        elif result.cancelled:
+            self.control_bar.set_job_state("cancelled")
+            self.statusBar().showMessage(result.message, 6000)
+        else:
+            self.control_bar.set_job_state("failed")
+            QMessageBox.warning(self, "AI Generation Failed", result.message)
+
+    def _compare_candidate_in_viewport(self, mesh_path: str) -> None:
+        p = Path(mesh_path)
+        if not p.exists():
+            return
+        try:
+            self.viewport_panel.viewport.load_compare_model(p)
+            self.viewport_panel.viewport.set_compare_mode("split")
+            self.viewport_panel.compare_mode_combo.setCurrentIndex(2)
+        except Exception as exc:
+            self._show_error("Compare Failed", exc)
+
+    def _import_candidate_into_blender(self, mesh_path: str) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project", "Open a project first.")
+            return
+        if not self.bridge.is_connected:
+            mode = BlenderMode(self.settings.preferred_blender_mode)
+            self.launch_blender(mode)
+            if not self.bridge.is_connected:
+                return
+        try:
+            self.bridge.execute_tool(
+                "import_generated_asset",
+                {
+                    "path": mesh_path,
+                    "collection_name": "Forge3D_Generated",
+                    "assign_clay_material": True,
+                },
+            )
+            chk = self.bridge.save_checkpoint(self.project, label="ai_import", step_name=Path(mesh_path).stem)
+            self._refresh_project_tables()
+            self.statusBar().showMessage(f"Imported into Forge3D_Generated & saved checkpoint '{chk.label}'.", 5000)
+        except Exception as exc:
+            self._show_error("Blender Import Failed", exc)
+
+    def _create_cleaned_candidate_copy(self, rec: GenerationRecord) -> None:
+        if self.project is None:
+            return
+        raw = Path(rec.raw_mesh_path)
+        if not raw.exists():
+            QMessageBox.warning(self, "Missing Mesh", f"Raw mesh not found:\n{raw}")
+            return
+        dest = self.project.source_meshes_dir / f"{raw.stem}_clean.glb"
+        try:
+            report = create_optional_cleaned_copy(raw, dest)
+            rec.working_mesh_path = str(dest)
+            rec.validation_json = report.model_dump_json()
+            self.project.record_generation(rec)
+            self.viewport_panel.viewport.load_model(dest, frame_camera=True)
+            self._refresh_project_tables()
+            QMessageBox.information(
+                self,
+                "Cleaned Working Copy Created",
+                f"Original raw mesh preserved untouched:\n{raw.name}\n\n"
+                f"Working copy saved:\n{dest.name}\n"
+                f"Vertices: {report.vertex_count:,}  |  Triangles: {report.triangle_count:,}\n"
+                f"Components: {report.disconnected_components}  |  Degenerate: {report.degenerate_face_count}",
+            )
+        except Exception as exc:
+            self._show_error("Cleanup Copy Failed", exc)
+
     # --- Live Interruption Controls ---
     def pause_job(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -740,17 +942,29 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Resumed job execution.", 4000)
 
     def stop_job(self) -> None:
+        if self._gen_worker and self._gen_worker.isRunning():
+            self._gen_worker.cancel()
+            self.statusBar().showMessage("AI generation cancellation requested…", 4000)
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self.statusBar().showMessage("Stop requested — halting at next safe opportunity.", 4000)
 
     def emergency_stop(self) -> None:
+        if self._gen_worker and self._gen_worker.isRunning():
+            self._gen_worker.cancel()
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-        killed = self.bridge.emergency_stop()
+        killed_bl = self.bridge.emergency_stop()
+        killed_ai = self.ai_backend.emergency_stop()
         self._update_blender_ui_state()
+        self.right_panel.generation_panel.set_running(False)
+        self.model_manager_page.refresh()
+        self.right_panel.generation_panel.refresh_models()
         self.control_bar.set_job_state("cancelled")
-        msg = f"Emergency Stop terminated {killed} Forge3D-owned Blender process(es). Last checkpoint preserved."
+        msg = (
+            f"Emergency Stop terminated {killed_bl} owned Blender process(es) and "
+            f"{killed_ai} owned AI worker process(es). Last checkpoint preserved."
+        )
         logger.warning(msg)
         self.statusBar().showMessage(msg, 6000)
 
@@ -840,9 +1054,13 @@ class MainWindow(QMainWindow):
 
     def _on_settings_saved(self, new_settings: AppSettings) -> None:
         self.settings = new_settings
+        self.ai_backend.worker_python = new_settings.resolve_ai_worker_python()
         self.bottom_panel.set_vram_budget(new_settings.gpu_vram_budget_mb)
         self.library_page.settings = new_settings
         self.model_manager_page.settings = new_settings
+        self.model_manager_page.refresh()
+        self.right_panel.generation_panel.settings = new_settings
+        self.right_panel.generation_panel.refresh_models()
         self.blender_page.settings = new_settings
 
     def _restore_layout(self) -> None:
@@ -861,7 +1079,7 @@ class MainWindow(QMainWindow):
         self.left_panel.setVisible(True)
         self.right_panel.setVisible(True)
         self.bottom_panel.setVisible(True)
-        self.h_splitter.setSizes([330, 740, 340])
+        self.h_splitter.setSizes([280, 760, 360])
         self.v_splitter.setSizes([600, 195])
 
     def _show_error(self, title: str, exc: Exception) -> None:
@@ -876,6 +1094,10 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        if self._gen_worker and self._gen_worker.isRunning():
+            self._gen_worker.cancel()
+            self._gen_worker.wait(4000)
+
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(3000)
@@ -883,6 +1105,8 @@ class MainWindow(QMainWindow):
         if self._hw_monitor is not None:
             self._hw_monitor.stop()
             self._hw_monitor.wait(2000)
+
+        self.ai_backend.shutdown()
 
         if self.bridge.is_connected:
             self.bridge.disconnect(graceful=True)

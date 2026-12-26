@@ -1,0 +1,22 @@
+# Isolated AI inference worker dependencies for D:\Forge3D\.venv-ai
+# PyTorch and torchvision are installed separately from the CUDA 12.6 wheel index
+# inside scripts/setup_ai_venv.ps1.
+# hy3dgen (Tencent-Hunyuan/Hunyuan3D-2) is installed with --no-deps to avoid
+# web-demo bloat (gradio, fastapi, uvicorn) and custom texture rasterizer builds.
+
+diffusers>=0.32
+transformers>=4.48.0
+accelerate>=1.0
+einops>=0.8
+omegaconf>=2.3
+safetensors>=0.4.5
+huggingface_hub>=0.26
+scikit-image>=0.24
+scipy>=1.14
+trimesh>=4.4
+opencv-python>=4.10
+Pillow>=10.4
+PyYAML>=6.0
+tqdm>=4.66
+pymeshlab>=2023.12
+psutil>=6.0

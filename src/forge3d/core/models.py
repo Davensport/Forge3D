@@ -214,3 +214,58 @@ class BlenderInstallation(BaseModel):
     version: str
     source: str
     extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class GenerationJobState(str, Enum):
+    """Exact Phase 2 local AI generation lifecycle states."""
+
+    QUEUED = "queued"
+    PREPARING_REFERENCES = "preparing_references"
+    VALIDATING_ENVIRONMENT = "validating_environment"
+    LOADING_MODEL = "loading_model"
+    RUNNING_INFERENCE = "running_inference"
+    EXTRACTING_GEOMETRY = "extracting_geometry"
+    VALIDATING_MESH = "validating_mesh"
+    IMPORTING_FORGE3D = "importing_forge3d"
+    IMPORTING_BLENDER = "importing_blender"
+    SAVING_CHECKPOINT = "saving_checkpoint"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+
+
+class GenerationQualityPreset(str, Enum):
+    DRAFT = "draft"
+    BALANCED = "balanced"
+    HIGH = "high"
+    CUSTOM = "custom"
+
+
+class BackgroundIsolationMode(str, Enum):
+    AUTO = "auto"
+    PRESERVE_ALPHA = "preserve_alpha"
+    GRABCUT = "grabcut"
+
+
+class GenerationRecord(BaseModel):
+    """Persisted record for a single AI-generated geometry candidate."""
+
+    id: str = Field(default_factory=lambda: new_id("gen"))
+    job_id: str = ""
+    backend_id: str = "hy3dgen_local"
+    model_id: str = ""
+    model_version: str = ""
+    seed: int = 42
+    candidate_index: int = 0
+    views_used_json: str = "[]"
+    params_json: str = "{}"
+    raw_mesh_path: str = ""
+    working_mesh_path: str = ""
+    metadata_json_path: str = ""
+    duration_seconds: float = 0.0
+    load_seconds: float = 0.0
+    peak_vram_mb: float = 0.0
+    vertex_count: int = 0
+    triangle_count: int = 0
+    validation_json: str = "{}"
+    created_at: str = Field(default_factory=utc_now_iso)

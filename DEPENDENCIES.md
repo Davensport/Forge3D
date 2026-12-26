@@ -45,16 +45,30 @@ Verified directly against the installed `blender.exe`:
 - `Material.use_nodes = True`: Triggers `DeprecationWarning` (scheduled for removal in Blender 6.0). Forge3D guards with `if not getattr(mat, "node_tree", None): mat.use_nodes = True`.
 - `Principled BSDF` sockets verified: `'Base Color'`, `'Metallic'`, `'Roughness'`, `'IOR'`, `'Alpha'`, `'Transmission Weight'`, `'Coat Weight'`, `'Specular IOR Level'`, `'Emission Color'`, `'Emission Strength'`.
 
-## 4. Phase 2 Local AI Model Research (Not Yet Installed)
+## 4. Phase 2 Isolated AI Worker Environment (`d:\Forge3D\.venv-ai`)
 
-> None of the packages or weights below are installed or downloaded in Phase 1. They will live in an isolated AI inference environment (or optional ComfyUI / WSL2 backend) in Phase 2 after explicit user confirmation.
+Verified installed on this host (Python 3.13.3, **4.83 GiB** disk usage; desktop `.venv` remains **0.89 GiB** untouched):
+
+| Package | Installed Version | Purpose |
+| --- | --- | --- |
+| `torch` / `torchvision` | `2.14.1+cu126` / `0.29.1+cu126` | CUDA 12.6 GPU inference (verified `CUDA=True` on RTX 4070 Ti SUPER) |
+| `hy3dgen` | `2.0.2` (`--no-deps` from `Tencent-Hunyuan/Hunyuan3D-2`) | `Hunyuan3DDiTFlowMatchingPipeline`, `ShapeVAE`, `DinoImageEncoderMV`, `MCSurfaceExtractor` |
+| `diffusers` / `transformers` / `accelerate` | `0.43.0` / `5.27.1` / `1.16.0` | Flow-matching scheduler, DINOv2 encoder, CPU offload hooks |
+| `safetensors` / `huggingface_hub` | `0.8.0` / `2.8.0` | Safe weight loading (`from_single_file`, `HF_HUB_OFFLINE=1`) |
+| `scikit-image` / `scipy` | `0.26.0` / `1.18.1` | Marching-cubes surface extraction (`mc_algo='mc'`) |
+| `einops` / `omegaconf` / `PyYAML` / `tqdm` | `0.8.2` / `2.4.0` / `6.0.5` / `4.70.2` | Model config & tensor ops |
+| `trimesh` / `pymeshlab` / `opencv-python` / `Pillow` | `5.2.6` / `2025.7.post1` / `5.1.0.95` / `13.0.0` | Mesh export & reference loading |
+
+> **Model weights are NOT yet downloaded.** See [MODEL_SETUP.md](MODEL_SETUP.md) for exact `tencent/Hunyuan3D-2mv` file manifests (`4.59 GiB`), SHA-256 checksums, and license details.
+
+## 5. Additional Researched Local AI Candidates (Catalog Only)
 
 | Candidate | Repository | Views | Est. VRAM | License | Windows Notes |
 | --- | --- | --- | --- | --- | --- |
-| **Hunyuan3D-2 (Shape DiT)** | `Tencent-Hunyuan/Hunyuan3D-2` | Single | ~6–10 GB | Tencent Hunyuan 3D Community License *(note regional terms)* | Supported on Windows; easiest via `ComfyUI-Hunyuan3DWrapper` or isolated venv |
-| **Hunyuan3D-2mv (Shape)** | `Tencent-Hunyuan/Hunyuan3D-2` | Multi-view | ~6–10 GB | Tencent Hunyuan 3D Community License *(note regional terms)* | Primary multiview geometry candidate; requires transparent PNG inputs |
-| **Hunyuan3D-Paint (Texture)** | `Tencent-Hunyuan/Hunyuan3D-2` | Multi-view | ~12–16 GB | Tencent Hunyuan 3D Community License | Run split-stage (unload shape first) to stay inside 16 GB VRAM; custom rasterizer needs MSVC/CUDA toolchain |
-| **TRELLIS (v1)** | `microsoft/TRELLIS` | Single | ~16 GB | MIT *(note `nvdiffrast` dependency terms)* | Fits 16 GB sweet spot; newer TRELLIS.2 targets 24 GB+. C++ / CUDA extensions are smoother in WSL2 |
-| **TripoSG** | `VAST-AI-Research/TripoSG` | Single | ~8–16 GB | MIT | Lightweight 1.5B rectified-flow mesh generator; fast fallback option |
-| **Step1X-3D** | `stepfun-ai/Step1X-3D` | Single | ~16 GB | Apache 2.0 | 1.3B geometry DiT + SDXL texture module; permissive commercial license |
-| **ComfyUI Local Backend** | `comfyanonymous/ComfyUI` | Configurable | Backend-dependent | GPL-3.0 | Optional local inference host (Windows Portable) for rapid wrapper updates |
+| **Hunyuan3D-2mv (Shape)** *(Primary)* | `Tencent-Hunyuan/Hunyuan3D-2` | 1–4 views | ~6–10 GB | Tencent Hunyuan 3D Community License *(note regional terms)* | Ready in `.venv-ai`; awaiting weight download approval |
+| **Hunyuan3D-2mv Turbo** *(Optional)* | `Tencent-Hunyuan/Hunyuan3D-2` | 1–4 views | ~6–10 GB | Tencent Hunyuan 3D Community License | Guidance-distilled fast variant; optional |
+| **Hunyuan3D-Paint (Texture)** | `Tencent-Hunyuan/Hunyuan3D-2` | Multi-view | ~12–16 GB | Tencent Hunyuan 3D Community License | Deferred to Phase 5; custom rasterizer needs MSVC + CUDA |
+| **TRELLIS (v1)** | `microsoft/TRELLIS` | Single | ~16 GB | MIT *(note `nvdiffrast` terms)* | Future adapter; WSL2 preferred |
+| **TripoSG** | `VAST-AI-Research/TripoSG` | Single | ~8–16 GB | MIT | Future commercial-friendly adapter |
+| **Step1X-3D** | `stepfun-ai/Step1X-3D` | Single | ~16 GB | Apache 2.0 | Future commercial-friendly adapter |
+| **ComfyUI Local Backend** | `comfyanonymous/ComfyUI` | Configurable | Backend-dependent | GPL-3.0 | Option B alternative (not selected for Phase 2) |

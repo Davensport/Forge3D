@@ -21,12 +21,14 @@ from PySide6.QtWidgets import (
 )
 
 from forge3d.blender.bridge import POTION_STEP_NAMES
+from forge3d.config.settings import AppSettings
 from forge3d.core.models import MeshStats
 from forge3d.project.manager import ProjectManager
+from forge3d.ui.widgets.generation_panel import GenerationPanel
 
 
 class RightPanel(QFrame):
-    """Right dock with Blender progressive operations, mesh quality metrics, and agent notes."""
+    """Right dock with AI Generate, Blender operations, mesh quality metrics, and agent notes."""
 
     launch_live_clicked = Signal()
     launch_bg_clicked = Signal()
@@ -36,19 +38,22 @@ class RightPanel(QFrame):
     inspect_blender_clicked = Signal()
     instructions_saved = Signal(str)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, settings: AppSettings | None = None, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("panel")
-        self.setMinimumWidth(270)
+        self.setMinimumWidth(285)
         self._project: ProjectManager | None = None
+        self.settings = settings or AppSettings()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
-        tabs = QTabWidget()
-        tabs.addTab(self._build_workflow_tab(), "Operations")
-        tabs.addTab(self._build_inspection_tab(), "Inspection")
-        tabs.addTab(self._build_assistant_tab(), "Assistant")
-        root.addWidget(tabs)
+        self.tabs = QTabWidget()
+        self.generation_panel = GenerationPanel(self.settings)
+        self.tabs.addTab(self.generation_panel, "Generate")
+        self.tabs.addTab(self._build_workflow_tab(), "Blender")
+        self.tabs.addTab(self._build_inspection_tab(), "Inspect")
+        self.tabs.addTab(self._build_assistant_tab(), "Agent")
+        root.addWidget(self.tabs)
 
     def _build_workflow_tab(self) -> QWidget:
         scroll = QScrollArea()
@@ -206,6 +211,7 @@ class RightPanel(QFrame):
 
     def set_project(self, project: ProjectManager | None) -> None:
         self._project = project
+        self.generation_panel.set_project(project)
         if project is not None:
             self.instructions_edit.setPlainText(project.metadata.agent_instructions)
         else:

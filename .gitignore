@@ -1,6 +1,8 @@
 # Python
 .venv/
+.venv-ai/
 venv/
+venv-ai/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -11,6 +13,11 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Archives & partial downloads
+*.part
+*.tar.gz
+*.zip
 
 # Forge3D runtime & logs
 logs/

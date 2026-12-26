@@ -24,6 +24,18 @@ class PathParam(BaseModel):
     path: str = Field(min_length=1)
 
 
+class ImportGeneratedAssetParams(BaseModel):
+    path: str = Field(min_length=1)
+    collection_name: str = "Forge3D_Generated"
+    assign_clay_material: bool = True
+    location_offset: list[float] | None = None
+
+
+class RenderOrthoRefsParams(BaseModel):
+    output_dir: str = Field(min_length=1)
+    resolution: int = Field(default=1024, ge=256, le=2048)
+
+
 class ExportMeshParams(BaseModel):
     path: str = Field(min_length=1)
     apply_modifiers: bool = True
@@ -171,6 +183,24 @@ def build_default_tool_registry() -> ToolRegistry:
             category=ToolCategory.PROJECT,
             description="Import a GLB, glTF, OBJ, or STL mesh into Blender.",
             params_model=PathParam,
+        ),
+        ToolDefinition(
+            name="import_generated_asset",
+            category=ToolCategory.PROJECT,
+            description="Import an AI-generated mesh into a named collection without erasing user geometry.",
+            params_model=ImportGeneratedAssetParams,
+        ),
+        ToolDefinition(
+            name="create_asymmetric_test_asset",
+            category=ToolCategory.GEOMETRY,
+            description="Create the asymmetric procedural test totem for multiview orientation verification.",
+            params_model=EmptyParams,
+        ),
+        ToolDefinition(
+            name="render_orthographic_references",
+            category=ToolCategory.INSPECTION,
+            description="Render transparent RGBA orthographic front/back/left/right PNG reference images.",
+            params_model=RenderOrthoRefsParams,
         ),
         ToolDefinition(
             name="export_glb",

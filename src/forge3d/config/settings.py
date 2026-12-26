@@ -53,6 +53,11 @@ class AppSettings(BaseModel):
     default_export_dir: str = Field(default=r"H:\Blender Assets")
     models_dir: str = Field(default=r"H:\Forge3D\Models")
     blender_executable: str = Field(default="")
+    ai_worker_python: str = Field(default="")
+    default_generation_backend: str = Field(default="hy3dgen_local")
+    default_generation_model: str = Field(default="hunyuan3d-2mv")
+    auto_unload_ai_model: bool = Field(default=False)
+    low_vram_cpu_offload: bool = Field(default=False)
     checkpoint_retention_count: int = Field(default=20, ge=2, le=200)
     preferred_blender_mode: Literal["live", "background"] = Field(default="background")
     gpu_vram_budget_mb: int = Field(default=14500, ge=2048, le=131072)
@@ -60,6 +65,13 @@ class AppSettings(BaseModel):
     window_geometry_b64: str = Field(default="")
     window_state_b64: str = Field(default="")
     recent_projects: list[str] = Field(default_factory=list)
+
+    def resolve_ai_worker_python(self) -> Path:
+        """Return configured AI worker python executable or default <repo>/.venv-ai/Scripts/python.exe."""
+        if self.ai_worker_python.strip():
+            return Path(self.ai_worker_python.strip())
+        repo_root = Path(__file__).resolve().parents[3]
+        return repo_root / ".venv-ai" / "Scripts" / "python.exe"
 
     def add_recent_project(self, project_dir: str, limit: int = 12) -> None:
         norm = str(Path(project_dir).resolve())

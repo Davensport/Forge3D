@@ -18,6 +18,9 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_blender_integration.py` | `blender` | Real headless Blender 5.2 IPC launch, auth token rejection, 8-step Medieval Potion Bottle build, checkpoint save/restore rollback, GLB & BLEND export, `trimesh` verification, clean PID shutdown |
 | `tests/test_ui_smoke.py` | `ui` | Offscreen PySide6 `MainWindow` launch, navigation pages, temp project creation, reference slot addition, clean shutdown |
 | `tests/test_gl_desktop_validation.py` | `ui` + unit | Dark palette luminance check, regression check banning legacy `glBegin`/`glEnd`, and visible real-GPU OpenGL 3.3 Core desktop validation (grid, resize, orbit/pan/zoom, shading, presets, live Blender 5.2 Medieval Potion Bottle, reference overlay, Ghost & Split comparison) |
+| `tests/test_phase2_model_manager.py` | unit | Model catalog completeness, download plan, local HTTP Range cancel/resume (`.part` preservation), SHA-256 & safetensors header verification, safe removal |
+| `tests/test_phase2_generation.py` | unit + AI worker | Aspect-preserving 512×512 preprocessing, all 5 multiview routing combinations, zero-dependency Union-Find mesh validator & non-destructive cleanup, 13-stage job runner lifecycle/cancel/OOM/invalid mesh rejection, real `.venv-ai` worker auth/missing-model/crash-recovery |
+| `tests/test_phase2_blender_assets.py` | `blender` | Real headless Blender 5.2 asymmetric test totem creation, 4-view orthographic RGBA rendering (`front`/`back`/`left`/`right` distinction), and non-destructive `import_generated_asset` into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay` |
 
 ### Selective Runs
 

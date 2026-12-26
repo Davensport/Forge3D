@@ -9,6 +9,7 @@ from pathlib import Path
 from forge3d.core.models import (
     CheckpointRecord,
     ExportRecord,
+    GenerationRecord,
     JobRecord,
     OperationRecord,
     utc_now_iso,
@@ -62,9 +63,32 @@ CREATE TABLE IF NOT EXISTS exports (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS generations (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL DEFAULT '',
+    backend_id TEXT NOT NULL DEFAULT 'hy3dgen_local',
+    model_id TEXT NOT NULL DEFAULT '',
+    model_version TEXT NOT NULL DEFAULT '',
+    seed INTEGER NOT NULL DEFAULT 42,
+    candidate_index INTEGER NOT NULL DEFAULT 0,
+    views_used_json TEXT NOT NULL DEFAULT '[]',
+    params_json TEXT NOT NULL DEFAULT '{}',
+    raw_mesh_path TEXT NOT NULL DEFAULT '',
+    working_mesh_path TEXT NOT NULL DEFAULT '',
+    metadata_json_path TEXT NOT NULL DEFAULT '',
+    duration_seconds REAL NOT NULL DEFAULT 0.0,
+    load_seconds REAL NOT NULL DEFAULT 0.0,
+    peak_vram_mb REAL NOT NULL DEFAULT 0.0,
+    vertex_count INTEGER NOT NULL DEFAULT 0,
+    triangle_count INTEGER NOT NULL DEFAULT 0,
+    validation_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ops_created ON operations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chk_created ON checkpoints(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gen_created ON generations(created_at DESC);
 """
 
 
@@ -223,3 +247,49 @@ class ProjectDatabase:
                 "SELECT * FROM exports ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
         return [ExportRecord(**dict(r)) for r in rows]
+
+    # --- AI Generations ---
+    def add_generation(self, gen: GenerationRecord) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO generations (
+                    id, job_id, backend_id, model_id, model_version, seed, candidate_index,
+                    views_used_json, params_json, raw_mesh_path, working_mesh_path,
+                    metadata_json_path, duration_seconds, load_seconds, peak_vram_mb,
+                    vertex_count, triangle_count, validation_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    working_mesh_path=excluded.working_mesh_path,
+                    validation_json=excluded.validation_json
+                """,
+                (
+                    gen.id,
+                    gen.job_id,
+                    gen.backend_id,
+                    gen.model_id,
+                    gen.model_version,
+                    gen.seed,
+                    gen.candidate_index,
+                    gen.views_used_json,
+                    gen.params_json,
+                    gen.raw_mesh_path,
+                    gen.working_mesh_path,
+                    gen.metadata_json_path,
+                    gen.duration_seconds,
+                    gen.load_seconds,
+                    gen.peak_vram_mb,
+                    gen.vertex_count,
+                    gen.triangle_count,
+                    gen.validation_json,
+                    gen.created_at,
+                ),
+            )
+            self._conn.commit()
+
+    def list_generations(self, limit: int = 100) -> list[GenerationRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM generations ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [GenerationRecord(**dict(r)) for r in rows]

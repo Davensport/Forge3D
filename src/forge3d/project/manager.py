@@ -13,6 +13,7 @@ from forge3d.core.models import (
     AssetCategory,
     CheckpointRecord,
     ExportRecord,
+    GenerationRecord,
     JobRecord,
     OperationRecord,
     ProcessingMode,
@@ -29,6 +30,7 @@ PROJECT_SUBDIRS = (
     "blender",
     "checkpoints",
     "meshes/source",
+    "meshes/generated_raw",
     "meshes/optimized",
     "renders",
     "exports",
@@ -67,6 +69,10 @@ class ProjectManager:
     @property
     def source_meshes_dir(self) -> Path:
         return self.root_dir / "meshes" / "source"
+
+    @property
+    def generated_raw_meshes_dir(self) -> Path:
+        return self.root_dir / "meshes" / "generated_raw"
 
     @property
     def optimized_meshes_dir(self) -> Path:
@@ -176,7 +182,13 @@ class ProjectManager:
         """Return project-owned mesh, blend, and export files."""
         exts = {".glb", ".gltf", ".obj", ".stl", ".fbx", ".blend"}
         found: list[Path] = []
-        for folder in (self.source_meshes_dir, self.optimized_meshes_dir, self.blender_dir, self.exports_dir):
+        for folder in (
+            self.source_meshes_dir,
+            self.generated_raw_meshes_dir,
+            self.optimized_meshes_dir,
+            self.blender_dir,
+            self.exports_dir,
+        ):
             if not folder.exists():
                 continue
             for p in sorted(folder.iterdir()):
@@ -215,3 +227,6 @@ class ProjectManager:
 
     def record_export(self, exp: ExportRecord) -> None:
         self.db.add_export(exp)
+
+    def record_generation(self, gen: GenerationRecord) -> None:
+        self.db.add_generation(gen)

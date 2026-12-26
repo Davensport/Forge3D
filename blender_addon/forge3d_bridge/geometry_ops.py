@@ -345,6 +345,69 @@ def import_model(path: str) -> dict[str, Any]:
     return {"imported_path": str(src), "stats": inspect_scene_mesh_stats()}
 
 
+def import_generated_asset(
+    path: str,
+    collection_name: str = "Forge3D_Generated",
+    assign_clay_material: bool = True,
+    location_offset: list[float] | None = None,
+) -> dict[str, Any]:
+    """Non-destructively import an AI-generated mesh into a named collection without deleting user geometry."""
+    src = Path(path).resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Generated model file not found: {src}")
+
+    ensure_object_mode()
+    before_objs = set(bpy.data.objects)
+    ext = src.suffix.lower()
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=str(src))
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=str(src))
+    elif ext == ".stl":
+        bpy.ops.wm.stl_import(filepath=str(src))
+    else:
+        raise ValueError(f"Unsupported generated model format: {ext}")
+
+    new_objs = [obj for obj in bpy.data.objects if obj not in before_objs]
+    col = bpy.data.collections.get(collection_name)
+    if col is None:
+        col = bpy.data.collections.new(collection_name)
+        bpy.context.scene.collection.children.link(col)
+
+    clay_mat = None
+    if assign_clay_material:
+        clay_mat = get_or_create_pbr_material(
+            "Mat_Forge3D_StudioClay",
+            base_color=(0.64, 0.65, 0.67, 1.0),
+            metallic=0.0,
+            roughness=0.52,
+            alpha=1.0,
+        )
+
+    offset = Vector(location_offset) if (location_offset and len(location_offset) == 3) else None
+    imported_names: list[str] = []
+    for obj in new_objs:
+        # Move into target collection without touching pre-existing user objects
+        for existing_col in list(obj.users_collection):
+            existing_col.objects.unlink(obj)
+        col.objects.link(obj)
+        if offset is not None and obj.parent is None:
+            obj.location = obj.location + offset
+        if obj.type == "MESH":
+            set_smooth_shading(obj)
+            if clay_mat is not None and len(obj.data.materials) == 0:
+                obj.data.materials.append(clay_mat)
+        imported_names.append(obj.name)
+
+    return {
+        "imported_path": str(src),
+        "collection": collection_name,
+        "imported_objects": imported_names,
+        "preserved_existing_count": len(before_objs),
+        "stats": inspect_scene_mesh_stats(),
+    }
+
+
 def create_primitive(kind: str, name: str = "ForgePrimitive", size: float = 1.0, location: list[float] | None = None) -> dict[str, Any]:
     loc = tuple(location or [0.0, 0.0, 0.0])
     ensure_object_mode()

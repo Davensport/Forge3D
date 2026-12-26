@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import geometry_ops, potion_bottle
+from . import asymmetric_test_asset, geometry_ops, potion_bottle
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -44,6 +44,17 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "get_scene_info": _handle_get_scene_info,
     "reset_scene": lambda p: geometry_ops.reset_scene(),
     "import_model": lambda p: geometry_ops.import_model(p["path"]),
+    "import_generated_asset": lambda p: geometry_ops.import_generated_asset(
+        p["path"],
+        p.get("collection_name", "Forge3D_Generated"),
+        bool(p.get("assign_clay_material", True)),
+        p.get("location_offset"),
+    ),
+    "create_asymmetric_test_asset": lambda p: asymmetric_test_asset.create_asymmetric_test_asset(),
+    "render_orthographic_references": lambda p: asymmetric_test_asset.render_orthographic_references(
+        p["output_dir"],
+        int(p.get("resolution", 1024)),
+    ),
     "export_glb": lambda p: geometry_ops.export_glb(p["path"], p.get("apply_modifiers", True)),
     "export_blend": lambda p: geometry_ops.export_blend(p["path"]),
     "export_obj": lambda p: geometry_ops.export_obj(p["path"], p.get("apply_modifiers", True)),

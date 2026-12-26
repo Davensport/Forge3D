@@ -12,14 +12,13 @@
 - [x] Pause / Resume / Stop / PID-scoped Emergency Stop / Checkpoint save & restore
 - [x] Hardware/VRAM monitor, diagnostics, Windows launch scripts, automated tests
 
-## Phase 2 — Local Image-to-3D Generation
-- Isolated AI worker process & sequential VRAM manager for RTX 4070 Ti SUPER (16 GB)
-- Adapter interface for interchangeable local backends:
-  - Priority: **Hunyuan3D-2mv** (multiview geometry) & **Hunyuan3D-2**
-  - Alternatives: **TripoSG** (fast single-view, MIT), **Step1X-3D** (Apache 2.0), **TRELLIS v1** (MIT)
-  - Optional **ComfyUI** local HTTP/WebSocket backend adapter
-- Model Manager install/verify/remove flows with explicit download-size confirmation
-- Seed management, multiple candidate generation, cancellation & OOM recovery
+## Phase 2 — Local Image-to-3D Generation *(Implementation Complete — Awaiting Weight Download Approval for Live Benchmarks)*
+- [x] Isolated AI worker environment (`D:\Forge3D\.venv-ai`, PyTorch `2.14.1+cu126`, `hy3dgen v2.0.2` `--no-deps`)
+- [x] Backend adapter abstraction (`GenerationBackendAdapter`) + `Hunyuan3DLocalBackend` over authenticated localhost IPC
+- [x] Functioning Model Manager (exact HF manifests, pre-download confirmation, resumable HTTP Range download, SHA-256 + safetensors header verification, Load/Unload/Remove)
+- [x] Multiview reference preprocessing & preview (aspect-preserving 512×512 cutouts, verified anatomical Left/Right alignment, explicit retained view reporting)
+- [x] 13-state generation job runner, sequential VRAM candidate generation, cancellation, CUDA OOM handling, non-destructive validation, Blender `Forge3D_Generated` import
+- [ ] Download `tencent/Hunyuan3D-2mv` weights (`4.59 GiB`, pending user confirmation) & run genuine single-view/multiview benchmarks on asymmetric test asset
 
 ## Phase 3 — Vision, Standardized Rendering & Geometry Inspection
 - Standardized multi-angle Blender Cycles/EEVEE render suite (orthographic & 3/4)

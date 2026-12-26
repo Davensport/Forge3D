@@ -4,18 +4,16 @@
 
 It is designed for serious, artist-directed and autonomous 3D asset creation without mandatory cloud services, paid APIs, external accounts, or uploading user assets to third parties.
 
-## Current Milestone: Phase 1 (Foundation & Blender Integration)
+## Current Milestone: Phase 2 (Local AI Image-to-3D Generation — Ready for Weight Download)
 
-Phase 1 delivers the native Windows desktop foundation:
+Forge3D combines the Phase 1 / 1.1 native Windows desktop foundation (PySide6, OpenGL 3.3 Core viewport, 9-slot references, Blender 5.2 Live/Background bridge, progressive 8-step potion bottle demo) with the Phase 2 local AI generation stack:
 
-- **PySide6 Desktop Studio**: Dark charcoal workspace with resizable/collapsible panels, persistent layout, high-DPI scaling, and clean creative-software ergonomics.
-- **Interactive 3D Viewport**: Genuine OpenGL viewport supporting orbit/pan/zoom, Solid / Material Preview / Wireframe shading, orthographic & perspective views, Before/After checkpoint comparison, and Reference Image overlay.
-- **Multi-Image Reference System**: 9 clearly labeled slots (Front, Back, Left, Right, Top, Bottom, 3/4 Front, 3/4 Rear, Detail), anatomical Left/Right convention, drag-and-drop & clipboard paste, non-destructive OpenCV processing (crop, rotate, mirror, background removal, scale normalization), proportion consistency warnings, and transparent backend view routing.
-- **Blender 5.2 LTS Integration**: Custom `forge3d_bridge` add-on communicating over authenticated localhost-only TCP IPC (`127.0.0.1`, ephemeral port, 256-bit token, strict tool allowlist). Supports both **Live GUI** and **Background Headless** execution, mode switching via synchronized checkpoint/relaunch, and PID-scoped Emergency Stop.
-- **Progressive Medieval Potion Bottle Demo**: Real 8-step `bmesh` modeling pipeline (curved glass flask, fluting & foot rim, elixir liquid, forged brass neck rings & rivets, shoulder clasps, carved cork stopper, crimson wax seal, and 5 Principled BSDF materials) used to exercise live updates, pause/resume/cancel, checkpoint restoration, and GLB/BLEND export.
-- **Project Management & Diagnostics**: Atomic saves with `.bak` crash recovery, SQLite job/operation/checkpoint history, safe non-overwriting exports, hardware/VRAM monitoring, and readable diagnostics.
+- **Isolated AI Worker (`D:\Forge3D\.venv-ai`)**: Direct `hy3dgen v2.0.2` (`Tencent-Hunyuan/Hunyuan3D-2`) on PyTorch `2.14.1+cu126` with CUDA enabled on RTX 4070 Ti SUPER — completely separate from the desktop UI and Blender.
+- **Functioning Model Manager**: Confirmation-gated resumable downloads, SHA-256 & safetensors header verification, disk-space checks, Load/Unload VRAM controls, and zero duplicate HuggingFace caches (`H:\Forge3D\Models`).
+- **Multiview Generation Panel**: Real `Hunyuan3D-2mv` parameters (1–4 views, Draft/Balanced/High/Custom presets, seed/randomize, sequential candidates, low-VRAM CPU offload, auto-unload, processed AI input preview, 13-stage progress & peak VRAM telemetry).
+- **Non-Destructive Geometry & Blender Integration**: Raw AI meshes preserved untouched; optional cleaned working copy; non-destructive import into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay`.
 
-> **Honest Scope Note**: Phase 1 does **not** include local AI inference or an autonomous VLM agent. Future Phase 2+ features (local image-to-3D generation, AI vision inspection, autonomous refinement loops) are represented honestly in the UI as disabled/upcoming controls with no fabricated outputs.
+See [MODEL_SETUP.md](MODEL_SETUP.md) for local model installation, offline layout, and troubleshooting.
 
 ## Verified Target Hardware
 
