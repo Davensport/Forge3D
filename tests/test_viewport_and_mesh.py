@@ -15,6 +15,14 @@ def test_orbit_camera_controls_and_matrices() -> None:
     cam = OrbitCamera()
     cam.set_preset("front")
     assert cam.view_label == "Front"
+    assert cam.eye_position()[2] > 0
+    cam.set_preset("left")
+    assert cam.view_label == "Left"
+    assert cam.eye_position()[0] > 0
+    cam.set_preset("right")
+    assert cam.view_label == "Right"
+    assert cam.eye_position()[0] < 0
+    cam.set_preset("front")
     v_persp = cam.projection_matrix(16 / 9)
     assert v_persp.shape == (4, 4)
     assert np.isfinite(v_persp).all()

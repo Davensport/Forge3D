@@ -263,6 +263,8 @@ class GenerationRecord(BaseModel):
     working_mesh_path: str = ""
     metadata_json_path: str = ""
     duration_seconds: float = 0.0
+    inference_seconds: float = 0.0
+    mesh_extraction_seconds: float = 0.0
     load_seconds: float = 0.0
     peak_vram_mb: float = 0.0
     vertex_count: int = 0

@@ -121,6 +121,8 @@ class CandidateResult(BaseModel):
     raw_mesh_path: str
     metadata_json_path: str
     duration_seconds: float
+    inference_seconds: float = 0.0
+    mesh_extraction_seconds: float = 0.0
     load_seconds: float
     peak_vram_mb: float
     validation: GeometryValidationReport

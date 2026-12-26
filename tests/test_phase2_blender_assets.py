@@ -63,3 +63,50 @@ def test_asymmetric_test_asset_and_non_destructive_import(tmp_path: Path) -> Non
     finally:
         bridge.disconnect(graceful=True)
         assert bridge.owned_pid is None
+
+
+def test_ipc_client_reconnects_after_connection_drop() -> None:
+    """Ensure BlenderIPCClient transparently reconnects once when an idle server socket closes."""
+    import socket
+    import threading
+    from forge3d.blender.protocol import BlenderIPCClient, recv_frame, send_frame
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = int(srv.getsockname()[1])
+    seen = {"conns": 0}
+    stop = threading.Event()
+
+    def _serve() -> None:
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            seen["conns"] += 1
+            if seen["conns"] == 1:
+                # Simulate stale server-side idle drop on first request
+                conn.close()
+                continue
+            try:
+                req = recv_frame(conn)
+                send_frame(conn, {"id": req.get("id", ""), "ok": True, "result": {"reconnected": True}})
+            finally:
+                conn.close()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    client = BlenderIPCClient("127.0.0.1", port, token="tok", timeout=5.0)
+    try:
+        res = client.call("ping")
+        assert res["reconnected"] is True
+        assert seen["conns"] == 2
+    finally:
+        stop.set()
+        client.close()
+        srv.close()
+        t.join(timeout=2.0)

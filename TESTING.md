@@ -18,9 +18,9 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_blender_integration.py` | `blender` | Real headless Blender 5.2 IPC launch, auth token rejection, 8-step Medieval Potion Bottle build, checkpoint save/restore rollback, GLB & BLEND export, `trimesh` verification, clean PID shutdown |
 | `tests/test_ui_smoke.py` | `ui` | Offscreen PySide6 `MainWindow` launch, navigation pages, temp project creation, reference slot addition, clean shutdown |
 | `tests/test_gl_desktop_validation.py` | `ui` + unit | Dark palette luminance check, regression check banning legacy `glBegin`/`glEnd`, and visible real-GPU OpenGL 3.3 Core desktop validation (grid, resize, orbit/pan/zoom, shading, presets, live Blender 5.2 Medieval Potion Bottle, reference overlay, Ghost & Split comparison) |
-| `tests/test_phase2_model_manager.py` | unit | Model catalog completeness, download plan, local HTTP Range cancel/resume (`.part` preservation), SHA-256 & safetensors header verification, safe removal |
+| `tests/test_phase2_model_manager.py` | unit + installed | Model catalog completeness, download plan, local HTTP Range cancel/resume (`.part` preservation), SHA-256 & safetensors header verification, safe removal, plus real installed-model manifest & strict offline socket guard check (skips cleanly if weights absent) |
 | `tests/test_phase2_generation.py` | unit + AI worker | Aspect-preserving 512×512 preprocessing, all 5 multiview routing combinations, zero-dependency Union-Find mesh validator & non-destructive cleanup, 13-stage job runner lifecycle/cancel/OOM/invalid mesh rejection, real `.venv-ai` worker auth/missing-model/crash-recovery |
-| `tests/test_phase2_blender_assets.py` | `blender` | Real headless Blender 5.2 asymmetric test totem creation, 4-view orthographic RGBA rendering (`front`/`back`/`left`/`right` distinction), and non-destructive `import_generated_asset` into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay` |
+| `tests/test_phase2_blender_assets.py` | `blender` + unit | Real headless Blender 5.2 asymmetric test totem creation, 4-view orthographic RGBA rendering (`front`/`back`/`left`/`right` distinction), non-destructive `import_generated_asset` into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay`, and `BlenderIPCClient` stale-socket reconnect regression test |
 
 ### Selective Runs
 
@@ -40,7 +40,29 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 .\.venv\Scripts\python.exe -m pytest -v tests/test_gl_desktop_validation.py
 ```
 
-## 2. Manual Phase 1 Verification Checklist
+## 3. Verified Phase 2 Live GPU Benchmarks (RTX 4070 Ti SUPER, 16 GB VRAM)
+
+Executed offline (`FORGE3D_STRICT_OFFLINE=1`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `HF_DATASETS_OFFLINE=1`) using `scripts/run_phase2_benchmarks.py` and rendered with `scripts/render_phase2_comparison.py`. All outputs are saved in `H:\Forge3D\Projects\Phase2_Asymmetric_Benchmark`.
+
+| Benchmark (`seed=42`) | Views | Steps / Octree | Load (s) | Infer (s) | Mesh MC (s) | Total Gen (s) | Peak VRAM (MiB) | Verts | Tris | Non-Manifold | Degen Tris | Components | Watertight |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Original Test Object | — | Procedural | — | — | — | — | — | 482 | 940 | 0 | 0 | 6 | — |
+| 1. Single-Image Balanced | 1 (`front`) | 30 / 256³ | 22.09\* | 13.41 | 13.21 | 26.62 | 5,310 | 126,498 | 252,988 | 0 | 29 | 2 | Yes |
+| 2. 4-View Balanced | 4 (`F/L/B/R`) | 30 / 256³ | 22.75\* | 33.87 | 13.46 | 47.33 | 5,687 | 157,140 | 314,276 | 0 | 26 | 2 | Yes |
+| 3. 4-View High | 4 (`F/L/B/R`) | 50 / 380³ | 22.03\* | 59.51 | 45.25 | 104.75 | 5,820 | 348,860 | 697,720 | 4 | 99 | 2 | No |
+
+*\*OS page-cached reload time after unloading from VRAM; initial cold-from-disk load in the live probe measured `52.44s` (`4,918.5 MiB` resident).*
+
+### Additional Live Verification Results
+- **Strict Offline Verification**: External socket connection to `huggingface.co:443` actively blocked by `worker_server.py`; `0` files written to empty temp `HF_HOME` and `TORCH_HOME`.
+- **Asymmetric Feature Orientation**: Front prow (`-Y`), rear dorsal fin (`+Y`), anatomical-left long cannon (`+X`), and anatomical-right low shield (`-X`) matched ground truth on both 4-view runs with zero rotation or mirroring. Single-image run matched front well but hallucinated a rear cone and round right-side cylinder due to occlusion.
+- **Mid-Inference Cancellation & Recovery**: Requested cancel at step `5/30` (`elapsed=5.60s`), cleanly stopped at next step boundary in `1.325s` (`error_code='CANCELLED'`, `0` DB records saved), then immediately completed a follow-up `Draft` (`seed=99`, `83,668v / 167,336t`, `21.78s`) on the same worker.
+- **Live Bugs Caught & Fixed**:
+  1. `transformers 5.27.1` renamed `Dinov2Model` attention/SwiGLU keys relative to `model.fp16.safetensors` — fixed via lossless `_remap_dinov2_v4_to_v5` in `worker_server.py`.
+  2. `blender_addon/forge3d_bridge/server.py` dropped idle sockets after `120s` (hit after `134s` during 4-View High generation) — fixed by ignoring `socket.timeout` on idle reads plus single `ConnectionError` reconnect retry in `src/forge3d/blender/protocol.py`.
+  3. Viewport `Left`/`Right` camera preset yaw signs swapped in `src/forge3d/viewport/camera.py` to match anatomical `+X` Left / `-X` Right.
+
+## 4. Manual Phase 1 Verification Checklist
 
 1. Launch via `launch_forge3d.bat` or `.\launch_forge3d.ps1`.
 2. Confirm dark studio layout, resizable/collapsible Left, Right, and Bottom panels, and clean typography.

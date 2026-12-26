@@ -89,19 +89,28 @@ class BlenderIPCClient:
             "params": params or {},
         }
         with self._lock:
-            if self._sock is None:
-                sock = socket.create_connection((self.host, self.port), timeout=timeout or self.timeout)
-                sock.settimeout(timeout or self.timeout)
-                self._sock = sock
-            elif timeout is not None:
-                self._sock.settimeout(timeout)
-
-            try:
-                send_frame(self._sock, req)
-                resp = recv_frame(self._sock)
-            except (OSError, ConnectionError) as exc:
-                self._close_locked()
-                raise BlenderIPCError(f"IPC communication error calling '{tool}': {exc}") from exc
+            eff_timeout = timeout if timeout is not None else self.timeout
+            resp: dict[str, Any] | None = None
+            for attempt in range(2):
+                if self._sock is None:
+                    sock = socket.create_connection((self.host, self.port), timeout=eff_timeout)
+                    sock.settimeout(eff_timeout)
+                    self._sock = sock
+                else:
+                    self._sock.settimeout(eff_timeout)
+                try:
+                    send_frame(self._sock, req)
+                    resp = recv_frame(self._sock)
+                    break
+                except ConnectionError as exc:
+                    self._close_locked()
+                    if attempt == 0 and token_override is None:
+                        continue
+                    raise BlenderIPCError(f"IPC communication error calling '{tool}': {exc}") from exc
+                except OSError as exc:
+                    self._close_locked()
+                    raise BlenderIPCError(f"IPC communication error calling '{tool}': {exc}") from exc
+            assert resp is not None
 
             if not resp.get("ok"):
                 err = resp.get("error") or "Unknown Blender bridge error"

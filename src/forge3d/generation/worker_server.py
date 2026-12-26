@@ -61,6 +61,123 @@ class _InferenceCancelled(Exception):
     pass
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", ""}
+_OFFLINE_GUARD_INSTALLED = False
+
+
+def _install_strict_offline_guard() -> None:
+    """Block all non-loopback outbound TCP/UDP connects inside the AI worker process."""
+    global _OFFLINE_GUARD_INSTALLED
+    if _OFFLINE_GUARD_INSTALLED:
+        return
+    orig_connect = socket.socket.connect
+    orig_connect_ex = socket.socket.connect_ex
+
+    def _is_loopback_address(address: Any) -> bool:
+        if isinstance(address, tuple) and len(address) >= 1:
+            host = str(address[0]).strip().lower()
+            return host in _LOOPBACK_HOSTS
+        # Non-INET (e.g. AF_UNIX) local paths are allowed
+        return True
+
+    def _guarded_connect(self: socket.socket, address: Any) -> Any:
+        if self.family in (socket.AF_INET, socket.AF_INET6) and not _is_loopback_address(address):
+            raise OSError(f"Forge3D strict offline mode blocked external network access to {address!r}.")
+        return orig_connect(self, address)
+
+    def _guarded_connect_ex(self: socket.socket, address: Any) -> int:
+        if self.family in (socket.AF_INET, socket.AF_INET6) and not _is_loopback_address(address):
+            raise OSError(f"Forge3D strict offline mode blocked external network access to {address!r}.")
+        return orig_connect_ex(self, address)
+
+    socket.socket.connect = _guarded_connect  # type: ignore[method-assign]
+    socket.socket.connect_ex = _guarded_connect_ex  # type: ignore[method-assign]
+    _OFFLINE_GUARD_INSTALLED = True
+
+
+def _remap_dinov2_v4_to_v5(state_dict: dict[str, Any], target_module: Any) -> dict[str, Any]:
+    """Remap legacy transformers 4.x Dinov2Model SwiGLU/Attention keys to transformers 5.x layout.
+
+    Mirrors transformers.conversion_mapping['Dinov2Model'] exactly (no network access, lossless).
+    Returns state_dict unchanged when running under transformers 4.x.
+    """
+    expected_keys = set(target_module.state_dict().keys())
+    if not any("attention.q_proj.weight" in k for k in expected_keys):
+        return state_dict
+    if not any("attention.attention.query.weight" in k for k in state_dict.keys()):
+        return state_dict
+
+    import torch
+
+    remapped: dict[str, Any] = {}
+    for k, v in state_dict.items():
+        if "mlp.weights_in.weight" in k:
+            gate, up = torch.chunk(v, 2, dim=0)
+            remapped[k.replace("mlp.weights_in.weight", "mlp.gate_proj.weight")] = gate
+            remapped[k.replace("mlp.weights_in.weight", "mlp.up_proj.weight")] = up
+        elif "mlp.weights_in.bias" in k:
+            gate, up = torch.chunk(v, 2, dim=0)
+            remapped[k.replace("mlp.weights_in.bias", "mlp.gate_proj.bias")] = gate
+            remapped[k.replace("mlp.weights_in.bias", "mlp.up_proj.bias")] = up
+        else:
+            nk = (
+                k.replace("attention.attention.query", "attention.q_proj")
+                .replace("attention.attention.key", "attention.k_proj")
+                .replace("attention.attention.value", "attention.v_proj")
+                .replace("attention.output.dense", "attention.o_proj")
+                .replace("mlp.weights_out", "mlp.down_proj")
+            )
+            remapped[nk] = v
+    return remapped
+
+
+def _load_hunyuan_pipeline_compat(ckpt_path: str, config_path: str, device_str: str, dtype: Any) -> Any:
+    """Load Hunyuan3DDiTFlowMatchingPipeline from local safetensors with transformers 4.x & 5.x compatibility."""
+    import safetensors.torch
+    import yaml
+    from hy3dgen.shapegen.pipelines import Hunyuan3DDiTFlowMatchingPipeline, instantiate_from_config
+
+    with open(config_path, "r", encoding="utf-8") as fh:
+        config = yaml.safe_load(fh)
+
+    safetensors_ckpt = safetensors.torch.load_file(ckpt_path, device="cpu")
+    ckpt: dict[str, dict[str, Any]] = {}
+    for key, value in safetensors_ckpt.items():
+        model_name = key.split(".")[0]
+        new_key = key[len(model_name) + 1 :]
+        ckpt.setdefault(model_name, {})[new_key] = value
+    del safetensors_ckpt
+
+    model = instantiate_from_config(config["model"])
+    model.load_state_dict(ckpt["model"])
+    vae = instantiate_from_config(config["vae"])
+    vae.load_state_dict(ckpt["vae"], strict=False)
+    conditioner = instantiate_from_config(config["conditioner"])
+    if "conditioner" in ckpt:
+        cond_sd = _remap_dinov2_v4_to_v5(ckpt["conditioner"], conditioner)
+        conditioner.load_state_dict(cond_sd)
+    del ckpt
+    image_processor = instantiate_from_config(config["image_processor"])
+    scheduler = instantiate_from_config(config["scheduler"])
+    return Hunyuan3DDiTFlowMatchingPipeline(
+        vae=vae,
+        model=model,
+        scheduler=scheduler,
+        conditioner=conditioner,
+        image_processor=image_processor,
+        device=device_str,
+        dtype=dtype,
+    )
+
+
+def _align_mesh_to_gltf(mesh: Any) -> Any:
+    """Rigid det=+1 axis alignment hook from raw Hunyuan3D-2mv coordinates to glTF (+X Left, +Y Up, +Z Front).
+
+    Starts as identity and will be updated only if live 4-view asymmetric verification proves a rigid axis rotation.
+    """
+    return mesh
+
+
 class AIWorkerState:
     """Holds at most ONE loaded AI pipeline at a time to protect 16 GB VRAM."""
 
@@ -101,6 +218,7 @@ class AIWorkerState:
             "loaded_ckpt_path": self.loaded_ckpt_path,
             "low_vram_offload": self.low_vram_offload,
             "busy": self.busy,
+            "strict_offline": os.environ.get("FORGE3D_STRICT_OFFLINE") == "1",
         }
         try:
             import sys
@@ -167,10 +285,10 @@ class AIWorkerState:
             }
 
         # Enforce single loaded model at a time
+        self.cancel_event.clear()
         self.unload_model()
 
         import torch
-        from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
 
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA GPU is not available inside the AI worker environment.")
@@ -184,19 +302,26 @@ class AIWorkerState:
                 "Close GPU-heavy applications or enable Low-VRAM CPU Offload."
             )
 
+        torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         t0 = time.monotonic()
         device_str = "cpu" if low_vram else "cuda"
-        pipe = Hunyuan3DDiTFlowMatchingPipeline.from_single_file(
+        pipe = _load_hunyuan_pipeline_compat(
             str(Path(ckpt_path).resolve()),
             str(Path(config_path).resolve()),
-            device=device_str,
+            device_str=device_str,
             dtype=torch.float16,
-            use_safetensors=True,
         )
         if low_vram and hasattr(pipe, "enable_model_cpu_offload"):
+            if not hasattr(pipe, "components"):
+                pipe.components = {
+                    "conditioner": pipe.conditioner,
+                    "model": pipe.model,
+                    "vae": pipe.vae,
+                }
             pipe.enable_model_cpu_offload(device="cuda")
 
+        torch.cuda.synchronize()
         load_sec = time.monotonic() - t0
         self.pipeline = pipe
         self.loaded_model_id = model_id
@@ -245,8 +370,11 @@ class AIWorkerState:
 
         self.cancel_event.clear()
         self.busy = True
+        t_diff_done: list[float] = []
         try:
-            torch.cuda.reset_peak_memory_stats()
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
             t0 = time.monotonic()
 
             emit_event(
@@ -266,6 +394,9 @@ class AIWorkerState:
                     raise _InferenceCancelled("Generation cancelled at diffusion step boundary.")
                 done = step_idx + 1
                 if done >= steps:
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    t_diff_done.append(time.monotonic())
                     emit_event(
                         {
                             "type": "event",
@@ -316,18 +447,28 @@ class AIWorkerState:
             if mesh is None:
                 raise RuntimeError("Hunyuan3D pipeline returned an empty mesh (None).")
 
+            mesh = _align_mesh_to_gltf(mesh)
             mesh.export(str(output_glb))
-            duration = time.monotonic() - t0
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_end = time.monotonic()
+            t_mid = t_diff_done[-1] if t_diff_done else t_end
+            inference_seconds = round(t_mid - t0, 3)
+            mesh_extraction_seconds = round(t_end - t_mid, 3)
+            duration = round(t_end - t0, 3)
             cuda_stats = self._cuda_stats()
             return {
                 "output_glb_path": str(output_glb),
-                "duration_seconds": round(duration, 3),
+                "inference_seconds": inference_seconds,
+                "mesh_extraction_seconds": mesh_extraction_seconds,
+                "duration_seconds": duration,
                 "vertex_count": int(len(mesh.vertices)),
                 "triangle_count": int(len(mesh.faces)),
                 "views_used": list(input_arg.keys()),
                 **cuda_stats,
             }
         finally:
+            self.cancel_event.clear()
             self.busy = False
 
 
@@ -353,6 +494,31 @@ def _handle_client(conn: socket.socket, state: AIWorkerState, expected_token: st
                     _send_frame(conn, {"type": "response", "id": req_id, "ok": True, "result": {"status": "ok", "pid": os.getpid(), "loaded_model_id": state.loaded_model_id}})
                 elif cmd == "env_info":
                     _send_frame(conn, {"type": "response", "id": req_id, "ok": True, "result": state.env_info()})
+                elif cmd == "test_offline_guard":
+                    host = str(params.get("host", "huggingface.co"))
+                    port = int(params.get("port", 443))
+                    blocked = False
+                    detail = ""
+                    try:
+                        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        probe.settimeout(2.0)
+                        try:
+                            probe.connect((host, port))
+                            detail = f"Connection to {host}:{port} was NOT blocked."
+                        finally:
+                            probe.close()
+                    except OSError as exc:
+                        detail = str(exc)
+                        blocked = "strict offline mode" in detail.lower()
+                    _send_frame(
+                        conn,
+                        {
+                            "type": "response",
+                            "id": req_id,
+                            "ok": True,
+                            "result": {"blocked": blocked, "detail": detail, "host": host, "port": port},
+                        },
+                    )
                 elif cmd == "cancel":
                     state.cancel_event.set()
                     _send_frame(conn, {"type": "response", "id": req_id, "ok": True, "result": {"cancel_requested": True}})
@@ -391,6 +557,9 @@ def _handle_client(conn: socket.socket, state: AIWorkerState, expected_token: st
                             torch.cuda.empty_cache()
                     except Exception:
                         pass
+                err_msg = f"{type(exc).__name__}: {exc}"
+                tb_str = traceback.format_exc()
+                print(f"[AIWorker] Command '{cmd}' failed:\n{tb_str}", flush=True)
                 _send_frame(
                     conn,
                     {
@@ -398,8 +567,8 @@ def _handle_client(conn: socket.socket, state: AIWorkerState, expected_token: st
                         "id": req_id,
                         "ok": False,
                         "error_code": err_code,
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "traceback": traceback.format_exc(),
+                        "error": err_msg[:8000],
+                        "traceback": tb_str[:16000],
                     },
                 )
     finally:
@@ -410,6 +579,8 @@ def _handle_client(conn: socket.socket, state: AIWorkerState, expected_token: st
 
 
 def main() -> int:
+    if os.environ.get("FORGE3D_STRICT_OFFLINE") == "1":
+        _install_strict_offline_guard()
     token = os.environ.get("FORGE3D_AI_TOKEN", "")
     port_file = os.environ.get("FORGE3D_AI_PORT_FILE", "")
     if not token or not port_file:

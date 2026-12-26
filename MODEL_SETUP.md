@@ -85,3 +85,10 @@ No horizontal mirroring is applied during preprocessing.
   - Click **Verify Installation** in **Model Manager**. If verification fails, remove the corrupted file or click **Remove Model** and re-download.
 - **Offline mode**:
   - Once weights are verified in `H:\Forge3D\Models`, no internet connection is required for loading or generation.
+  - The AI worker runs with `FORGE3D_STRICT_OFFLINE=1` (loopback-only socket guard blocking non-local outbound TCP/UDP), plus `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and `HF_DATASETS_OFFLINE=1`.
+- **`transformers 5.x` compatibility**:
+  - `worker_server.py` automatically detects and remaps legacy `transformers 4.x` `Dinov2Model` attention and SwiGLU keys inside `model.fp16.safetensors` using the official lossless `transformers.conversion_mapping` rules (zero weight modification on disk, zero network access).
+- **Verified Installation & Footprints (2026-12-26)**:
+  - `H:\Forge3D\Models\tencent\Hunyuan3D-2mv\`: **4.59 GiB** (`4,928,204,045` bytes including `install_manifest.json`), `installed_verified`, SHA-256 `d36f5881bcdc56726b73e517cd444c13c60732431622da7268145355c8d38e9c` (`1,645` tensors).
+  - First cold load from disk: **52.44s** (`4,918.5 MiB` VRAM resident); OS page-cached reloads: **~22.0–22.8s**.
+  - Typical peak VRAM on RTX 4070 Ti SUPER: **5.3–5.8 GiB** (`Balanced` `256³` / `High` `380³`).

@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 2 — Local AI Image-to-3D Generation *(Implementation & Automated Tests Complete — Awaiting Model Weight Download Confirmation for Live AI Benchmarks)*  
+**Current Phase**: Phase 2 — Local AI Image-to-3D Generation *(Complete & Verified on RTX 4070 Ti SUPER)*  
 **Last Updated**: 2026-12-26  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
@@ -14,28 +14,39 @@
 - [x] Progressive 8-step Medieval Potion Bottle demo (verified live at ~2.2s), checkpoints, GLB/BLEND exports
 - [x] Real-GPU desktop OpenGL 3.3 validation passed with zero GL errors
 
-### Phase 2 — Local AI Image-to-3D Generation (Independent Implementation Complete)
+### Phase 2 — Local AI Image-to-3D Generation (Complete & Live-Verified)
 - [x] **Backend Selection (Option A)**: Direct `hy3dgen v2.0.2` (`Tencent-Hunyuan/Hunyuan3D-2`) inside isolated `D:\Forge3D\.venv-ai` (PyTorch `2.14.1+cu126`, CUDA verified `True` on RTX 4070 Ti SUPER; `4.83 GiB` disk usage; desktop `.venv` untouched at `0.89 GiB`)
+- [x] **Primary Model Installed & Verified**: `tencent/Hunyuan3D-2mv` (`hunyuan3d-dit-v2-mv/model.fp16.safetensors` + `config.yaml` + `LICENSE` + `NOTICE`, `4.59 GiB / 4,928,203,062 bytes`) installed to `H:\Forge3D\Models\tencent\Hunyuan3D-2mv\`; SHA-256 `d36f5881bcdc56726b73e517cd444c13c60732431622da7268145355c8d38e9c` & safetensors header (`1,645` tensors) verified (`installed_verified`)
 - [x] **Functioning Model Manager**: Full metadata catalog (13 required fields, exact verified HF file sizes & SHA-256), pre-download confirmation dialog with disk-space check, resumable/cancellable HTTP Range downloader, SHA-256 + safetensors header verification, Load/Unload/Remove/Open Dir controls
-- [x] **Multiview Reference Preprocessing**: Aspect-preserving 512×512 RGBA cutouts + white-background encoder previews, anatomical Left/Right orientation verified across all 14 official `Hunyuan3D-2mv` example sets, explicit used vs retained view routing, Processed AI Input Preview dialog
-- [x] **Isolated AI Worker (`worker_server.py`)**: Authenticated `127.0.0.1` ephemeral TCP IPC, single-loaded-model VRAM policy, free-VRAM pre-check, `HF_HUB_OFFLINE=1` enforcement, per-step diffusion callbacks (`callback_steps=1`), immediate cancellation, CUDA OOM handling (never silently switches models), crash restart recovery
-- [x] **13-State Generation Job Runner**: Queued → Preparing References → Validating Environment → Loading Model → Running Inference → Extracting Geometry → Validating Mesh → Importing Forge3D → Importing Blender → Saving Checkpoint → Completed / Cancelled / Failed; SQLite `generations` table + sidecar `.meta.json`
-- [x] **Non-Destructive Mesh Handling**: Raw mesh preserved untouched in `meshes/generated_raw/`; zero-dependency Union-Find connected-component & geometry validator; optional cleaned working copy; non-destructive Blender `import_generated_asset` into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay`
-- [x] **Workspace UI Integration**: `Generate` tab in `RightPanel` (real `hy3dgen` parameters only, Draft/Balanced/High/Custom presets, seed/randomize, candidate list & actions), AI settings in `SettingsPage`, indeterminate progress support in `BottomPanel`, Emergency Stop covering both Blender & AI worker PIDs
-- [x] **Asymmetric Test Asset & 4-View Orthographic Renderer**: Implemented in Blender 5.2 (`create_asymmetric_test_asset`, `render_orthographic_references`); visually verified `front.png`, `back.png`, `left.png`, `right.png`
+- [x] **Multiview Reference Preprocessing**: Aspect-preserving 512×512 RGBA cutouts + white-background encoder previews, anatomical Left/Right orientation verified mathematically and visually on real 3D output (zero rotation or mirroring needed), explicit used vs retained view routing, Processed AI Input Preview dialog
+- [x] **Isolated AI Worker (`worker_server.py`)**: Authenticated `127.0.0.1` ephemeral TCP IPC, single-loaded-model VRAM policy, free-VRAM pre-check, **strict loopback-only offline socket guard (`FORGE3D_STRICT_OFFLINE=1`)** + `HF_HUB_OFFLINE=1`/`TRANSFORMERS_OFFLINE=1`/`HF_DATASETS_OFFLINE=1`, lossless `transformers 5.x` DINOv2 weight-key remapping (`_remap_dinov2_v4_to_v5`), safe `enable_model_cpu_offload` components setup, GPU-synchronized stage timings (`load`, `inference`, `mesh_extraction`), per-step diffusion callbacks (`callback_steps=1`), immediate cancellation, CUDA OOM handling (never silently switches models), crash restart recovery
+- [x] **13-State Generation Job Runner**: Queued → Preparing References → Validating Environment → Loading Model → Running Inference → Extracting Geometry → Validating Mesh → Importing Forge3D → Importing Blender → Saving Checkpoint → Completed / Cancelled / Failed; SQLite `generations` table + sidecar `.meta.json` (with `inference_seconds` & `mesh_extraction_seconds`)
+- [x] **Non-Destructive Mesh Handling & Blender Fixes**: Raw mesh preserved untouched in `meshes/generated_raw/`; zero-dependency Union-Find connected-component & geometry validator; optional cleaned working copy; non-destructive Blender `import_generated_asset` into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay`; fixed Blender IPC `120s` idle socket timeout (`server.py` + single stale-socket reconnect retry in `protocol.py`) and viewport `Left`/`Right` camera preset yaw signs (`camera.py`)
+- [x] **Workspace UI Integration**: `Generate` tab in `RightPanel` (real `hy3dgen` parameters only, Draft/Balanced/High/Custom presets, seed/randomize, candidate list with stage timings & actions), AI settings in `SettingsPage`, indeterminate progress support in `BottomPanel`, Emergency Stop covering both Blender & AI worker PIDs
+- [x] **Live GPU Benchmarks, Orientation, Offline & Cancellation Verification**:
+  - Benchmark project saved for inspection at `H:\Forge3D\Projects\Phase2_Asymmetric_Benchmark` (`0.13 GiB`, includes `00_original_ground_truth` + 3 candidate checkpoints, exported GLBs, `04_all_four_clay_lineup.blend`, and `renders/phase2_clay_comparison_grid.png`)
+  - **First cold load (probe)**: `52.44s` (`4,918.5 MiB` VRAM resident); **OS page-cached reloads**: `22.03–22.75s`
+  - **Single-Image Balanced (s42, 30 steps, 256³)**: `load=22.09s`, `infer=13.41s`, `mc=13.21s`, `total=26.62s`, `peak=5,310 MiB`, `126,498v / 252,988t` (`0` non-manifold, `29` degen, `2` components, watertight=`True`) — front matches well, back hallucinates a second cone instead of dorsal fin and cylinder instead of rectangular shield
+  - **4-View Balanced (s42, 30 steps, 256³)**: `load=22.75s`, `infer=33.87s`, `mc=13.46s`, `total=47.33s`, `peak=5,687 MiB`, `157,140v / 314,276t` (`0` non-manifold, `26` degen, `2` components, watertight=`True`) — all 4 asymmetric features correctly oriented and proportioned
+  - **4-View High (s42, 50 steps, 380³)**: `load=22.03s`, `infer=59.51s`, `mc=45.25s`, `total=104.75s`, `peak=5,820 MiB`, `348,860v / 697,720t` (`4` non-manifold, `99` degen, `2` components, watertight=`False`) — crisper flat surfaces/edges; denser mesh with minor marching-cubes defects
+  - **Offline test**: External socket connect to `huggingface.co:443` actively blocked; `0` files created in empty temp `HF_HOME`/`TORCH_HOME`
+  - **Live mid-inference cancel & recovery**: Cancelled at step `5/30` in `1.33s` (`0` DB rows written), then completed recovery run (`seed=99`, `83,668v / 167,336t`, `21.78s`) on same worker
 
-## Pending Gate for Phase 2 Sign-Off
+## Actual Disk Footprint (2026-12-26)
 
-- [ ] **User confirmation to download `tencent/Hunyuan3D-2mv` weights (`4.59 GiB` / `4,928,151,562` bytes)** into `H:\Forge3D\Models\tencent\Hunyuan3D-2mv\`
-- [ ] Run genuine single-image & multiview AI inference benchmarks on the rendered asymmetric test totem
-- [ ] Verify asymmetric left/right feature placement and record measured load time, inference time, peak VRAM, vertex/triangle counts, and defect report
+- `D:\Forge3D\.venv`: `0.89 GiB` (`0.95 GB`)
+- `D:\Forge3D\.venv-ai`: `4.83 GiB` (`5.19 GB`)
+- `H:\Forge3D\Models\tencent\Hunyuan3D-2mv`: `4.59 GiB` (`4.93 GB`, only approved primary model files)
+- `H:\Forge3D\Projects\Phase2_Asymmetric_Benchmark`: `0.13 GiB` (`0.14 GB`)
+- Free disk space: `D:` `857.70 GiB`, `H:` `1,851.42 GiB`
 
-## Retained Known Backlog Items (from Phase 1.1)
+## Retained Known Backlog Items (from Phase 1.1 & Phase 2)
 
 - Transparency sorting artifacts in Forge3D's custom viewport when viewing layered glass and liquid materials
 - Future Blender-powered high-quality render preview
 - Additional manual validation of interruption controls and Live/Background mode switching
+- Raw `Hunyuan3D-2mv` meshes are dense (`253k–698k` tris) with minor marching-cubes defects (`2` disconnected components, `26–99` degenerate triangles, and `4` non-manifold edges at `380³`); retopology & decimation are scoped to Phase 7
 
 ## Next Gate
 
-Do **not** begin Phase 3 until Phase 2 live inference benchmarks are completed and approved.
+Do **not** begin Phase 3 until Phase 2 results are reviewed and approved.

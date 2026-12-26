@@ -151,3 +151,35 @@ def test_model_manager_plan_and_safe_remove(tmp_path: Path) -> None:
     (target / "dummy.txt").write_text("ok", encoding="utf-8")
     assert svc.remove_model("hunyuan3d-2mv") is True
     assert not target.exists()
+
+
+def test_installed_hunyuan3d_2mv_and_strict_offline() -> None:
+    """Verify real installed weights & loopback-only offline guard when weights are present locally."""
+    import pytest
+    from forge3d.config.settings import AppSettings
+    from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
+
+    models_dir = Path(r"H:\Forge3D\Models")
+    model_dir = models_dir / "tencent" / "Hunyuan3D-2mv"
+    if not (model_dir / "install_manifest.json").exists():
+        pytest.skip("Hunyuan3D-2mv weights not installed at H:\\Forge3D\\Models on this machine.")
+
+    entry = ModelManagerService(models_dir).get_model("hunyuan3d-2mv")
+    assert entry is not None
+    assert entry.installed is True
+    assert entry.install_status == "installed_verified"
+    assert (model_dir / "hunyuan3d-dit-v2-mv" / "config.yaml").exists()
+    assert (model_dir / "hunyuan3d-dit-v2-mv" / "model.fp16.safetensors").exists()
+
+    py = AppSettings().resolve_ai_worker_python()
+    if not py.exists():
+        pytest.skip(".venv-ai not provisioned on this machine.")
+
+    backend = Hunyuan3DLocalBackend(py)
+    try:
+        info = backend.env_info()
+        assert info.get("strict_offline") is True
+        guard = backend.test_offline_guard("huggingface.co", 443)
+        assert guard["blocked"] is True
+    finally:
+        backend.shutdown()

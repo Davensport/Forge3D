@@ -118,9 +118,11 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
             env["FORGE3D_AI_TOKEN"] = token
             env["FORGE3D_AI_PORT_FILE"] = str(port_file)
             env["PYTHONUNBUFFERED"] = "1"
-            # Prevent silent downloads into ~/.cache/huggingface
+            # Prevent silent downloads into ~/.cache/huggingface & block external sockets
             env["HF_HUB_OFFLINE"] = "1"
             env["TRANSFORMERS_OFFLINE"] = "1"
+            env["HF_DATASETS_OFFLINE"] = "1"
+            env["FORGE3D_STRICT_OFFLINE"] = "1"
 
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             logger.info("Starting isolated AI worker: %s %s", py_exe, worker_script)
@@ -179,30 +181,45 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
             "cmd": cmd,
             "params": params or {},
         }
-        with socket.create_connection((self._host, self._port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
-            _send_frame(sock, req)
-            while True:
-                msg = _recv_frame(sock)
-                if msg.get("type") == "event":
-                    if event_cb:
-                        event_cb(msg)
-                    continue
-                if not msg.get("ok"):
-                    code = str(msg.get("error_code") or "ERROR")
-                    err = str(msg.get("error") or "Unknown AI worker error")
-                    if code == "CANCELLED":
-                        raise GenerationCancelledError(err)
-                    if code == "CUDA_OOM":
-                        raise GenerationOOMError(err)
-                    raise RuntimeError(err)
-                return msg.get("result") or {}
+        try:
+            with socket.create_connection((self._host, self._port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                _send_frame(sock, req)
+                while True:
+                    msg = _recv_frame(sock)
+                    if msg.get("type") == "event":
+                        if event_cb:
+                            event_cb(msg)
+                        continue
+                    if not msg.get("ok"):
+                        code = str(msg.get("error_code") or "ERROR")
+                        err = str(msg.get("error") or "Unknown AI worker error")
+                        if code == "CANCELLED":
+                            raise GenerationCancelledError(err)
+                        if code == "CUDA_OOM":
+                            raise GenerationOOMError(err)
+                        raise RuntimeError(err)
+                    return msg.get("result") or {}
+        except (ConnectionError, OSError) as exc:
+            tail = ""
+            if self._log_file and self._log_file.exists():
+                try:
+                    tail = self._log_file.read_text(encoding="utf-8", errors="replace")[-2000:].strip()
+                except Exception:
+                    pass
+            if tail:
+                raise RuntimeError(f"AI worker connection error ({exc}). Worker log tail:\n{tail}") from exc
+            raise
 
     def env_info(self) -> dict[str, Any]:
         self.ensure_worker_started()
         res = self._request_once("env_info", timeout=30.0)
         self._loaded_model = str(res.get("loaded_model_id") or "")
         return res
+
+    def test_offline_guard(self, host: str = "huggingface.co", port: int = 443) -> dict[str, Any]:
+        self.ensure_worker_started()
+        return self._request_once("test_offline_guard", {"host": host, "port": port}, timeout=10.0)
 
     def is_model_loaded(self, model_id: str | None = None) -> bool:
         if not self.is_running() or not self._loaded_model:

@@ -53,8 +53,8 @@ def ortho_matrix(half_h: float, aspect: float, near: float, far: float) -> np.nd
 VIEW_PRESETS: dict[str, tuple[float, float, str]] = {
     "front": (0.0, 0.0, "Front"),
     "back": (180.0, 0.0, "Back"),
-    "right": (90.0, 0.0, "Right"),
-    "left": (-90.0, 0.0, "Left"),
+    "left": (90.0, 0.0, "Left"),    # eye at +X looking -X (subject's anatomical Left)
+    "right": (-90.0, 0.0, "Right"),  # eye at -X looking +X (subject's anatomical Right)
     "top": (0.0, 89.0, "Top"),
     "bottom": (0.0, -89.0, "Bottom"),
     "three_quarter": (35.0, 22.0, "3/4 View"),

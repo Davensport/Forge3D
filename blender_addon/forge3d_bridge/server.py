@@ -88,6 +88,8 @@ def _handle_client(conn: socket.socket) -> None:
         while _RUNNING and not _SHUTDOWN_REQUESTED:
             try:
                 req = recv_frame(conn)
+            except socket.timeout:
+                continue
             except (ConnectionError, EOFError, OSError):
                 break
             except Exception as exc:

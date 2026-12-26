@@ -355,17 +355,35 @@ class GenerationPanel(QWidget):
         if self._project is None:
             return
         self._candidates = self._project.db.list_generations(limit=50)
+        import json
+
         for rec in self._candidates:
             tag = Path(rec.raw_mesh_path).name
+            try:
+                views = json.loads(rec.views_used_json or "[]")
+            except Exception:
+                views = []
+            try:
+                params = json.loads(rec.params_json or "{}")
+            except Exception:
+                params = {}
+            preset_lbl = str(params.get("quality_preset", "")).title()
+            steps_lbl = params.get("num_inference_steps", "")
+            view_lbl = f"{len(views)}v" if views else "?v"
             item = QListWidgetItem(
-                f"s{rec.seed}  |  {rec.vertex_count:,}v / {rec.triangle_count:,}t  |  "
-                f"{rec.duration_seconds:.1f}s  |  {tag[:22]}"
+                f"{view_lbl} {preset_lbl} s{rec.seed}  |  {rec.vertex_count:,}v / {rec.triangle_count:,}t  |  "
+                f"{rec.duration_seconds:.1f}s"
             )
             item.setToolTip(
                 f"Model: {rec.model_id} ({rec.model_version})\n"
+                f"Views Used: {', '.join(views) if views else '—'}\n"
+                f"Preset: {preset_lbl} ({steps_lbl} steps, octree {params.get('octree_resolution', '')})\n"
+                f"Load: {rec.load_seconds:.2f}s | Infer: {rec.inference_seconds:.2f}s | "
+                f"Extract: {rec.mesh_extraction_seconds:.2f}s | Total: {rec.duration_seconds:.2f}s\n"
+                f"Peak VRAM: {rec.peak_vram_mb:.0f} MiB\n"
+                f"File: {tag}\n"
                 f"Raw Mesh: {rec.raw_mesh_path}\n"
-                f"Working Copy: {rec.working_mesh_path or 'None'}\n"
-                f"Peak VRAM: {rec.peak_vram_mb:.0f} MiB"
+                f"Working Copy: {rec.working_mesh_path or 'None'}"
             )
             self.cand_list.addItem(item)
 

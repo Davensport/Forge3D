@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS generations (
     working_mesh_path TEXT NOT NULL DEFAULT '',
     metadata_json_path TEXT NOT NULL DEFAULT '',
     duration_seconds REAL NOT NULL DEFAULT 0.0,
+    inference_seconds REAL NOT NULL DEFAULT 0.0,
+    mesh_extraction_seconds REAL NOT NULL DEFAULT 0.0,
     load_seconds REAL NOT NULL DEFAULT 0.0,
     peak_vram_mb REAL NOT NULL DEFAULT 0.0,
     vertex_count INTEGER NOT NULL DEFAULT 0,
@@ -105,6 +107,15 @@ class ProjectDatabase:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(_SCHEMA_SQL)
+            existing_cols = {
+                r["name"] for r in self._conn.execute("PRAGMA table_info(generations)").fetchall()
+            }
+            for col_name, col_def in (
+                ("inference_seconds", "REAL NOT NULL DEFAULT 0.0"),
+                ("mesh_extraction_seconds", "REAL NOT NULL DEFAULT 0.0"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE generations ADD COLUMN {col_name} {col_def}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -256,9 +267,9 @@ class ProjectDatabase:
                 INSERT INTO generations (
                     id, job_id, backend_id, model_id, model_version, seed, candidate_index,
                     views_used_json, params_json, raw_mesh_path, working_mesh_path,
-                    metadata_json_path, duration_seconds, load_seconds, peak_vram_mb,
-                    vertex_count, triangle_count, validation_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metadata_json_path, duration_seconds, inference_seconds, mesh_extraction_seconds,
+                    load_seconds, peak_vram_mb, vertex_count, triangle_count, validation_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     working_mesh_path=excluded.working_mesh_path,
                     validation_json=excluded.validation_json
@@ -277,6 +288,8 @@ class ProjectDatabase:
                     gen.working_mesh_path,
                     gen.metadata_json_path,
                     gen.duration_seconds,
+                    gen.inference_seconds,
+                    gen.mesh_extraction_seconds,
                     gen.load_seconds,
                     gen.peak_vram_mb,
                     gen.vertex_count,

@@ -4,7 +4,7 @@
 
 It is designed for serious, artist-directed and autonomous 3D asset creation without mandatory cloud services, paid APIs, external accounts, or uploading user assets to third parties.
 
-## Current Milestone: Phase 2 (Local AI Image-to-3D Generation — Ready for Weight Download)
+## Current Milestone: Phase 2 (Local AI Image-to-3D Generation — Complete & Verified)
 
 Forge3D combines the Phase 1 / 1.1 native Windows desktop foundation (PySide6, OpenGL 3.3 Core viewport, 9-slot references, Blender 5.2 Live/Background bridge, progressive 8-step potion bottle demo) with the Phase 2 local AI generation stack:
 
@@ -13,7 +13,8 @@ Forge3D combines the Phase 1 / 1.1 native Windows desktop foundation (PySide6, O
 - **Multiview Generation Panel**: Real `Hunyuan3D-2mv` parameters (1–4 views, Draft/Balanced/High/Custom presets, seed/randomize, sequential candidates, low-VRAM CPU offload, auto-unload, processed AI input preview, 13-stage progress & peak VRAM telemetry).
 - **Non-Destructive Geometry & Blender Integration**: Raw AI meshes preserved untouched; optional cleaned working copy; non-destructive import into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay`.
 
-See [MODEL_SETUP.md](MODEL_SETUP.md) for local model installation, offline layout, and troubleshooting.
+- **Primary Model Installed (`H:\Forge3D\Models\tencent\Hunyuan3D-2mv`)**: `4.59 GiB` `fp16` safetensors verified offline (`52.4s` cold load, `~22s` cached reload, `5.3–5.8 GiB` peak VRAM on RTX 4070 Ti SUPER; `26.6s` single-image Balanced, `47.3s` 4-view Balanced, `104.8s` 4-view High).
+- **Strict Offline & Cancellation**: Loopback-only socket guard (`FORGE3D_STRICT_OFFLINE=1`) prevents external calls; mid-inference cancellation stops cleanly in `~1.3s` with immediate recovery on the same worker.
 
 ## Verified Target Hardware
 
@@ -60,6 +61,7 @@ See [MODEL_SETUP.md](MODEL_SETUP.md) for local model installation, offline layou
 
 ## Documentation Index
 
+- [MODEL_SETUP.md](MODEL_SETUP.md) — Local model installation, offline layout, `transformers 5.x` compatibility, and troubleshooting
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System design, 3-environment isolation, IPC security, and extension points
 - [ROADMAP.md](ROADMAP.md) — Phase 1–9 development plan
 - [DEVELOPMENT.md](DEVELOPMENT.md) — Developer workflow, coding standards, adding Blender tools

@@ -202,6 +202,8 @@ class GenerationJobWorker(QThread):
                     event_cb=_on_ev,
                 )
                 duration_sec = float(gen_res.get("duration_seconds", 0.0))
+                inference_sec = float(gen_res.get("inference_seconds", 0.0))
+                extraction_sec = float(gen_res.get("mesh_extraction_seconds", 0.0))
                 cand_peak_vram = max(float(gen_res.get("peak_vram_mb", 0.0)), self._peak_vram_mb)
                 self._peak_vram_mb = cand_peak_vram
 
@@ -227,6 +229,8 @@ class GenerationJobWorker(QThread):
                     "retained_views": retained_view_names,
                     "params": self.params.model_dump(mode="json"),
                     "duration_seconds": duration_sec,
+                    "inference_seconds": inference_sec,
+                    "mesh_extraction_seconds": extraction_sec,
                     "load_seconds": load_sec if idx == 0 else 0.0,
                     "peak_vram_mb": cand_peak_vram,
                     "raw_mesh_path": str(raw_glb),
@@ -247,6 +251,8 @@ class GenerationJobWorker(QThread):
                     raw_mesh_path=str(raw_glb),
                     metadata_json_path=str(meta_path),
                     duration_seconds=duration_sec,
+                    inference_seconds=inference_sec,
+                    mesh_extraction_seconds=extraction_sec,
                     load_seconds=load_sec if idx == 0 else 0.0,
                     peak_vram_mb=cand_peak_vram,
                     vertex_count=report.vertex_count,
@@ -262,7 +268,8 @@ class GenerationJobWorker(QThread):
                         duration_ms=round(duration_sec * 1000.0, 1),
                         summary=(
                             f"Candidate {idx + 1} (seed {cand_seed}, {report.vertex_count:,} verts, "
-                            f"{report.triangle_count:,} tris, peak {cand_peak_vram:.0f} MiB)"
+                            f"{report.triangle_count:,} tris, infer {inference_sec:.1f}s + "
+                            f"mc {extraction_sec:.1f}s, peak {cand_peak_vram:.0f} MiB)"
                         ),
                     )
                 )
@@ -274,6 +281,8 @@ class GenerationJobWorker(QThread):
                     raw_mesh_path=str(raw_glb),
                     metadata_json_path=str(meta_path),
                     duration_seconds=duration_sec,
+                    inference_seconds=inference_sec,
+                    mesh_extraction_seconds=extraction_sec,
                     load_seconds=load_sec if idx == 0 else 0.0,
                     peak_vram_mb=cand_peak_vram,
                     validation=report,
