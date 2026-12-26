@@ -58,9 +58,9 @@ from forge3d.vision.inspector import _ALLOWED_SUGGESTED_TOOLS, _GENERIC_REGION_L
 
 logger = logging.getLogger(__name__)
 
-OBS_PROMPT_VERSION = "obs_v3"
-DIFF_PROMPT_VERSION = "diff_v2"
-VERIFY_PROMPT_VERSION = "verify_v2"
+OBS_PROMPT_VERSION = "obs_v5"
+DIFF_PROMPT_VERSION = "diff_v3"
+VERIFY_PROMPT_VERSION = "verify_v3"
 
 FeatureStatus = Literal[
     "present",
@@ -122,27 +122,30 @@ CATEGORY_CANONICAL_SLOTS: dict[AssetCategory, tuple[str, ...]] = {
         "armor_straps_and_tail",
     ),
     AssetCategory.PROP: (
-        "top_lid_or_upper_structure",
-        "panel_grooves_or_planks",
-        "central_hardware_or_lock",
-        "upper_panel_emblem_or_ornament",
-        "side_handles_or_attachments",
-        "rear_hinges_or_fasteners",
+        "primary_body_structure",
+        "upper_structure_or_crown",
+        "lower_base_or_support",
+        "lateral_attachments_or_protrusions",
+        "central_or_front_details",
+        "surface_grooves_recesses_and_openings",
+        "repeated_elements_and_separation",
     ),
     AssetCategory.PRECISION: (
-        "top_lid_or_upper_structure",
-        "panel_grooves_or_planks",
-        "central_hardware_or_lock",
-        "upper_panel_emblem_or_ornament",
-        "side_handles_or_attachments",
-        "rear_hinges_or_fasteners",
+        "primary_body_structure",
+        "upper_structure_or_crown",
+        "lower_base_or_support",
+        "lateral_attachments_or_protrusions",
+        "central_or_front_details",
+        "surface_grooves_recesses_and_openings",
+        "repeated_elements_and_separation",
     ),
 }
 
 _ASYMMETRY_CHECK_SLOTS = {
-    "upper_panel_emblem_or_ornament",
+    "lateral_attachments_or_protrusions",
+    "upper_structure_or_crown",
+    "central_or_front_details",
     "asymmetric_or_single_sided_elements",
-    "side_handles_or_attachments",
     "armor_straps_and_tail",
     "clothing_and_equipment",
 }
@@ -159,6 +162,11 @@ _META_SUMMARY_SLOTS = frozenset({
     "surface_relief_and_seams",
     "asymmetric_or_single_sided_elements",
     "floating_stray_artifacts",
+})
+
+_NON_COUNTABLE_SLOTS = _META_SUMMARY_SLOTS | frozenset({
+    "primary_body_structure",
+    "surface_grooves_recesses_and_openings",
 })
 
 _STOP_WORDS = {
@@ -246,15 +254,16 @@ class CanonicalSlotObservation(BaseModel):
 
     slot_key: str = Field(min_length=1, max_length=64)
     status: FeatureStatus
+    visual_desc: str = Field(default="", max_length=80)
     count: int | None = Field(default=None, ge=0, le=999)
-    relative_position: str = Field(default="", max_length=60)
-    shape: str = Field(default="", max_length=100)
+    relative_position: str = Field(default="", max_length=40)
+    shape: str = Field(default="", max_length=80)
     surface_relief: SurfaceDetailQuality = "unclear"
     separation: ComponentSeparation = "not_applicable"
     visibility: Literal["clear", "partial", "occluded", "outside_frame"] = "clear"
     confidence: float = Field(default=0.7, ge=0.0, le=1.0)
     bbox_2d_norm: list[float] | None = None
-    note: str = Field(default="", max_length=120)
+    note: str = Field(default="", max_length=100)
 
 
 class ExtraObservedComponent(BaseModel):
@@ -262,25 +271,39 @@ class ExtraObservedComponent(BaseModel):
 
     name: str = Field(min_length=1, max_length=80)
     status: FeatureStatus
+    visual_desc: str = Field(default="", max_length=80)
     count: int | None = Field(default=None, ge=0, le=999)
-    relative_position: str = Field(default="", max_length=60)
-    shape: str = Field(default="", max_length=100)
+    relative_position: str = Field(default="", max_length=40)
+    shape: str = Field(default="", max_length=80)
     surface_relief: SurfaceDetailQuality = "unclear"
     separation: ComponentSeparation = "not_applicable"
     visibility: Literal["clear", "partial", "occluded", "outside_frame"] = "clear"
     confidence: float = Field(default=0.7, ge=0.0, le=1.0)
     bbox_2d_norm: list[float] | None = None
-    note: str = Field(default="", max_length=120)
+    note: str = Field(default="", max_length=100)
 
 
 class SingleImageObservation(BaseModel):
     """Compact structured inventory produced from ONE isolated image (zero cross-image context)."""
 
-    summary: str = Field(min_length=3, max_length=320)
+    summary: str = Field(min_length=3, max_length=200)
     detail_definition_level: Literal["high", "moderate", "low", "unclear"] = "moderate"
-    slots: list[CanonicalSlotObservation] = Field(min_length=2, max_length=10)
-    extra_components: list[ExtraObservedComponent] = Field(default_factory=list, max_length=6)
+    slots: list[CanonicalSlotObservation] = Field(min_length=1, max_length=8)
+    extra_components: list[ExtraObservedComponent] = Field(default_factory=list, max_length=5)
     floating_or_stray_artifacts_visible: bool = False
+
+
+class AssetComponentItem(BaseModel):
+    """Asset-specific component inventory derived strictly from reference Stage 1 observations."""
+
+    component_id: str
+    label: str
+    visual_desc: str = ""
+    slot_key: str = ""
+    source_views: list[str] = Field(default_factory=list)
+    expected_side: str = ""
+    is_asymmetric_in_ref: bool = False
+    bbox_by_view: dict[str, list[float]] = Field(default_factory=dict)
 
 
 class StoredObservation(BaseModel):
@@ -330,6 +353,7 @@ class DeterministicDiffItem(BaseModel):
     bbox_2d_norm_local: list[float] | None = None
     crop_bbox_norm_render: list[float] | None = None
     expected_surface_missing: bool = False
+    observed_visual_desc: str = ""
 
 
 class SuspectedFinding(BaseModel):
@@ -346,6 +370,7 @@ class SuspectedFinding(BaseModel):
     bbox_2d_norm: list[float] | None = None
     crop_bbox_norm_render: list[float] | None = None
     expected_surface_missing: bool = False
+    observed_visual_desc: str = Field(default="", max_length=160)
     supporting_evidence: list[str] = Field(default_factory=list)
     evidence_sources: list[str] = Field(default_factory=list)
     recommended_correction: str = Field(default="", max_length=600)
@@ -460,6 +485,7 @@ class ObserveCompareOutcome:
     stage3_verdict_counts: dict[str, int] = field(default_factory=dict)
     localized_bbox_count: int = 0
     localized_3d_count: int = 0
+    reference_inventory: list[AssetComponentItem] = field(default_factory=list)
     raw_stage2_response: str = ""
 
 
@@ -679,23 +705,18 @@ def build_stage1_prompt(
     return (
         f"Profile: {category.value.upper()} | {side} | Region: {region_context}\n"
         f"{medium}\n\n"
-        "Fill 'slots' concisely using these exact canonical slot_key values (include all applicable slots for this view):\n"
+        "Fill 'slots' concisely using these exact canonical slot_key values:\n"
         f"{slot_list}\n\n"
-        "STATUS VALUES:\n"
-        "- 'present': clearly visible.\n"
-        "- 'absent': the surface area where this feature belongs IS clearly visible and EMPTY/SMOOTH.\n"
-        "- 'unclear': shadow, lighting, or scale prevents certainty.\n"
-        "- 'occluded': blocked by another part.\n"
-        "- 'outside_visible_area': not in this camera view/crop.\n"
-        "- 'not_applicable': irrelevant for this asset.\n\n"
-        "IMPORTANT:\n"
-        "- Record integer 'count' whenever countable (e.g., prongs, rivets, teeth, fins, buttons, handles).\n"
-        "- Set 'separation' ('distinct' | 'partially_fused' | 'fused') for multi-part features like fingers, claws, prongs, teeth, or stacked bars.\n"
-        "- Set 'surface_relief' ('sharp' | 'moderate' | 'smoothed' | 'fused' | 'absent' | 'unclear') for grooves, seams, scales, face, or carved relief.\n"
-        "- Provide normalized [x0, y0, x1, y1] 'bbox_2d_norm' (0..1, top-left origin) for key visible features or empty expected panel regions.\n"
-        "- Use 'extra_components' (up to 6 concise entries, NO color adjectives in 'name') for ANY unexpected, unfamiliar, "
-        "or distinctive component not covered by the canonical slots (e.g., top turret, side pipe, antenna, emblem, boss, crest, wheel, horn).\n"
-        "- Set 'floating_or_stray_artifacts_visible' true ONLY if tiny detached dots/islands sit outside the main silhouette."
+        "COMPACT RULES (keep output short and strictly factual):\n"
+        "- OMIT slots that are 'not_applicable' or 'outside_visible_area'. Emit at most 8 slots.\n"
+        "- Use 'present' (clearly visible), 'absent' (area clearly visible and empty/flat), 'unclear', or 'occluded'.\n"
+        "- Set 'visual_desc' to a short factual geometric phrase (3-8 words, NO color names), e.g., 'four square corner teeth', 'horizontal cylindrical pipe', 'raised diamond ornament'.\n"
+        "- Record integer 'count' (>= 1) ONLY when clearly countable. Omit 'count' for uncountable/continuous surfaces.\n"
+        "- Set 'separation' ('distinct' | 'partially_fused' | 'fused') for multi-part features (fingers, claws, teeth, prongs, slats).\n"
+        "- Set 'surface_relief' ('sharp' | 'moderate' | 'smoothed' | 'fused' | 'absent' | 'unclear') for grooves, seams, openings, scales, or facial relief.\n"
+        "- Provide normalized [x0, y0, x1, y1] 'bbox_2d_norm' (0..1) for key visible features or empty expected regions.\n"
+        "- Use 'extra_components' (up to 5 short entries, NO color names) for any distinctive/unfamiliar part not covered above.\n"
+        "- Keep 'summary' <= 140 chars. Set 'floating_or_stray_artifacts_visible' true ONLY for tiny detached dots/islands outside the silhouette."
     )
 
 
@@ -717,7 +738,7 @@ def observe_single_image(
 ) -> tuple[StoredObservation, int, bool]:
     """Run one fresh, isolated single-image observation call (cached by content + config)."""
     img_hash = _sha256_file(image_path)
-    obs_cfg = {"max_tokens": 1536, "temperature": 0.1, "presence_penalty": 0.0}
+    obs_cfg = {"max_tokens": 900, "temperature": 0.1, "presence_penalty": 0.0}
     key = cache.make_key(
         image_sha256=img_hash,
         model_id=model_id,
@@ -769,7 +790,7 @@ def observe_single_image(
                 _STAGE1_SYSTEM,
                 p_try,
                 json_schema=schema,
-                max_tokens=1536,
+                max_tokens=900,
                 temperature=0.1 if attempt == 0 else 0.0,
                 cancel_event=cancel_event,
             )
@@ -830,6 +851,93 @@ def _best_match_extra(target: ExtraObservedComponent, pool: list[ExtraObservedCo
     return None
 
 
+def build_reference_component_inventory(observations: list[StoredObservation]) -> list[AssetComponentItem]:
+    """Derive an asset-specific component inventory strictly from Stage 1 reference observations.
+
+    Runs AFTER all independent Stage 1 observations complete (zero confirmation bias on clay views).
+    """
+    items: dict[str, AssetComponentItem] = {}
+    ref_left_present: set[str] = set()
+    ref_right_present: set[str] = set()
+    ref_left_absent: set[str] = set()
+    ref_right_absent: set[str] = set()
+
+    for st in observations:
+        if "ref" not in st.image_role:
+            continue
+        v = st.view_name.lower()
+        for s in st.observation.slots:
+            if s.slot_key in _META_SUMMARY_SLOTS:
+                continue
+            if v == "left" and st.region_context == "full_view":
+                (ref_left_present if s.status == "present" else (ref_left_absent if s.status == "absent" else set())).add(s.slot_key)
+            elif v == "right" and st.region_context == "full_view":
+                (ref_right_present if s.status == "present" else (ref_right_absent if s.status == "absent" else set())).add(s.slot_key)
+            if s.status != "present":
+                continue
+            cid = f"slot:{s.slot_key}"
+            desc = (s.visual_desc or s.shape or s.note or "").strip()
+            existing = items.get(cid)
+            if existing is None:
+                items[cid] = AssetComponentItem(
+                    component_id=cid,
+                    label=s.slot_key.replace("_", " ").title(),
+                    visual_desc=desc,
+                    slot_key=s.slot_key,
+                    source_views=[v],
+                    bbox_by_view={v: list(s.bbox_2d_norm)} if s.bbox_2d_norm else {},
+                )
+            else:
+                if v not in existing.source_views:
+                    existing.source_views.append(v)
+                if not existing.visual_desc and desc:
+                    existing.visual_desc = desc
+                if s.bbox_2d_norm and v not in existing.bbox_by_view:
+                    existing.bbox_by_view[v] = list(s.bbox_2d_norm)
+
+        for x in st.observation.extra_components:
+            if x.status != "present":
+                continue
+            norm_toks = tuple(sorted(_canonical_alias_tokens(x.name))[:2]) or (x.name.strip().lower(),)
+            cid = f"extra:{'_'.join(norm_toks)}"
+            desc = (x.visual_desc or x.shape or x.name).strip()
+            existing = items.get(cid)
+            if existing is None:
+                items[cid] = AssetComponentItem(
+                    component_id=cid,
+                    label=x.name.strip(),
+                    visual_desc=desc,
+                    source_views=[v],
+                    bbox_by_view={v: list(x.bbox_2d_norm)} if x.bbox_2d_norm else {},
+                )
+            else:
+                if v not in existing.source_views:
+                    existing.source_views.append(v)
+                if not existing.visual_desc and desc:
+                    existing.visual_desc = desc
+                if x.bbox_2d_norm and v not in existing.bbox_by_view:
+                    existing.bbox_by_view[v] = list(x.bbox_2d_norm)
+
+    for cid, it in items.items():
+        if it.slot_key:
+            if it.slot_key in ref_left_present and it.slot_key in ref_right_absent:
+                it.is_asymmetric_in_ref = True
+                it.expected_side = "left"
+            elif it.slot_key in ref_right_present and it.slot_key in ref_left_absent:
+                it.is_asymmetric_in_ref = True
+                it.expected_side = "right"
+        elif "left" in it.source_views and "right" not in it.source_views:
+            it.expected_side = "left"
+        elif "right" in it.source_views and "left" not in it.source_views:
+            it.expected_side = "right"
+    return list(items.values())
+
+
+def _entry_visual_desc(entry: CanonicalSlotObservation | ExtraObservedComponent) -> str:
+    txt = (getattr(entry, "visual_desc", "") or entry.shape or entry.note or "").strip()
+    return txt[:120]
+
+
 def _compare_pair_entry(
     *,
     label: str,
@@ -841,7 +949,19 @@ def _compare_pair_entry(
     crop_bbox: list[float] | None,
     diffs: list[DeterministicDiffItem],
 ) -> None:
-    def _add(kind: str, sev: str, desc: str, ev: list[str], bbox: list[float] | None, missing_surf: bool = False) -> None:
+    ref_desc = _entry_visual_desc(ref_e)
+    clay_desc = _entry_visual_desc(clay_e)
+    best_desc = ref_desc or clay_desc
+
+    def _add(
+        kind: str,
+        sev: str,
+        desc: str,
+        ev: list[str],
+        bbox: list[float] | None,
+        missing_surf: bool = False,
+        obs_desc: str = "",
+    ) -> None:
         diffs.append(
             DeterministicDiffItem(
                 diff_id=f"d{len(diffs) + 1}",
@@ -855,6 +975,7 @@ def _compare_pair_entry(
                 bbox_2d_norm_local=bbox,
                 crop_bbox_norm_render=crop_bbox,
                 expected_surface_missing=missing_surf,
+                observed_visual_desc=obs_desc or best_desc,
             )
         )
 
@@ -890,7 +1011,7 @@ def _compare_pair_entry(
         return
 
     if (
-        label not in _META_SUMMARY_SLOTS
+        label not in _NON_COUNTABLE_SLOTS
         and ref_e.status == "present"
         and clay_e.status == "present"
         and ref_e.count is not None
@@ -1099,6 +1220,7 @@ def deterministic_compare_observations(
                                 ),
                                 evidence=[f"ref_{side_p}:present", f"ref_{side_a}:absent", f"clay_{side_p}:present", f"clay_{side_a}:present"],
                                 bbox_2d_norm_local=ce_a.bbox_2d_norm if ce_a else None,
+                                observed_visual_desc=_entry_visual_desc(re_p) or _entry_visual_desc(ce_a),
                             )
                         )
                     elif not same_pres and ce_p and ce_p.status == "absent" and ce_p.visibility == "clear":
@@ -1117,6 +1239,7 @@ def deterministic_compare_observations(
                                 evidence=[f"ref_{side_p}:present", f"ref_{side_a}:absent", f"clay_{side_p}:absent"],
                                 bbox_2d_norm_local=re_p.bbox_2d_norm,
                                 expected_surface_missing=True,
+                                observed_visual_desc=_entry_visual_desc(re_p),
                             )
                         )
                     elif same_pres and opp_abs:
@@ -1164,6 +1287,7 @@ def deterministic_compare_observations(
                             ),
                             evidence=[f"ref_{side_p}:present", f"ref_{side_a}:not_present", f"clay_{side_p}:present", f"clay_{side_a}:present"],
                             bbox_2d_norm_local=clay_opp.bbox_2d_norm,
+                            observed_visual_desc=_entry_visual_desc(ex) or ex.name,
                         )
                     )
 
@@ -1378,6 +1502,8 @@ def semantic_compare_observations(
                 sf.expected_surface_missing = True
             if sf.region_context == "full_view" and matched_dd.region_context != "full_view":
                 sf.region_context = matched_dd.region_context
+            if not sf.observed_visual_desc and matched_dd.observed_visual_desc:
+                sf.observed_visual_desc = matched_dd.observed_visual_desc
             if matched_dd.diff_id and matched_dd.diff_id not in sf.source_diff_ids:
                 sf.source_diff_ids = list(sf.source_diff_ids) + [matched_dd.diff_id]
         covered_diff_ids.update(sf.source_diff_ids)
@@ -1409,6 +1535,7 @@ def semantic_compare_observations(
                 bbox_2d_norm=dd.bbox_2d_norm_local,
                 crop_bbox_norm_render=dd.crop_bbox_norm_render,
                 expected_surface_missing=dd.expected_surface_missing,
+                observed_visual_desc=dd.observed_visual_desc,
                 supporting_evidence=list(dd.evidence),
                 evidence_sources=["stage2a_mandatory_preserved", dd.diff_id] if dd.diff_id else ["stage2a_mandatory_preserved"],
                 source_diff_ids=[dd.diff_id] if dd.diff_id else [],
@@ -1439,34 +1566,39 @@ _PROBE_SYSTEM = (
 
 
 def _build_neutral_probe_prompt(category: AssetCategory, sf: SuspectedFinding, image_role: str) -> str:
-    clean_part = re.sub(r"\([^)]*\)", "", sf.region_label).replace("_", " ").strip()
+    # Prefer actual observed visual description/shape over raw internal slot labels
+    fallback_lbl = re.sub(r"\([^)]*\)", "", sf.region_label).replace("_", " ").strip()
+    obs_target = (sf.observed_visual_desc or "").strip() or fallback_lbl
     is_clay = "clay" in image_role
     medium = "untextured neutral gray clay 3D render" if is_clay else "reference image"
     cat = sf.category.lower()
     if cat in ("fused_geometry", "hands_fingers"):
         q = (
-            f"Examine the '{clean_part}' region in this {medium}. "
-            "Are the individual digits, prongs, claws, or sub-parts clearly separated with gaps ('distinct'), "
-            "partially merged ('partially_fused'), fully merged into a solid block ('fused'), or 'unclear'?"
+            f"Examine '{obs_target}' in this {medium}. "
+            "Are the individual sub-parts, digits, prongs, claws, or ridges clearly separated with gaps ('distinct'), "
+            "partially merged ('partially_fused'), fully merged into a solid mass ('fused'), or 'unclear'?"
         )
     elif cat in ("lost_surface_detail", "surface_definition", "anatomical_deficiency"):
         q = (
-            f"Examine the surface relief/definition of '{clean_part}' in this {medium}. "
-            "Are grooves, seams, ridges, scales, or carved anatomical features crisp ('sharp'), "
+            f"Examine the surface relief/definition of '{obs_target}' in this {medium}. "
+            "Are grooves, seams, ridges, openings, scales, or carved features crisp ('sharp'), "
             "soft/flattened ('smoothed'), completely absent ('absent'), or 'unclear'? Ignore missing color or paint."
         )
     elif cat == "count_mismatch":
         q = (
-            f"Count the distinct '{clean_part}' items visible inside this {medium}. "
-            "Set 'feature_state' to 'present' (with integer 'visible_count'), 'absent', 'occluded', or 'unclear'."
+            f"Count distinct geometric structures matching '{obs_target}' visible inside this {medium}. "
+            "Set 'feature_state' to 'present' (with integer 'visible_count' >= 1), 'absent', 'occluded', or 'unclear'."
         )
     else:
         q = (
-            f"Look strictly at this single {medium} and inspect '{clean_part}'. "
-            "Is a raised/structural geometric feature matching that description 'present', 'absent' (surface clearly empty), "
+            f"Look strictly at this single {medium} and inspect for a 3D structural feature matching: '{obs_target}'. "
+            "Is it 'present' as raised/protruding/distinct geometry, 'absent' (area clearly empty/flat), "
             "'occluded', or 'unclear'? Ignore flat painted color without 3D relief."
         )
-    return f"Profile: {category.value.upper()}\n{q}\nAlso provide 'bbox_2d_norm' [x0, y0, x1, y1] (0..1) if localized, else null."
+    return (
+        f"Profile: {category.value.upper()}\n{q}\n"
+        "Set 'shape_summary' briefly (<= 10 words). Provide 'bbox_2d_norm' [x0, y0, x1, y1] (0..1) if localized, else null."
+    )
 
 
 def _classify_probe_pair(
@@ -1657,10 +1789,11 @@ def run_observe_then_compare(
     cache_dir: Path | None = None,
     gpu_manager: GpuResourceManager | None = None,
     enable_closeup_renders: bool = False,
+    custom_crop_specs: list[RegionalCropSpec] | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> ObserveCompareOutcome:
-    """Execute Observe-Then-Compare v3 end-to-end with caching, provenance, and 3D localization."""
+    """Execute Observe-Then-Compare v4 (domain-neutral + reference inventory + compact Stage 1)."""
     if render_result is None:
         raise ValueError("Standardized Blender renders are required before Observe-Then-Compare inspection.")
 
@@ -1726,12 +1859,16 @@ def run_observe_then_compare(
             obs_tasks.append((v, "full_view", "clay", cp, None))
 
     crops_dir = (cache_dir / "regional_crops") if cache_dir else (render_result.output_dir / "_regional_crops")
-    crop_specs: list[RegionalCropSpec] = propose_regional_inspection_crops(
-        category=category,
-        reference_paths=reference_paths,
-        render_result=render_result,
-        output_dir=crops_dir,
-        comparison=comparison,
+    crop_specs: list[RegionalCropSpec] = (
+        list(custom_crop_specs)
+        if custom_crop_specs is not None
+        else propose_regional_inspection_crops(
+            category=category,
+            reference_paths=reference_paths,
+            render_result=render_result,
+            output_dir=crops_dir,
+            comparison=comparison,
+        )
     )
     for cs in crop_specs:
         if cs.ref_crop_path and cs.ref_crop_path.exists():
@@ -1770,6 +1907,8 @@ def run_observe_then_compare(
     if progress_cb:
         progress_cb("Stage 2/3 Running mandatory deterministic diff & semantic enrichment…")
 
+    # Derive asset-specific component inventory strictly AFTER independent Stage 1 observations complete
+    ref_inventory = build_reference_component_inventory(observations)
     det_diffs = deterministic_compare_observations(observations, geometry=geometry_summary)
     sem_res, suspected, raw_stage2, s2_retries, _s2_inf, s2_pt, s2_ct, s2_gfb = semantic_compare_observations(
         backend=backend,
@@ -2022,11 +2161,34 @@ def run_observe_then_compare(
     mem_fn = getattr(backend, "process_memory_mb", None)
     peak_ram = mem_fn() if callable(mem_fn) else None
 
+    # Zero-difference summary & completeness synthesis (never leave summary blank when Stage 1 succeeded)
+    out_summary = (sem_res.summary or "").strip()
+    out_completeness = sem_res.facial_or_primary_completeness
+    if not det_diffs and not final_findings:
+        clay_levels = [st.observation.detail_definition_level for st in observations if "clay" in st.image_role]
+        lvl_map = {"high": "well_defined", "moderate": "partial", "low": "poor"}
+        if clay_levels:
+            from collections import Counter as _Counter
+            top_lvl, _ = _Counter(clay_levels).most_common(1)[0]
+            out_completeness = lvl_map.get(top_lvl, "uncertain")
+        iou_str = (
+            f"{comparison.mean_silhouette_iou:.3f}"
+            if (comparison is not None and comparison.mean_silhouette_iou is not None)
+            else "N/A"
+        )
+        if not out_summary:
+            out_summary = (
+                f"No structural or visual discrepancies detected across {len(render_views_used)} canonical view(s) "
+                f"(mean silhouette IoU={iou_str}; clay definition={out_completeness})."
+            )
+    elif not out_summary:
+        out_summary = f"Detected {len(final_findings)} visual discrepancy finding(s) across {len(render_views_used)} view(s)."
+
     return ObserveCompareOutcome(
         model_id=entry.model_id,
         backend_id=backend.backend_id,
-        summary=sem_res.summary,
-        completeness_label=sem_res.facial_or_primary_completeness,
+        summary=out_summary,
+        completeness_label=out_completeness,
         findings=final_findings,
         regions=regions,
         observations=observations,
@@ -2051,5 +2213,6 @@ def run_observe_then_compare(
         stage3_verdict_counts=ver_counts,
         localized_bbox_count=sum(1 for f in final_findings if f.bbox_2d_norm is not None),
         localized_3d_count=sum(1 for f in final_findings if f.affected_face_indices),
+        reference_inventory=ref_inventory,
         raw_stage2_response=raw_stage2,
     )

@@ -118,10 +118,13 @@ class RegistrationTransform(BaseModel):
 
 
 class DiscrepancyRegion(BaseModel):
-    kind: Literal["missing", "excess"]
+    kind: Literal["missing", "excess", "filled_opening", "extra_opening"]
     bbox_norm: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])  # x0, y0, x1, y1 in [0,1]
     area_ratio: float = 0.0
     pixel_count: int = 0
+    thickness_norm: float = 0.0
+    anatomical_side: str = ""
+    local_iou: float | None = None
 
 
 class ViewComparisonResult(BaseModel):
@@ -145,6 +148,9 @@ class ViewComparisonResult(BaseModel):
     contour_similarity: float = 0.0
     missing_regions: list[DiscrepancyRegion] = Field(default_factory=list)
     excess_regions: list[DiscrepancyRegion] = Field(default_factory=list)
+    ref_opening_count: int = 0
+    render_opening_count: int = 0
+    opening_regions: list[DiscrepancyRegion] = Field(default_factory=list)
     alignment_confidence: float = 0.0
     low_confidence: bool = False
     confidence_notes: list[str] = Field(default_factory=list)
@@ -156,6 +162,9 @@ class AsymmetryComparisonResult(BaseModel):
     render_lr_asymmetry_score: float | None = None
     ref_front_lr_asymmetry: float | None = None
     render_front_lr_asymmetry: float | None = None
+    ref_back_lr_asymmetry: float | None = None
+    render_back_lr_asymmetry: float | None = None
+    asymmetry_axis: str = ""
     asymmetry_consistency: float | None = None
     potential_mirrored_duplication: bool = False
     potential_missing_asymmetry: bool = False

@@ -102,19 +102,19 @@ def test_deterministic_compare_asymmetry_extras_and_occlusion() -> None:
     obs_pres = [
         _mk_obs("reference", "left", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="present"),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="present"),
         ], extras=[ExtraObservedComponent(name="custom antenna", status="present")]),
         _mk_obs("reference", "right", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="absent"),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="absent"),
         ]),
         _mk_obs("clay", "left", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="present"),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="present"),
         ]),
         _mk_obs("clay", "right", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="absent"),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="absent"),
         ]),
     ]
     d1 = deterministic_compare_observations(obs_pres)
@@ -127,19 +127,19 @@ def test_deterministic_compare_asymmetry_extras_and_occlusion() -> None:
     obs_def = [
         _mk_obs("reference", "left", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="present"),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="present"),
         ]),
         _mk_obs("reference", "right", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="absent"),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="absent"),
         ]),
         _mk_obs("clay", "left", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="present"),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="present"),
         ]),
         _mk_obs("clay", "right", [
             CanonicalSlotObservation(slot_key="overall_silhouette_profile", status="present"),
-            CanonicalSlotObservation(slot_key="upper_panel_emblem_or_ornament", status="present", bbox_2d_norm=[0.35, 0.25, 0.65, 0.45]),
+            CanonicalSlotObservation(slot_key="lateral_attachments_or_protrusions", status="present", bbox_2d_norm=[0.35, 0.25, 0.65, 0.45]),
         ]),
         _mk_obs("reference", "front", [
             CanonicalSlotObservation(slot_key="hands_and_finger_separation", status="present", count=5, separation="distinct"),
@@ -349,7 +349,7 @@ def test_meta_slots_count_zero_suppression_and_diff_dedup() -> None:
             model_id="m",
             prompt_version="obs_v3",
             observation=SingleImageObservation(
-                summary="s" * 220,
+                summary="s" * 190,
                 detail_definition_level="moderate",
                 slots=[
                     CanonicalSlotObservation(
@@ -359,20 +359,20 @@ def test_meta_slots_count_zero_suppression_and_diff_dedup() -> None:
                         visibility="clear",
                     ),
                     CanonicalSlotObservation(
-                        slot_key="panel_grooves_or_planks",
+                        slot_key="surface_grooves_recesses_and_openings",
                         status="present",
                         count=0 if role == "clay" else 4,
                         visibility="clear",
                     ),
                     CanonicalSlotObservation(
-                        slot_key="top_lid_or_upper_structure",
+                        slot_key="upper_structure_or_crown",
                         status="present",
                         count=count_lid,
                         visibility="clear",
                         bbox_2d_norm=[0.2, 0.1, 0.8, 0.4],
                     ),
                     CanonicalSlotObservation(
-                        slot_key="rear_hinges_or_fasteners",
+                        slot_key="lower_base_or_support",
                         status="outside_visible_area",
                     ),
                 ],
@@ -390,7 +390,7 @@ def test_meta_slots_count_zero_suppression_and_diff_dedup() -> None:
     assert len(diffs) == 1
     assert diffs[0].diff_id == "d1"
     assert diffs[0].kind == "count_mismatch"
-    assert diffs[0].slot_or_name == "top_lid_or_upper_structure"
+    assert diffs[0].slot_or_name == "upper_structure_or_crown"
     assert diffs[0].crop_bbox_norm_render == [0.1, 0.0, 0.9, 0.5]
 
     # Verify probe count_mismatch rejects <= 0 counts as insufficient_evidence

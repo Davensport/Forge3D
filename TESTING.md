@@ -134,6 +134,36 @@ Both models ran identically on the same v2 `1024×1024` renders, mid-gray compos
 | **4. Neg. Controls** | `scout_head_identical_clay_self` | `127.9 / 9.1 / 0.5` | `12 → 0 → 0 → [0/0/0] → 0` | `0 / 0` | **PASS** (`0` findings, `100%` specificity) |
 
 - **Verdict**: Major engineering breakthroughs on **memory stability (`98.5% → 72.7%` peak RAM)**, **schema compliance (`0` retries)**, **caching (`21.4×`)**, **localization (`0% → 100%` 2D bboxes)**, and **real-asset detection** (chest dup gem, Drake eyes/scales/claws, Scout Human facial defects, unseen holdout shape-swap & duplicated top fin). **Still NOT production-ready** because precision/recall on generic props/machinery fall short of the `≥90% / ≥80%` engineering targets due to chest-biased canonical slot labels causing Stage 1/3 probe misinterpretation.
+- **Reconciliation Audit of v4 Findings (`27` vs `33` vs `37`)**: Auditing `validation_summary.json` directly:
+  - Total entries across all 4 listed JSON sections (`suite1`=16, `suite2`=10, `suite3`=7, `suite4`=4): **`37`** (because `clean_asym_control` [2] and `holdout_clean_lighting_control` [2] were duplicated in `suite4_negative_controls`).
+  - Unique findings across the **13 unique assets**: **`33`** (`15` `confirmed`, `18` `uncertain`; `33/33` bbox coverage, `32/33` 3D faces). Stage 3 audit records across unique assets: `24` confirmed, `22` uncertain, `72` rejected.
+  - The prior report's `27` was an arithmetic error summing the prose bullets — `33` unique (`37` with 2 repeated controls) is exact.
+
+### Milestone 3E v5 — Hybrid Inspection Architecture (`scripts/run_phase3e_hybrid_validation.py`, Phase 3B+ CV + Domain-Neutral `obs_v5` + `hybrid.py`)
+
+Validated via a 3-tier strategy (**zero extra downloads**; production code **frozen** before generating & evaluating the fresh Tier-3 holdout assets; prior `v4` holdout assets explicitly classified as regression, NOT unseen):
+
+- **Defect-Class Detectability Boundaries (Deterministic Phase 3B+ CV)**:
+  - **Reliably detected**: Missing/excess outer-silhouette protrusions (`area_ratio >= 2.2%`, thickness-filtered), filled/extra interior through-openings (`cv2.RETR_CCOMP`), front/back and L/R mirrored-duplication asymmetry drops, and shape swaps altering silhouette envelope.
+  - **Cannot reliably detect from silhouettes alone**: Interior surface seams/grooves (`fused_geometry`), flat painted/textured details with no 3D relief, and facial/eye/mouth relief inside an unchanged head silhouette (handled by VLM + `analyze_clay_surface_relief()`).
+- **Regression, Desktop GPU & Memory Verification**:
+  - Offscreen pytest: **`67 passed, 1 skipped in 56.08s`** (`0` regressions).
+  - Visible GPU desktop validation (`scripts/validate_phase3_desktop.py`): **`max_stall_ms=141.2 ms`, `stalls_over_250ms=0`, `gl_errors=0`** (`5` findings, `7.96s`, `mean_iou=0.9263`). Preserved `gui_freeze_dumps.log` traced the intermittent `2.15–3.38s` startup stall to `win.show()` → `GLViewportWidget.resizeEvent` (NVIDIA OpenGL 3.3 Core driver init right after heavy CUDA/llama.cpp runs).
+  - Resource Envelope (37m40s Tier-3 run): load `8.37s` (`1,285.0 MiB` RSS post-load), peak `llama-server` RSS `9,693.1 MiB`, **peak RAM `23,766.2 / 31,841.8 MiB (74.6%)`** (`8,075.6 MiB` free), swap flat (`1,029.2 MiB`), peak VRAM `14,462.0 MiB` (`1,600 MiB` free), clean shutdown (`2,189 MiB` VRAM, `12,335 MiB` RAM, `0` orphans).
+  - Schema & Speed: **`1` retry / `0` grammar fallbacks** across `17` unique assets (`220` Stage 1 obs, mean **`8.56s/img`** vs `10–17s/img` in `v4`); warm cache (`Treasure Chest`): `244.2s → 23.3s` (`s1=0.11s`, `32/32` hits, **`10.5×`**).
+- **Deterministic-Only vs VLM-Only vs Hybrid Comparison (9 Unique Controlled Defect Assets + 4 Negative Controls)**:
+
+| Engine / Mode | Unique-Defect TP | FP (non-rejected) | FN | Precision | Recall | F1 | Clean Controls (4) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Deterministic-Only (CV)** | `8` | `0` | `1` *(interior `fused_geometry`)* | **`100.0%`** | `88.9%` | **`94.1%`** | **`0/4` FP** |
+| **VLM-Only (`obs_v5`, all non-rej)** | `7` | `10` | `2` | `41.2%` | `77.8%` | `53.8%` | `1` uncertain FP |
+| **VLM-Only (`obs_v5`, confirmed)** | `2` | `3` | `7` | `40.0%` | `22.2%` | `28.6%` | `0/4` confirmed |
+| **Hybrid (all non-rejected)** | **`9`** | `10` *(all VLM-only)* | **`0`** | `47.4%` | **`100.0%`** | `64.3%` | **`0` confirmed / `0` crit** |
+| **Hybrid (confirmed-only)** | `3` | `3` | `6` | `50.0%` | `33.3%` | `40.0%` | **`0/4` confirmed** |
+
+- **Fresh Unseen Tier-3 Holdout — Coverage vs Measured Localization Accuracy (`gt_masks` + `gt_metadata.json`)**:
+  - **Coverage**: `12/12` (`100%`) bbox coverage, `12/12` (`100%`) 3D-projected or honest-missing tag.
+  - **Measured Accuracy**: **`4/4` (`100%`)** on CV-backed detections (`t3_missing_arch_opening`: `f3d_ov=1.0`, `side_ok=True`; `t3_duplicated_rear_exhaust`: `rec=0.9855`, `f3d_ov=1.0`, `side_ok=True`; `t3_missing_lower_stabilizer`: `rec=0.9605`, `miss_hon=True`, `side_ok=True`) vs **`0/8` (`0%`)** on VLM-only items (**`4/12` = `33.3%`** overall).
 
 ### Selective Runs
 

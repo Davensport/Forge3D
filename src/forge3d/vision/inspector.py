@@ -728,6 +728,7 @@ class VisionInspector:
         cache_dir: Path | None = None,
         gpu_manager: GpuResourceManager | None = None,
         enable_closeup_renders: bool = False,
+        custom_crop_specs: Any = None,
         cancel_event: threading.Event | None = None,
         progress_cb: Any = None,
     ):
@@ -748,6 +749,7 @@ class VisionInspector:
             cache_dir=cache_dir,
             gpu_manager=gpu_manager,
             enable_closeup_renders=enable_closeup_renders,
+            custom_crop_specs=custom_crop_specs,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
         )
