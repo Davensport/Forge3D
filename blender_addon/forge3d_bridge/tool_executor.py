@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import asymmetric_test_asset, geometry_ops, inspection_render, potion_bottle
+from . import asymmetric_test_asset, geometry_ops, inspection_render, potion_bottle, repair_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -107,7 +107,55 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         float(p.get("ratio", 0.5)),
     ),
     "smooth_normals": lambda p: geometry_ops.smooth_normals(p.get("object_name", "")),
-    "recalculate_normals": lambda p: geometry_ops.recalculate_normals(p.get("object_name", "")),
+    "recalculate_normals": lambda p: repair_ops.recalculate_normals_safe(
+        p.get("object_name", ""),
+        bool(p.get("skip_open_thin_shells", True)),
+    ),
+    "clean_degenerate_geometry": lambda p: repair_ops.clean_degenerate_geometry(
+        p.get("object_name", ""),
+        float(p.get("area_eps", 1e-10)),
+        float(p.get("edge_eps", 1e-7)),
+        float(p.get("max_face_drop_ratio", 0.01)),
+        p.get("target_face_indices"),
+    ),
+    "remove_doubles_safe": lambda p: repair_ops.remove_doubles_safe(
+        p.get("object_name", ""),
+        float(p.get("distance", 0.0)),
+        bool(p.get("preserve_uv_seams", True)),
+        bool(p.get("preserve_sharp_edges", True)),
+        bool(p.get("preserve_material_boundaries", True)),
+        bool(p.get("preserve_separate_closed_components", True)),
+    ),
+    "fill_small_holes": lambda p: repair_ops.fill_small_holes(
+        p.get("object_name", ""),
+        int(p.get("max_sides", 16)),
+        float(p.get("max_hole_area_ratio", 0.02)),
+        bool(p.get("require_predominantly_closed", True)),
+        float(p.get("max_boundary_edge_ratio", 0.15)),
+        int(p.get("max_loops_to_fill", 8)),
+        p.get("protected_bounds_blender"),
+    ),
+    "remove_small_floaters_guarded": lambda p: repair_ops.remove_small_floaters_guarded(
+        p.get("object_name", ""),
+        float(p.get("max_face_ratio", 0.005)),
+        float(p.get("max_span_ratio", 0.08)),
+        float(p.get("max_area_ratio", 0.005)),
+        bool(p.get("preserve_symmetric_pairs", True)),
+        p.get("protected_bounds_blender"),
+        p.get("allowed_component_bboxes_blender"),
+    ),
+    "boolean_carve_region": lambda p: repair_ops.boolean_carve_region(
+        p.get("object_name", ""),
+        str(p.get("cutter_kind", "contour_prism")),
+        p.get("polygon_3d_blender"),
+        p.get("extrude_vector_blender"),
+        p.get("center_blender"),
+        p.get("extents_blender"),
+        p.get("axis_blender"),
+        str(p.get("solver", "EXACT")),
+        p.get("protected_bounds_blender"),
+        bool(p.get("clean_local_degenerates", True)),
+    ),
     "assign_pbr_material": lambda p: geometry_ops.assign_pbr_material(
         p.get("object_name", ""),
         p.get("material_name", "ForgeMaterial"),

@@ -1,12 +1,12 @@
 # Forge3D — Phase 3 Closure Review & Phase 4 Architectural Plan
 
-**Status**: Architectural Planning & Documentation Pass *(Phase 4 Implementation NOT Started)*  
+**Status**: **Milestone 4A Implemented & Verified** *(Milestones 4B–4D Pending Approval)*  
 **Last Updated**: 2026-12-26  
 **Selected Direction**: **Deterministic-First Hybrid Inspection & Transactional Refinement Architecture**  
 **Target Hardware**: Windows 11 · AMD Ryzen 9 7900X · NVIDIA RTX 4070 Ti SUPER (16 GB VRAM) · 32 GB DDR5 · Blender 5.2.3 LTS
 
 > [!IMPORTANT]
-> This document formally closes the Phase 3 exploratory cycle with an honest readiness classification and defines the proposed **Phase 4** architecture. Nothing in Phase 4 is implemented yet. Every section explicitly distinguishes **Existing (Phases 1–3E)** capabilities from **Proposed Future (Phase 4+)** work.
+> **Milestone 4A** (transactional refinement loop, Authority Gate, `WorkingCopySandbox`, `RepairTransaction`, 6 guarded Blender 5.2 repair ops, SQLite `refinement_runs`/`refinement_steps`, crash recovery, and visual proof validation) is **complete and verified** (`18/18` checks PASS, `0` AI-only authorizations, `0` negative-control edits, `79 passed, 1 skipped` pytest, `max_stall_ms=198.5 ms`, `0` GL errors). Milestones 4B–4D remain pending approval.
 
 ---
 

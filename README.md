@@ -4,7 +4,7 @@
 
 It is designed for artist-directed and future autonomous 3D asset creation with **no mandatory cloud services, paid APIs, external accounts, or asset uploads**.
 
-> **Status**: Phases 1/1.1, 2/2.1, and 3A–3E are implemented and evaluated. Forge3D has adopted a **deterministic-first hybrid inspection architecture** (deterministic mesh & CV layers validated; uncorroborated VLM findings remain advisory-only). See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) for the Phase 3 closure review and proposed Phase 4 plan *(implementation not started)*.
+> **Status**: Phases 1/1.1, 2/2.1, 3A–3E, and **Phase 4 Milestone 4A** (transactional, deterministic-first refinement engine & guarded Blender 5.2 repair ops) are implemented and verified. Default mode remains `suggest_only`; Milestone 4B is pending explicit approval. See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) and [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ---
 

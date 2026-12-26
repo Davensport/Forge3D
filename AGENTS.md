@@ -8,9 +8,9 @@ This file documents the invariants, architecture, commands, and workflows that A
 
 **Forge3D** is a local, offline-first, AI-assisted 3D asset creation studio for **Windows 11**, built with **PySide6**, an **OpenGL 3.3 Core** viewport, an authenticated **Blender 5.2 LTS** IPC bridge, isolated local **Hunyuan3D-2mv** image-to-3D generation, and Phase 3 geometry/silhouette inspection & local VLM infrastructure.
 
-- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), and Phase 3A–3D (standardized rendering, geometry/silhouette analysis, depth-aware regions/reporting/UI, GPU resource manager & local VLM adapters) are **complete and verified**.
-- **Active Gate**: **Milestone 3E** (real local VLM benchmarks with `Qwen/Qwen3-VL-8B-Instruct-GGUF` + `llama.cpp` CUDA 12.4 runtime) is **pending explicit user approval** before downloading any VLM weights or binaries.
-- **Scope Rule**: Do **not** download VLM weights/binaries or begin Phase 4 / Phase 4.5 autonomous sculpting or regional reconstruction unless the user explicitly asks.
+- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestone 4A** (transactional deterministic-first refinement engine, 6 guarded Blender 5.2 repair ops, SQLite refinement persistence, crash recovery, and visual proof validation) are **complete and verified**.
+- **Active Gate**: **Milestone 4B** (protected deformation vertex-group masks, smooth-shading GLB re-export fix, and silhouette envelope correction) is **pending explicit user approval**.
+- **Scope Rule**: Do **not** download additional models/runtimes or begin Milestone 4B, 4C, 4D, Phase 4.5, or texturing unless the user explicitly asks.
 
 ---
 
@@ -93,6 +93,8 @@ Forge3D/
     generation/                   # Preprocessing, O(F) validator, worker_server, job runner & backends/
     inspection/                   # Standardized render wrapper, O(F) geometry, silhouette comparison,
                                   #   depth-aware regions, reports, scoring, HTML/JSON export, agent_interface
+    refinement/                   # Phase 4A sandbox, clustering, authority gate, cutter, evaluator,
+                                  #   RepairTransaction, RefinementEngine, visual_report & eval-only fixtures
     vision/                       # Prompts, structured inspector, vision_worker_server & backends/
     references/                   # 9 canonical slots & OpenCV non-destructive processor
     tools/                        # Allowlisted Pydantic-validated ToolRegistry

@@ -1,0 +1,301 @@
+"""Pydantic v2 schemas for Milestone 4A transactional deterministic-first refinement."""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from forge3d.core.models import new_id, utc_now_iso
+
+
+class EvidenceTier(str, Enum):
+    """Formal Phase 4 evidence authority tier (strictly distinct from operation risk tier)."""
+
+    TIER_1_VERIFIED = "tier1_verified"
+    TIER_2_SUSPECTED = "tier2_suspected"
+    TIER_3_AI_OBSERVATION = "tier3_ai_observation"
+
+
+class EvidenceQuality(str, Enum):
+    """Objective provenance class independent of detector confidence score."""
+
+    MEASURED_EXACT = "measured_exact"
+    CV_CORROBORATED = "cv_corroborated"
+    CV_SINGLE_VIEW = "cv_single_view"
+    AI_SEMANTIC_ONLY = "ai_semantic_only"
+    HUMAN_CONFIRMED = "human_confirmed"
+
+
+class LocalizationAccuracyClass(str, Enum):
+    """Spatial anchor reliability classification."""
+
+    EXACT_INDICES = "exact_indices"
+    CV_MASK_ANCHORED = "cv_mask_anchored"
+    PROJECTED_DEPTH_VERIFIED = "projected_depth_verified"
+    COARSE_BBOX_ONLY = "coarse_bbox_only"
+    UNLOCALIZED = "unlocalized"
+
+
+class OperationRiskTier(str, Enum):
+    """Operation-level modification risk classification (distinct from evidence tier)."""
+
+    T0 = "T0"  # Hygiene / minimal
+    T1 = "T1"  # Low-risk localized
+    T2 = "T2"  # Moderate geometric (controlled validation proof only in 4A)
+    T3 = "T3"  # High-risk structural (out of scope for auto in 4A)
+    T4 = "T4"  # Specialized / Phase 4.5+
+
+
+class ApprovalMode(str, Enum):
+    """Explicit user-controlled refinement authorization policy."""
+
+    SUGGEST_ONLY = "suggest_only"
+    APPROVE_EACH = "approve_each"
+    SUPERVISED_AUTO_SAFE = "supervised_auto_safe"
+    BOUNDED_AUTO_VERIFIED = "bounded_auto_verified"
+    CONTROLLED_VALIDATION_T2 = "controlled_validation_t2"
+
+
+class TransactionState(str, Enum):
+    """Journaled lifecycle states of a single repair transaction."""
+
+    PREPARED = "prepared"
+    EXECUTING = "executing"
+    REINSPECTING = "reinspecting"
+    COMMITTING = "committing"
+    COMMITTED = "committed"
+    ROLLING_BACK = "rolling_back"
+    ROLLED_BACK = "rolled_back"
+    RECOVERED_ROLLED_BACK = "recovered_rolled_back"
+    DECLINED = "declined"
+
+
+class DefectCluster(BaseModel):
+    """Consolidated physical defect target combining multi-view and multi-channel findings."""
+
+    cluster_id: str = Field(default_factory=lambda: new_id("cls"))
+    defect_class: str
+    region_label: str = "Global"
+    primary_view: str = ""
+    corroborating_views: list[str] = Field(default_factory=list)
+    anatomical_side: str = ""
+    bbox_2d_norm: list[float] | None = None
+    bboxes_by_view: dict[str, list[float]] = Field(default_factory=dict)
+    bounds_3d_blender: list[list[float]] | None = None
+    bounds_3d_gltf: list[list[float]] | None = None
+    affected_face_indices: list[int] = Field(default_factory=list)
+    affected_vertex_indices: list[int] = Field(default_factory=list)
+    area_ratio: float = 0.0
+    thickness_norm: float = 0.0
+    alignment_confidence: float = 0.0
+    asymmetry_corroborated: bool = False
+    # Decoupled authority properties (NEVER collapsed into a single float)
+    detector_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    evidence_tier: EvidenceTier = EvidenceTier.TIER_2_SUSPECTED
+    evidence_quality: EvidenceQuality = EvidenceQuality.CV_SINGLE_VIEW
+    localization_class: LocalizationAccuracyClass = LocalizationAccuracyClass.UNLOCALIZED
+    human_confirmed: bool = False
+    # Non-lossy preservation of all merged findings & AI commentary
+    linked_finding_ids: list[str] = Field(default_factory=list)
+    evidence_provenance: list[str] = Field(default_factory=list)
+    ai_notes: list[str] = Field(default_factory=list)
+    mesh_version_id: str = ""
+    description: str = ""
+
+
+class AlignmentCompatibilityResult(BaseModel):
+    """Result of checking reference-to-render camera alignment and perspective compatibility."""
+
+    compatible: bool = False
+    views_checked: list[str] = Field(default_factory=list)
+    min_alignment_confidence: float = 0.0
+    min_aspect_ratio_ratio: float = 0.0
+    min_proportion_agreement: float = 0.0
+    perspective_distortion_score: float = 0.0
+    known_aligned_camera: bool = False
+    reasons: list[str] = Field(default_factory=list)
+
+
+class ProtectedRegionSpec(BaseModel):
+    """3D bounding region (Blender Z-up world coordinates) or component lock protecting geometry."""
+
+    region_id: str = Field(default_factory=lambda: new_id("lock"))
+    label: str
+    bounds_3d_blender: list[list[float]]  # [[min_x, min_y, min_z], [max_x, max_y, max_z]]
+    reason: str = ""
+    hard_lock: bool = True
+    tolerance_displacement_norm: float = 1e-4
+
+
+class ProtectedRegionEvaluation(BaseModel):
+    """Post-edit spatial correspondence check across protected regions and unrelated areas."""
+
+    intact: bool = True
+    protected_mask_iou: float | None = None
+    view_mask_ious: dict[str, float] = Field(default_factory=dict)
+    max_locked_displacement_norm: float = 0.0
+    locked_region_displacements: dict[str, float] = Field(default_factory=dict)
+    preserved_component_count: int = 0
+    lost_component_labels: list[str] = Field(default_factory=list)
+    failure_reasons: list[str] = Field(default_factory=list)
+
+
+class CutterVolumeSpec(BaseModel):
+    """Validated shape-aware 3D cutting volume for controlled T2 boolean carving."""
+
+    safe: bool = False
+    cutter_kind: Literal["contour_prism", "box", "cylinder"] = "contour_prism"
+    source_view: str = ""
+    polygon_2d_render_norm: list[list[float]] = Field(default_factory=list)
+    polygon_3d_blender: list[list[float]] = Field(default_factory=list)
+    extrude_vector_blender: list[float] | None = None
+    center_blender: list[float] | None = None
+    extents_blender: list[float] | None = None
+    axis_blender: list[float] | None = None
+    depth_min: float = 0.0
+    depth_max: float = 0.0
+    min_border_thickness_norm: float = 0.0
+    rear_geometry_detected: bool = False
+    cutter_bounds_blender: list[list[float]] | None = None
+    solver: Literal["EXACT", "FLOAT", "MANIFOLD"] = "EXACT"
+    decline_reasons: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class RepairProposal(BaseModel):
+    """Proposed operation bound to a consolidated DefectCluster."""
+
+    proposal_id: str = Field(default_factory=lambda: new_id("prop"))
+    cluster_id: str
+    defect_class: str
+    operation_name: str
+    risk_tier: OperationRiskTier
+    params: dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+    requires_reference_alignment: bool = False
+    cutter_spec: CutterVolumeSpec | None = None
+    target_bboxes_by_view: dict[str, list[float]] = Field(default_factory=dict)
+
+
+class AuthorizationDecision(BaseModel):
+    """Deterministic Authority Gate verdict for a proposed repair."""
+
+    authorized: bool = False
+    eligible_for_suggestion: bool = True
+    evidence_tier: EvidenceTier
+    risk_tier: OperationRiskTier
+    approval_mode: ApprovalMode
+    operation_name: str
+    cluster_id: str
+    blocking_reasons: list[str] = Field(default_factory=list)
+
+
+class RefinementBudget(BaseModel):
+    """Execution, iteration, disk, and stall safety budgets."""
+
+    max_steps_per_run: int = Field(default=12, ge=1, le=200)
+    max_attempts_per_cluster: int = Field(default=3, ge=1, le=10)
+    max_wall_seconds: float = Field(default=300.0, gt=0.0)
+    operation_timeout_seconds: float = Field(default=90.0, gt=0.0)
+    max_disk_mb: float = Field(default=1024.0, gt=10.0)
+    max_checkpoints_retained: int = Field(default=10, ge=2, le=100)
+    stall_epsilon: float = Field(default=1e-4, ge=0.0)
+    stall_consecutive_limit: int = Field(default=2, ge=1, le=10)
+
+
+class CategoryCheckResult(BaseModel):
+    """Individual mandatory acceptance/rejection category result."""
+
+    key: str
+    label: str
+    passed: bool
+    mandatory: bool = True
+    measured_value: str = ""
+    threshold: str = ""
+    detail: str = ""
+
+
+class AcceptanceVerdict(BaseModel):
+    """Multi-category acceptance oracle verdict (no aggregate score can hide a regression)."""
+
+    accepted: bool = False
+    target_metric_name: str = ""
+    target_metric_before: float = 0.0
+    target_metric_after: float = 0.0
+    target_metric_delta: float = 0.0
+    category_checks: list[CategoryCheckResult] = Field(default_factory=list)
+    rejection_reasons: list[str] = Field(default_factory=list)
+    protected_eval: ProtectedRegionEvaluation = Field(default_factory=ProtectedRegionEvaluation)
+
+
+class RefinementStepRecord(BaseModel):
+    """Persisted record of a single refinement transaction or declined proposal."""
+
+    id: str = Field(default_factory=lambda: new_id("rstep"))
+    run_id: str
+    step_index: int
+    cluster_id: str
+    defect_class: str
+    evidence_tier: str
+    evidence_quality: str
+    localization_class: str
+    operation_name: str
+    risk_tier: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    tx_state: TransactionState = TransactionState.PREPARED
+    verdict: str = "pending"  # accepted, rejected, declined, rolled_back, error, cancelled, timeout
+    blocking_reasons: list[str] = Field(default_factory=list)
+    rejection_reasons: list[str] = Field(default_factory=list)
+    rollback_reason: str = ""
+    attempt_number: int = 1
+    pre_checkpoint_path: str = ""
+    post_checkpoint_path: str = ""
+    candidate_glb_path: str = ""
+    metrics_before: dict[str, Any] = Field(default_factory=dict)
+    metrics_after: dict[str, Any] = Field(default_factory=dict)
+    protected_eval: dict[str, Any] = Field(default_factory=dict)
+    operation_ms: float = 0.0
+    render_ms: float = 0.0
+    eval_ms: float = 0.0
+    rollback_ms: float = 0.0
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class RefinementRunSummary(BaseModel):
+    """Complete summary of a single RefinementEngine execution."""
+
+    run_id: str = Field(default_factory=lambda: new_id("rrun"))
+    project_name: str = ""
+    original_mesh_path: str
+    original_sha256: str
+    original_sha256_after: str = ""
+    original_integrity_verified: bool = True
+    final_mesh_path: str = ""
+    final_sha256: str = ""
+    final_blend_path: str = ""
+    approval_mode: ApprovalMode = ApprovalMode.SUGGEST_ONLY
+    is_isolated_validation_fixture: bool = False
+    status: str = "running"  # running, completed, suggest_only_complete, cancelled, failed, recovered_rolled_back
+    total_steps: int = 0
+    accepted_steps: int = 0
+    rejected_steps: int = 0
+    declined_steps: int = 0
+    rollback_count: int = 0
+    recovery_count: int = 0
+    ai_only_authorized_count: int = 0
+    wall_seconds: float = 0.0
+    peak_rss_mb: float = 0.0
+    sandbox_disk_mb: float = 0.0
+    clusters: list[DefectCluster] = Field(default_factory=list)
+    proposals: list[RepairProposal] = Field(default_factory=list)
+    decisions: list[AuthorizationDecision] = Field(default_factory=list)
+    steps: list[RefinementStepRecord] = Field(default_factory=list)
+    initial_metrics: dict[str, Any] = Field(default_factory=dict)
+    final_metrics: dict[str, Any] = Field(default_factory=dict)
+    preserved_ai_observations: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

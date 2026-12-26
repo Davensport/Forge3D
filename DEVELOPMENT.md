@@ -33,6 +33,7 @@ Forge3D/
     models/                       # Model catalog, resumable downloader & ModelManagerService
     generation/                   # Phase 2 preprocessor, validator, worker_server, backends, job_runner
     inspection/                   # Phase 3 renderer, O(F) geometry, CV comparison, hybrid fusion, regions, reports, eval_metrics
+    refinement/                   # Phase 4A sandbox, clustering, authority, cutter, evaluator, transaction, engine, visual_report, fixtures
     vision/                       # Phase 3D/3E prompts, Observe-Then-Compare v5, loopback llama.cpp/external/transformers backends
     references/                   # 9-slot definitions & OpenCV processor
     tools/                        # Extensible Pydantic-validated tool registry
