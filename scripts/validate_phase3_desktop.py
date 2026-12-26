@@ -48,9 +48,15 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="forge3d_p3_desktop_") as td:
         tmp = Path(td)
-        settings = AppSettings.load()
-        settings.default_projects_dir = str(tmp / "Projects")
-        settings.default_export_dir = str(tmp / "Exports")
+        # Capture read-only host tool paths before isolating FORGE3D_CONFIG_DIR
+        host_settings = AppSettings.load()
+        os.environ["FORGE3D_CONFIG_DIR"] = str(tmp / "cfg")
+        settings = AppSettings(
+            default_projects_dir=str(tmp / "Projects"),
+            default_export_dir=str(tmp / "Exports"),
+            models_dir=host_settings.models_dir,
+            blender_executable=host_settings.blender_executable,
+        )
         win = MainWindow(settings=settings, start_monitor=False)
         win.resize(1520, 920)
         win.show()

@@ -18,7 +18,11 @@ from forge3d.models.catalog import get_model_catalog, get_model_entry
 from forge3d.models.downloader import validate_gguf_header
 from forge3d.vision.backends.base import VisionBackendAdapter, VisionMalformedOutputError
 from forge3d.vision.backends.external_openai_backend import ExternalOpenAIVisionBackend
-from forge3d.vision.backends.llamacpp_backend import LlamaCppVisionBackend, build_multimodal_messages
+from forge3d.vision.backends.llamacpp_backend import (
+    LlamaCppVisionBackend,
+    _encode_image_data_uri,
+    build_multimodal_messages,
+)
 from forge3d.vision.inspector import VisionInspector, parse_vision_json_response
 from forge3d.vision.prompts import CATEGORY_CHECKLISTS, SYSTEM_PROMPT, build_inspection_user_prompt
 
@@ -274,3 +278,147 @@ def test_llamacpp_payload_defaults_temperature_and_presence_penalty(tmp_path: Pa
     assert payload["temperature"] == 0.1
     assert payload["presence_penalty"] == 0.0
     assert payload["stream"] is False
+
+
+def test_rgba_data_uri_composites_onto_neutral_mid_gray(tmp_path: Path) -> None:
+    import base64
+    import io
+
+    p = tmp_path / "transparent.png"
+    im = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    # Opaque white dot at center
+    im.putpixel((16, 16), (255, 255, 255, 255))
+    im.save(p)
+
+    uri = _encode_image_data_uri(p)
+    assert uri.startswith("data:image/png;base64,")
+    raw = base64.b64decode(uri.split(",", 1)[1])
+    with Image.open(io.BytesIO(raw)) as out:
+        assert out.mode == "RGB"
+        assert out.getpixel((0, 0)) == (128, 128, 128)
+        assert out.getpixel((16, 16)) == (255, 255, 255)
+
+
+def test_schema_rejects_missing_view_name_and_global_bbox_label() -> None:
+    # Missing view_name on region MUST fail validation (no silent 'front' fallback)
+    bad_region = json.dumps(
+        {
+            "summary": "ok",
+            "facial_or_primary_completeness": "well_defined",
+            "findings": [],
+            "regions_of_interest": [
+                {"label": "Side Handle", "bbox_2d_norm": [0.2, 0.2, 0.5, 0.5]}
+            ],
+        }
+    )
+    with pytest.raises(VisionMalformedOutputError):
+        parse_vision_json_response(bad_region, valid_views=["front", "left"])
+
+    # Generic 'Global' region_label WITH bbox_2d_norm MUST fail validation
+    bad_global = json.dumps(
+        {
+            "summary": "ok",
+            "facial_or_primary_completeness": "partial",
+            "findings": [
+                {
+                    "category": "facial_features",
+                    "region_label": "Global",
+                    "view_name": "front",
+                    "description": "Face is soft.",
+                    "bbox_2d_norm": [0.3, 0.1, 0.7, 0.3],
+                }
+            ],
+            "regions_of_interest": [],
+        }
+    )
+    with pytest.raises(VisionMalformedOutputError):
+        parse_vision_json_response(bad_global, valid_views=["front", "left"])
+
+    # Invalid view_name outside rendered views MUST fail validation
+    bad_view = json.dumps(
+        {
+            "summary": "ok",
+            "facial_or_primary_completeness": "partial",
+            "findings": [
+                {
+                    "category": "surface_definition",
+                    "region_label": "Rear Panel",
+                    "view_name": "top",
+                    "description": "Soft panel.",
+                    "bbox_2d_norm": [0.2, 0.2, 0.8, 0.8],
+                }
+            ],
+            "regions_of_interest": [],
+        }
+    )
+    with pytest.raises(VisionMalformedOutputError):
+        parse_vision_json_response(bad_view, valid_views=["front", "left"])
+
+    # multi_view is allowed ONLY when bbox_2d_norm is null
+    ok_multi = json.dumps(
+        {
+            "summary": "ok",
+            "facial_or_primary_completeness": "partial",
+            "findings": [
+                {
+                    "category": "surface_definition",
+                    "region_label": "Overall Surface",
+                    "view_name": "multi_view",
+                    "description": "Smooth across all views.",
+                    "bbox_2d_norm": None,
+                }
+            ],
+            "regions_of_interest": [],
+        }
+    )
+    parsed = parse_vision_json_response(ok_multi, valid_views=["front", "left"])
+    assert parsed.findings[0].view_name == "multi_view"
+    assert parsed.findings[0].bbox_2d_norm is None
+
+
+def test_generalizable_regional_crop_proposals(tmp_path: Path) -> None:
+    from forge3d.inspection.regional import propose_regional_inspection_crops
+
+    def _mk(name: str, box: tuple[int, int, int, int]) -> Path:
+        p = tmp_path / name
+        im = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+        for y in range(box[1], box[3]):
+            for x in range(box[0], box[2]):
+                im.putpixel((x, y), (140, 140, 145, 255))
+        im.save(p)
+        return p
+
+    # Tall full-body silhouette (height 160 / width 80 = 2.0 > 1.35)
+    f_clay = _mk("f_clay.png", (60, 20, 140, 180))
+    f_ref = _mk("f_ref.png", (55, 18, 145, 182))
+    l_clay = _mk("l_clay.png", (40, 40, 160, 160))
+    r_clay = _mk("r_clay.png", (40, 40, 160, 160))
+
+    ren = InspectionRenderResult(
+        cache_key="k",
+        output_dir=tmp_path,
+        cameras_json_path=tmp_path / "cameras.json",
+        resolution=200,
+        views=["front", "left", "right"],
+        passes=["clay"],
+        files={"front": {"clay": str(f_clay)}, "left": {"clay": str(l_clay)}, "right": {"clay": str(r_clay)}},
+        cameras={},
+        normalization={},
+    )
+    char_crops = propose_regional_inspection_crops(
+        category=AssetCategory.CHARACTER,
+        reference_paths={"front": f_ref},
+        render_result=ren,
+        output_dir=tmp_path / "crops_char",
+    )
+    assert len(char_crops) == 3
+    assert all(c.clay_crop_path.exists() and c.ref_crop_path and c.ref_crop_path.exists() for c in char_crops)
+
+    prop_crops = propose_regional_inspection_crops(
+        category=AssetCategory.PROP,
+        reference_paths={"front": f_ref},
+        render_result=ren,
+        output_dir=tmp_path / "crops_prop",
+    )
+    assert any(c.view_name == "left" for c in prop_crops)
+    assert any(c.view_name == "right" for c in prop_crops)

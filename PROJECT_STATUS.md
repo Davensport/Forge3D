@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis *(Milestones 3A–3D Complete; Option A Qwen4 Milestone 3E Evaluated — Awaiting Decision on Qwen3-VL Download)*  
+**Current Phase**: Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis *(Milestones 3A–3D Complete; Controlled 3E Comparison of Qwen4 vs Qwen3-VL-8B Complete — Single-Image Observe-Then-Compare Architecture Needed Before Marking Phase 3 Production-Ready)*  
 **Last Updated**: 2026-12-26  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
@@ -52,24 +52,25 @@
 - `D:\Forge3D\.venv-ai`: `4.83 GiB` (`5.19 GB`)
 - `H:\Forge3D\Models\tencent\Hunyuan3D-2mv`: `4.59 GiB` (`4.93 GB`, only approved primary model files)
 - `H:\Forge3D\Models\AtomicChat\Qwen4-35B-A3B-Uncensored-GGUF`: `0.84 GiB` (`899.3 MB`, authorized `mmproj-Qwen4-35B-A3B-F16.gguf` only)
+- `H:\Forge3D\Models\Qwen\Qwen3-VL-8B-Instruct-GGUF`: `9.19 GiB` (`9,868.5 MB`, authorized `Q8_0` + `F16 mmproj`, SHA-256 verified)
 - `H:\Forge3D\Projects\Phase2_Asymmetric_Benchmark`: `0.13 GiB` (`0.14 GB`)
 - Free disk space: `D:` `857.70 GiB`, `H:` `1,851.42 GiB`
 
-### Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis (3A–3D Complete; 3E Awaiting VLM Weight Approval)
+### Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis (3A–3D Complete; 3E Controlled Comparison Complete)
 - [x] **3A — Standardized Rendering & Viewport/UI Upgrades**: 10-angle nondestructive Blender 5.2 inspection suite (`clay`, `silhouette`, 16-bit linear `depth`, `normal`, `ao`, `wireframe`, `original_material`) with content-addressed cache and `cameras.json`; 5 viewport lighting presets + Clay shader + exposure + grid-below-asset + fixed progress/ETA resets + on-demand Blender EEVEE Studio Preview.
 - [x] **3B — Deterministic Geometry & Reference Comparison**: `O(F)` / `O(F log F)` topology inspection (confirmed defects vs possible floaters) + isotropic silhouette registration (fixed 1024-vs-512 scale mismatch bug!), Red/Blue missing/excess overlays, and left/right asymmetry consistency checking.
 - [x] **3C — Regions, Reporting, Scoring & Inspect UI**: Depth-aware 2D→3D projection (strictly excluding occluded back faces), manual rectangular ROI dialog & regional ref provenance, Pydantic schemas, SQLite `inspections` table, JSON/HTML export, transparent 8-indicator Quality Scorecard (`N/A` when unmeasured), candidate report diffs, read-only Phase 4/4.5 agent interfaces, and full `InspectionPanel` workspace.
 - [x] **3D — GPU Resource Manager & Local VLM Architecture**: `GpuResourceManager` (sequential VRAM unloading, reserve, pinning, OOM recovery), interchangeable `VisionBackendAdapter` (`LlamaCppVisionBackend` + `TransformersVisionBackend` + `ExternalOpenAIVisionBackend` + `.venv-vision` script), category-specific anti-hallucination prompts, bounded-retry structured JSON validation (incl. `<think>` stripping), `.gguf` header checks, and Model Manager/Settings wiring.
-- [x] **3E (Option A) — Qwen4-35B-A3B `AD-IQ2_XS` Local Reuse Evaluation**: Downloaded **only** authorized `mmproj-Qwen4-35B-A3B-F16.gguf` (`857.6 MiB`, SHA-256 verified); passed synthetic 1-image (`4.48s`) and 2-image (`6.50s`) smoke tests; ran blind benchmarks on all 4 read-only projects (`100%` JSON validity, `41.2–70.2s/project`, peak VRAM `15,085 MiB` / `977 MiB` free, peak RAM `29,104 MiB` / `31,842 MiB`). **Verdict**: Useful baseline, **not recommended for production QA** due to missed defects (chest duplicated gemstone, scout fused fingers), high-confidence hallucinations (chest arch stair-stepping, scout head receding hairline), and tight memory envelope. See `TESTING.md` for full results.
+- [x] **3E (Controlled Comparison) — Qwen4 (`AD-IQ2_XS`) vs Qwen3-VL-8B (`Q8_0`) + Pre-Benchmark Fixes**: Fixed Blender clay exposure (`AgX` + sculptural mid-gray AO shader, `pipeline_version=2` cache invalidation), added neutral mid-gray RGBA compositing in `llamacpp_backend.py`, restored `%APPDATA%\Forge3D\settings.json` (`H:\Forge3D\Projects`) with `tests/conftest.py` isolation, enforced strict `view_name`/specific `region_label` schema validation, and added generalizable regional crop logic. Downloaded authorized `Qwen3-VL-8B-Instruct Q8_0 + F16 mmproj` (`9.19 GiB`, SHA-256 verified). Both models achieved `100%` schema compliance (`0` retries); diagnostic tests proved **Qwen3-VL-8B Q8_0 sees all key defects at `0.57–0.73s/image`**, whereas multi-image `findings: []` prompts caused cross-image prior leakage and Qwen3-VL shortest-path `findings: []` shortcuts. See `TESTING.md` §4.
 
-## Retained Known Backlog Items (from Phase 1.1 & Phase 2)
+## Retained Known Backlog Items (from Phase 1.1, 2 & 3E)
 
 - Transparency sorting artifacts in Forge3D's custom viewport when viewing layered glass and liquid materials
 - Future Blender-powered high-quality render preview
 - Additional manual validation of interruption controls and Live/Background mode switching
 - Raw `Hunyuan3D-2mv` meshes are dense (`253k–698k` tris) with minor marching-cubes defects (`2` disconnected components, `26–99` degenerate triangles, and `4` non-manifold edges at `380³`); retopology & decimation are scoped to Phase 7
-- Inspection clay render exposure is too bright (highlights near `#FFFFFF` wash out fine facial/plank/scale relief) and raw RGBA transparent PNGs composite onto black inside `llama.cpp` — composite onto neutral gray and lower clay key intensity before final `Qwen3-VL-8B` benchmarks
+- Multi-image blind inspection prompting causes cross-image prior leakage (e.g., missing Chest right-side duplicated gemstone) and shortest-path `findings: []` under strict JSON grammar on `Qwen3-VL-8B-Instruct` — next step is implementing a single-image-per-view **Observe-Then-Compare** pipeline using `Qwen3-VL-8B Q8_0` (`0.6s/image`) before declaring Phase 3 production-complete
 
 ## Next Gate
 
-Option A Qwen4 evaluation is complete. **No Qwen3-VL weights have been downloaded.** Awaiting explicit user approval on whether to download `Qwen/Qwen3-VL-8B-Instruct-GGUF` (`Q8_0` `8.11 GiB` + `F16 mmproj` `1.08 GiB`, reusing existing `D:\llama.cpp\llama-server.exe`) and tighten clay render exposure/alpha compositing before running comparative Milestone 3E benchmarks. Do **not** begin Phase 4 or Phase 4.5.
+Controlled Qwen4 vs Qwen3-VL-8B Milestone 3E comparison is complete. **Recommended model for Forge3D production:** `Qwen3-VL-8B-Instruct Q8_0` (`mmproj_offload=True`, `~13.5 GiB` peak VRAM / `2.5 GiB` free, `~27.0 GiB` peak RAM, `0.6–6.4s` inference). Phase 3 is **NOT yet declared production-complete** until the multi-image prompt/architecture is updated to single-image **Observe-Then-Compare** and re-verified blindly across all 4 benchmarks. Do **not** begin Phase 4 or Phase 4.5.

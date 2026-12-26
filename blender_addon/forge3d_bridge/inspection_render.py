@@ -61,9 +61,24 @@ def _make_clay_material(name: str = "_ForgeInspect_Clay") -> bpy.types.Material:
     nodes.clear()
     out = nodes.new("ShaderNodeOutputMaterial")
     bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.inputs["Base Color"].default_value = (0.64, 0.65, 0.67, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.48
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.42
     bsdf.inputs["Metallic"].default_value = 0.0
-    bsdf.inputs["Roughness"].default_value = 0.52
+
+    # Sculptural mid-gray clay darkened subtly in crevices via AO so fine relief reads clearly
+    ao = nodes.new("ShaderNodeAmbientOcclusion")
+    ao.samples = 16
+    ao.inputs["Distance"].default_value = 0.06
+    ao.inputs["Color"].default_value = (0.36, 0.37, 0.39, 1.0)
+
+    mix_ao = nodes.new("ShaderNodeMix")
+    mix_ao.data_type = "RGBA"
+    mix_ao.blend_type = "MULTIPLY"
+    mix_ao.inputs["Factor"].default_value = 0.45
+    mix_ao.inputs[6].default_value = (0.36, 0.37, 0.39, 1.0)  # Socket A
+    links.new(ao.outputs["AO"], mix_ao.inputs[7])             # Socket B
+    links.new(mix_ao.outputs[2], bsdf.inputs["Base Color"])   # Result
     links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     return mat
 
@@ -226,12 +241,12 @@ def _extract_silhouette_from_rgba(rgba_path: Path, out_path: Path) -> None:
 
 def _setup_studio_lighting(scene: bpy.types.Scene, collection: bpy.types.Collection) -> list[bpy.types.Object]:
     created: list[bpy.types.Object] = []
-    # Neutral 3-point + soft overhead fill for clear concave/facial readability
+    # Balanced sculptural raking 4-light rig preserving subtle eyes, grooves, rivets, and scales without clipping
     rig = (
-        (2.8, (50.0, 0.0, 35.0), (1.0, 0.99, 0.97)),     # Key
-        (1.9, (55.0, 0.0, -145.0), (0.94, 0.96, 1.0)),   # Fill
-        (1.5, (72.0, 0.0, 125.0), (0.95, 0.98, 1.0)),    # Rim
-        (0.9, (12.0, 0.0, 0.0), (1.0, 1.0, 1.0)),        # Top bounce
+        (1.45, (48.0, 0.0, 32.0), (1.0, 0.99, 0.97)),    # Key (raking 3/4)
+        (0.48, (58.0, 0.0, -135.0), (0.90, 0.95, 1.0)),  # Soft cool fill
+        (0.62, (68.0, 0.0, 150.0), (0.96, 0.98, 1.0)),   # Rim edge separation
+        (0.20, (140.0, 0.0, 0.0), (0.96, 0.97, 1.0)),    # Subtle underside bounce
     )
     for idx, (energy, rot_deg, color) in enumerate(rig):
         ld = bpy.data.lights.new(f"_ForgeInspectSun_{idx}", type="SUN")
@@ -249,8 +264,8 @@ def _setup_studio_lighting(scene: bpy.types.Scene, collection: bpy.types.Collect
         nt = world.node_tree
     bg = nt.nodes.get("Background")
     if bg:
-        bg.inputs["Color"].default_value = (0.85, 0.87, 0.90, 1.0)
-        bg.inputs["Strength"].default_value = 0.72
+        bg.inputs["Color"].default_value = (0.55, 0.58, 0.62, 1.0)
+        bg.inputs["Strength"].default_value = 0.24
     scene.world = world
     return created
 
@@ -286,9 +301,13 @@ def _render_in_isolated_scene(
     temp_scene.render.image_settings.color_mode = "RGBA"
     temp_scene.render.image_settings.color_depth = "8"
 
-    # Consistent AgX / Standard base settings for clay, Raw for linear data passes
-    clay_view_transform = "Standard"
-    temp_scene.view_settings.view_transform = clay_view_transform
+    # AgX preserves highlight roll-off on sculptural clay; fallback to Standard if unavailable
+    try:
+        temp_scene.view_settings.view_transform = "AgX"
+        clay_view_transform = "AgX"
+    except Exception:
+        temp_scene.view_settings.view_transform = "Standard"
+        clay_view_transform = "Standard"
     temp_scene.view_settings.look = "None"
     temp_scene.view_settings.exposure = 0.0
     temp_scene.view_settings.gamma = 1.0
@@ -429,8 +448,8 @@ def _render_in_isolated_scene(
                     temp_scene.render.image_settings.color_depth = "8"
                     temp_scene.render.film_transparent = bool(transparent_bg)
                     if bg_node:
-                        bg_node.inputs["Color"].default_value = (0.85, 0.87, 0.90, 1.0)
-                        bg_node.inputs["Strength"].default_value = 0.72
+                        bg_node.inputs["Color"].default_value = (0.55, 0.58, 0.62, 1.0)
+                        bg_node.inputs["Strength"].default_value = 0.24
 
                 out_file = out_dir / f"{view_name}_{pass_name}.png"
                 temp_scene.render.filepath = str(out_file)
@@ -445,6 +464,7 @@ def _render_in_isolated_scene(
             rendered_files[view_name] = view_files
 
         payload = {
+            "pipeline_version": 2,
             "output_dir": str(out_dir),
             "resolution": int(resolution),
             "views": views,

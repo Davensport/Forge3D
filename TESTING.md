@@ -59,7 +59,32 @@ Run the entire suite from `d:\Forge3D`:
 | Scout Human Test | `character` | 65.52 | `partial` | 3 | 3/3 | Softened face, smooth hair cap; **right-hip pouch not falsely flagged** | **Fused fingers**, boots, explicit eyelids/mouth | Minor pouch vertical offset claim |
 | Scout Head Test | `character` | 41.21 | `well_defined` | 3 | 3/3 | **Floating hair specks (`0.95`)**, slightly smoothed lips/beard; **ranked > Scout Human** | Remaining eye asymmetry/softness | High-conf (`0.90`) **"receding high forehead / missing front locks"** (locks are present) |
 
-- **Verdict**: Not recommended for production QA (missed key defects and hallucinated high-confidence geometry flaws under tight VRAM/RAM margins). Also identified two rendering-pipeline improvements to apply before evaluating `Qwen3-VL-8B-Instruct-GGUF`: lower clay render exposure (avoid blown-out white highlights) and composite RGBA transparent PNGs onto neutral gray instead of letting `llama.cpp` composite alpha onto black.
+- **Verdict (v1 overexposed clay)**: Not recommended for production QA (missed key defects and hallucinated high-confidence geometry flaws under tight VRAM/RAM margins).
+
+### Controlled 3E Comparison v2 — Corrected AgX+AO Clay (`1024px`) + Mid-Gray Alpha + Generalizable Regional Crops (`scripts/run_phase3e_comparison.py`)
+
+Both models ran identically on the same v2 `1024×1024` renders, mid-gray composited RGBA encoding, strict `view_name`/specific `region_label` JSON schema, and blind Global + Regional prompts (`100%` first-try valid JSON, `0` retries, `0` grammar fallbacks on all 16 calls):
+
+| Metric | Qwen4 `AD-IQ2_XS` (`--no-mmproj-offload`) | Qwen3-VL-8B `Q8_0` (`mmproj_offload=True`) |
+| --- | ---: | ---: |
+| Load time | `16.63s` | `57.76s` cold / `4.94s` warm |
+| Global inference (4 projects) | `92.7–130.0s` each | `5.74–38.66s` each |
+| Regional inference (4 projects) | `13.8–38.8s` each | `2.01–3.26s` each |
+| Peak VRAM used (min free) | `15,060 MiB` (`1,002 MiB` free) | `13,539 MiB` (`2,523 MiB` free) |
+| Peak System RAM (`llama-server` RSS) | `29,797 MiB` (`12.86 GiB`) | `27,044 MiB` (`8.32 GiB`) |
+| Post-shutdown VRAM used | `2,339 MiB` (`0` orphans) | `2,280 MiB` (`0` orphans) |
+| Global / Regional findings (`Treasure Chest`) | `6 / 0` (caught 4 plank defs; missed dup gem) | `0 / 0` (shortest-path `findings: []`) |
+| Global / Regional findings (`Drake`) | `3 / 6` (caught scales, horns, claws) | `0 / 0` (shortest-path `findings: []`) |
+| Global / Regional findings (`Scout Human`) | `3 / 3` (caught fused fingers, face, hair) | `0 / 0` (shortest-path `findings: []`) |
+| Global / Regional findings (`Scout Head`) | `5 / 2` (`well_defined`, over-flagged beard/ear) | `6 / 0` (repeated identical hair bbox 5×) |
+
+**Critical Root-Cause Diagnostic (`Qwen3-VL-8B Q8_0`, plain text, no `findings: []` escape hatch):**
+- **Scout Hands crop (`3.06s`)**: Correctly distinguished detailed separated fingers (ref) vs fused, blocky, mitten-like fingers (clay).
+- **Drake Face crop (`6.13s`)**: Correctly identified absent/featureless eyes, smooth snout with no nostrils, indistinct mouth, and smooth horns.
+- **Chest L/R 4-image call (`2.39s`)**: Cross-image visual-prior leak caused `RIGHT_CLAY` to echo `RIGHT_REF` (`"No diamond"`).
+- **Chest single-image-per-call (`0.57–0.73s` each)**: **100% accurate** — `LEFT_CLAY` = Yes diamond + no plank grooves; `RIGHT_CLAY` = **Yes diamond** + no plank grooves; `RIGHT_REF` = **No diamond** + clear plank grooves.
+
+**Conclusion**: `Qwen3-VL-8B-Instruct Q8_0` has vastly better speed, VRAM/RAM headroom, and visual acuity — the multi-image `findings: []` prompt design is the bottleneck, motivating a single-image **Observe-Then-Compare** pipeline before declaring Phase 3 production-complete.
 
 ### Selective Runs
 

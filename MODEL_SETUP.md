@@ -102,16 +102,15 @@ No horizontal mirroring is applied during preprocessing.
 - **Optional external server adapter**: `ExternalOpenAIVisionBackend` (`external_openai_local`) allows connecting to an already-running loopback `/v1` server without modifying or terminating it.
 - **Measured Outcome**: `100%` JSON validity and fast load (`7.0s` warm), **but not recommended for production QA** (`15.09 GiB` peak VRAM, `29.10 GiB` / `31.84 GiB` system RAM, missed duplicated gemstone & fused fingers, and produced high-confidence hallucinations). See `TESTING.md` §4.
 
-### Recommended Production Candidate: `Qwen/Qwen3-VL-8B-Instruct-GGUF` (NOT Downloaded — Awaiting Approval)
+### Installed & Evaluated Primary Model: `Qwen/Qwen3-VL-8B-Instruct-GGUF` (`Q8_0` + `F16 mmproj`)
+- **Installed (user-authorized, 2026-12-26)**: `H:\Forge3D\Models\Qwen\Qwen3-VL-8B-Instruct-GGUF\` — **`9.19 GiB`** (`9,868,549,280` bytes), SHA-256 & GGUF v3 verified (`install_manifest.json` written).
+  - `Qwen3VL-8B-Instruct-Q8_0.gguf` — `8,709,519,456` B (`8.11 GiB`), SHA-256 `0d264b3941185d00a74f75c4245521dae088ff1efc90ab8d1754e83f5844adb0`, GGUF v3 (`399` tensors, `30` kv entries)
+  - `mmproj-Qwen3VL-8B-Instruct-F16.gguf` — `1,159,029,824` B (`1.08 GiB`), SHA-256 `ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38`, GGUF v3 (`352` tensors, `23` kv entries)
+- **Runtime Reused (read-only)**: `D:\llama.cpp\llama-server.exe` (`b13718`, CUDA 12.4) — no extra runtime zip download required.
 - **Why not `Qwen3-VL-8B-Instruct-FP8`?** Verified directly on this host that `transformers 5.27.1`'s `FineGrainedFP8` backend fails with `ModuleNotFoundError: No module named 'triton'` and attempts an online Hub kernel download (`kernels-community/finegrained-fp8`).
-- **Why `llama.cpp` GGUF?** Prebuilt Windows CUDA runtime is already available at `D:\llama.cpp\llama-server.exe` (`b13718`), strict `127.0.0.1` offline execution with random 256-bit `--api-key`, near-lossless `Q8_0` LLM + unquantized `F16` vision encoder (`mmproj`), native multi-image input, and `json_schema` structured output.
-- **Download required if reusing `D:\llama.cpp\llama-server.exe` (`Q8_0 + F16 mmproj`)**: **`9.19 GiB`** (`9,868,549,280` bytes) — **NOT downloaded yet** (`runtime/llama_cpp_bin` zips only needed for standalone redistribution).
+- **Measured Footprint (RTX 4070 Ti SUPER 16 GB / 32 GB RAM)**: `mmproj_offload=True`, peak VRAM `13,539 MiB` (`2,523 MiB` free), `llama-server` RSS `8.32 GiB`, peak host RAM `27.04 GiB`, single-image inference `0.57–0.73s` (`4.94s` warm load).
 - **License**: Apache 2.0 (`Qwen3-VL`), MIT (`llama.cpp`, CUDA redistributables follow NVIDIA CUDA EULA).
-- **Exact Manifest (destination under `H:\Forge3D\Models\`)**:
-  - `Qwen/Qwen3-VL-8B-Instruct-GGUF/Qwen3VL-8B-Instruct-Q8_0.gguf` — `8,709,519,456` B (`8.11 GiB`), SHA-256 `0d264b3941185d00a74f75c4245521dae088ff1efc90ab8d1754e83f5844adb0`
-  - `Qwen/Qwen3-VL-8B-Instruct-GGUF/mmproj-Qwen3VL-8B-Instruct-F16.gguf` — `1,159,029,824` B (`1.08 GiB`), SHA-256 `ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38`
-  - *(Optional standalone runtime)* `runtime/llama_cpp_bin/llama-b13718-bin-win-cuda-12.4-x64.zip` — `392,403,381` B (`374.2 MiB`), SHA-256 `bef620e2868ccc8826c800d74545df261291cd049a501afc9ce07708d61ca49e`
-  - *(Optional standalone runtime)* `runtime/llama_cpp_bin/cudart-llama-bin-win-cuda-12.4-x64.zip` — `391,443,627` B (`373.3 MiB`), SHA-256 `8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6`
+- *(Optional standalone runtime zips, not downloaded)*: `llama-b13718-bin-win-cuda-12.4-x64.zip` (`374.2 MiB`), `cudart-llama-bin-win-cuda-12.4-x64.zip` (`373.3 MiB`).
 - **Alternative Options**:
   - Lighter 8B (`Q4_K_M` + `F16 mmproj`): `5.76 GiB` weights (~`7.0–8.5 GiB` VRAM)
   - Compact 4B (`Q8_0` + `F16 mmproj`): `4.77 GiB` weights (~`6.0–7.0 GiB` VRAM)

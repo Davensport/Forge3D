@@ -440,6 +440,12 @@ def get_model_catalog(models_dir: Path | None = None, gpu_vram_gb: float = 16.0)
             ],
             backend_id="llamacpp_local",
             checkpoint_rel_path="Qwen3VL-8B-Instruct-Q8_0.gguf",
+            extra_launch_args=[
+                "-fa", "on",
+                "--cache-type-k", "q8_0",
+                "--cache-type-v", "q8_0",
+                "--jinja",
+            ],
             relative_subdir="Qwen/Qwen3-VL-8B-Instruct-GGUF",
             notes="Best visual reasoning fidelity within 16 GB VRAM (~10.8–12.0 GiB resident with 16K context).",
             tags=["vision", "recommended", "gguf", "apache-2.0"],

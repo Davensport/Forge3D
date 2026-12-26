@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
-import mimetypes
 import os
 import secrets
 import socket
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import psutil
+from PIL import Image
 
 from forge3d.hardware.gpu_manager import GpuResourceManager
 from forge3d.models.catalog import LocalModelEntry
@@ -37,12 +38,26 @@ def _find_free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _encode_image_data_uri(path: Path) -> str:
-    mime, _ = mimetypes.guess_type(str(path))
-    if not mime:
-        mime = "image/png"
-    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
+def _encode_image_data_uri(path: Path, bg_rgb: tuple[int, int, int] = (128, 128, 128)) -> str:
+    """Encode an image as a PNG data URI, compositing any alpha channel onto neutral mid-gray.
+
+    llama.cpp's image decoder otherwise composites transparent RGBA pixels onto black (0,0,0),
+    which harms contrast around silhouettes and small floating artifacts. Original files are untouched.
+    """
+    with Image.open(path) as im:
+        has_alpha = im.mode in ("RGBA", "LA", "PA") or (
+            im.mode == "P" and "transparency" in im.info
+        )
+        if has_alpha:
+            rgba = im.convert("RGBA")
+            canvas = Image.new("RGBA", rgba.size, (*bg_rgb, 255))
+            rgb = Image.alpha_composite(canvas, rgba).convert("RGB")
+        else:
+            rgb = im.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
 
 
 def build_multimodal_messages(
