@@ -8,8 +8,8 @@ This file documents the invariants, architecture, commands, and workflows that A
 
 **Forge3D** is a local, offline-first, AI-assisted 3D asset creation studio for **Windows 11**, built with **PySide6**, an **OpenGL 3.3 Core** viewport, an authenticated **Blender 5.2 LTS** IPC bridge, isolated local **Hunyuan3D-2mv** image-to-3D generation, and Phase 3 geometry/silhouette inspection & local VLM infrastructure.
 
-- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestone 4A** (transactional deterministic-first refinement engine, 6 guarded Blender 5.2 repair ops, SQLite refinement persistence, crash recovery, and visual proof validation) are **complete and verified**.
-- **Active Gate**: **Milestone 4B** (protected deformation vertex-group masks, smooth-shading GLB re-export fix, and silhouette envelope correction) is **pending explicit user approval**.
+- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestones 4A & 4A.1** (transactional deterministic-first refinement engine, 7 guarded Blender 5.2 repair ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, residual analysis, explicit `RepairOutcome`, frozen-camera standalone embedded HTML proofs, SQLite refinement persistence, and crash recovery) are **complete and verified**.
+- **Active Gate**: **Milestone 4B** (protected deformation vertex-group masks and silhouette envelope correction) is **pending explicit user approval**.
 - **Scope Rule**: Do **not** download additional models/runtimes or begin Milestone 4B, 4C, 4D, Phase 4.5, or texturing unless the user explicitly asks.
 
 ---

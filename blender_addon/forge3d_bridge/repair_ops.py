@@ -127,6 +127,121 @@ def _obj_diag(obj: bpy.types.Object) -> float:
     return max(1e-6, (bmax - bmin).length)
 
 
+def _collapse_degenerates_manifold_safe(
+    bm: bmesh.types.BMesh,
+    area_eps: float,
+    edge_eps: float,
+    max_passes: int = 5,
+) -> None:
+    """Eliminate degenerate triangles via dissolve_degenerate + manifold shortest-edge collapse
+    without punching boundary holes into watertight meshes.
+    """
+    eff_edge_eps = max(float(edge_eps), 1e-6)
+    for _ in range(max_passes):
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.dissolve_degenerate(bm, dist=eff_edge_eps, edges=list(bm.edges))
+        bm.faces.ensure_lookup_table()
+        rem = [f for f in bm.faces if f.is_valid and (f.calc_area() < area_eps or _has_duplicate_loop_verts(f))]
+        if not rem:
+            break
+        short_edges: list[bmesh.types.BMEdge] = []
+        used_verts: set[int] = set()
+        for f in rem:
+            if not f.is_valid or not f.edges:
+                continue
+            cand = [e for e in f.edges if e.is_valid and len(e.link_faces) == 2]
+            if not cand:
+                continue
+            se = min(cand, key=lambda e: e.calc_length())
+            v0i, v1i = se.verts[0].index, se.verts[1].index
+            if v0i in used_verts or v1i in used_verts:
+                continue
+            used_verts.add(v0i)
+            used_verts.add(v1i)
+            short_edges.append(se)
+        if not short_edges:
+            break
+        bmesh.ops.collapse(bm, edges=short_edges, uvs=True)
+
+    # Only delete strictly uncollapsible loose/non-manifold degenerate faces (0 valid manifold edges)
+    bm.faces.ensure_lookup_table()
+    final_rem = [
+        f
+        for f in bm.faces
+        if f.is_valid
+        and (f.calc_area() < area_eps or _has_duplicate_loop_verts(f))
+        and all(len(e.link_faces) != 2 for e in f.edges)
+    ]
+    if final_rem:
+        bmesh.ops.delete(bm, geom=final_rem, context="FACES")
+
+
+def _weld_gltf_split_corners_if_closed(obj: bpy.types.Object, dist: float = 1e-6) -> bool:
+    """Weld strictly coincident glTF flat-normal/UV corner splits INSIDE one object only.
+
+    Marks split edges sharp/seam before welding so shading and per-loop UVs remain intact.
+    Refuses welding if the object is genuinely an open shell (e.g. cup with large unpartnered rim).
+    """
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        before_bd = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+        if before_bd == 0 or len(bm.verts) < 4:
+            return False
+
+        b_verts = {v for e in bm.edges if len(e.link_faces) == 1 for v in e.verts}
+        cell = max(dist * 10.0, 1e-5)
+        buckets: dict[tuple[int, int, int], list[bmesh.types.BMVert]] = {}
+        for v in b_verts:
+            key = (int(math.floor(v.co.x / cell)), int(math.floor(v.co.y / cell)), int(math.floor(v.co.z / cell)))
+            buckets.setdefault(key, []).append(v)
+        partnered = 0
+        for v in b_verts:
+            cx, cy, cz = int(math.floor(v.co.x / cell)), int(math.floor(v.co.y / cell)), int(math.floor(v.co.z / cell))
+            found = False
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for o in buckets.get((cx + dx, cy + dy, cz + dz), ()):
+                            if o != v and (o.co - v.co).length <= dist:
+                                found = True
+                                break
+                        if found:
+                            break
+                    if found:
+                        break
+                if found:
+                    break
+            if found:
+                partnered += 1
+        if partnered < int(len(b_verts) * 0.90):
+            return False
+
+        has_uv = len(bm.loops.layers.uv) > 0
+        for e in bm.edges:
+            if len(e.link_faces) == 1:
+                if not e.link_faces[0].smooth:
+                    e.smooth = False
+                if has_uv:
+                    e.seam = True
+
+        bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=dist)
+        bm.edges.ensure_lookup_table()
+        after_bd = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+        if after_bd >= before_bd:
+            return False
+        bm.to_mesh(obj.data)
+        obj.data.update()
+        return True
+    finally:
+        bm.free()
+
+
 def clean_degenerate_geometry(
     object_name: str = "",
     area_eps: float = 1e-10,
@@ -134,15 +249,19 @@ def clean_degenerate_geometry(
     max_face_drop_ratio: float = 0.01,
     target_face_indices: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Dissolve zero-length edges and remove degenerate faces per object without merging objects."""
+    """Dissolve zero-length edges and collapse degenerate faces per object without punching boundary holes."""
     ensure_object_mode()
     objs = _target_mesh_objects(object_name)
     total_before_degen = 0
     total_after_degen = 0
     total_removed_faces = 0
+    total_before_bd = 0
+    total_after_bd = 0
+    total_before_verts = 0
+    total_after_verts = 0
+    total_before_faces = 0
+    total_after_faces = 0
     touched: list[str] = []
-
-    target_set = set(int(i) for i in target_face_indices) if target_face_indices else None
 
     for obj in objs:
         bm = bmesh.new()
@@ -151,10 +270,15 @@ def clean_degenerate_geometry(
             bm.verts.ensure_lookup_table()
             bm.edges.ensure_lookup_table()
             bm.faces.ensure_lookup_table()
+            before_verts = len(bm.verts)
             before_faces = len(bm.faces)
+            total_before_verts += before_verts
+            total_before_faces += before_faces
             if before_faces == 0:
                 continue
 
+            before_bd = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+            total_before_bd += before_bd
             degen_faces = [
                 f
                 for f in bm.faces
@@ -164,45 +288,42 @@ def clean_degenerate_geometry(
             total_before_degen += before_degen
 
             if before_degen == 0 and not any(e.calc_length() < edge_eps for e in bm.edges):
+                total_after_verts += before_verts
+                total_after_faces += before_faces
+                total_after_bd += before_bd
                 continue
 
-            # Candidate edges & faces (scoped if target_face_indices provided on single object)
-            if target_set is not None and len(objs) == 1:
-                cand_faces = [f for f in degen_faces if f.index in target_set]
-                cand_edge_set = {e for f in cand_faces for e in f.edges}
-                cand_edges = list(cand_edge_set)
-            else:
-                cand_faces = degen_faces
-                cand_edges = list(bm.edges)
+            _collapse_degenerates_manifold_safe(bm, area_eps=area_eps, edge_eps=edge_eps, max_passes=5)
 
-            if cand_edges:
-                bmesh.ops.dissolve_degenerate(bm, dist=float(edge_eps), edges=cand_edges)
-
+            bm.verts.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
             bm.faces.ensure_lookup_table()
-            rem_degen = [
-                f
-                for f in bm.faces
-                if (f.calc_area() < area_eps or _has_duplicate_loop_verts(f))
-            ]
-            if rem_degen:
-                bmesh.ops.delete(bm, geom=rem_degen, context="FACES")
-
-            bm.faces.ensure_lookup_table()
+            after_verts = len(bm.verts)
             after_faces = len(bm.faces)
+            after_bd = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+
             drop_ratio = float(before_faces - after_faces) / float(max(1, before_faces))
             if drop_ratio > float(max_face_drop_ratio):
                 raise ValueError(
                     f"Degenerate cleanup aborted on '{obj.name}': face drop ratio "
                     f"{drop_ratio:.4f} exceeds safety limit {max_face_drop_ratio:.4f}."
                 )
+            if after_bd > before_bd:
+                raise ValueError(
+                    f"Degenerate cleanup aborted on '{obj.name}': boundary edges increased "
+                    f"({before_bd} -> {after_bd}); refusing to punch holes in mesh."
+                )
 
             after_degen = sum(
                 1 for f in bm.faces if (f.calc_area() < area_eps or _has_duplicate_loop_verts(f))
             )
             total_after_degen += after_degen
+            total_after_verts += after_verts
+            total_after_faces += after_faces
+            total_after_bd += after_bd
             total_removed_faces += max(0, before_faces - after_faces)
 
-            if before_faces != after_faces or before_degen != after_degen:
+            if before_faces != after_faces or before_degen != after_degen or before_verts != after_verts:
                 bm.to_mesh(obj.data)
                 obj.data.update()
                 touched.append(obj.name)
@@ -213,6 +334,12 @@ def clean_degenerate_geometry(
         "object_names": touched,
         "before_degenerate": total_before_degen,
         "after_degenerate": total_after_degen,
+        "before_boundary_edges": total_before_bd,
+        "after_boundary_edges": total_after_bd,
+        "before_verts": total_before_verts,
+        "after_verts": total_after_verts,
+        "before_faces": total_before_faces,
+        "after_faces": total_after_faces,
         "removed_faces": total_removed_faces,
         "stats": inspect_scene_mesh_stats(),
     }
@@ -489,6 +616,19 @@ def fill_small_holes(
             b_edge_count = sum(1 for e in bm.edges if len(e.link_faces) == 1)
             if b_edge_count == 0:
                 continue
+            before_nm = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+
+            # Weld coincident UV/normal-split boundary vertices within THIS object only
+            # so holes_fill caps a single clean loop instead of introducing non-manifold edges.
+            boundary_verts = [v for v in bm.verts if any(len(e.link_faces) == 1 for e in v.link_edges)]
+            if len(boundary_verts) >= 2:
+                bmesh.ops.remove_doubles(bm, verts=boundary_verts, dist=1e-6)
+                bm.verts.ensure_lookup_table()
+                bm.edges.ensure_lookup_table()
+                bm.faces.ensure_lookup_table()
+                b_edge_count = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+                if b_edge_count == 0:
+                    continue
 
             loops = _trace_boundary_loops(bm)
             loops_detected += len(loops)
@@ -543,9 +683,11 @@ def fill_small_holes(
                 else:
                     loops_skipped += 1
 
+            bm.edges.ensure_lookup_table()
             bm.faces.ensure_lookup_table()
+            after_nm = sum(1 for e in bm.edges if len(e.link_faces) > 2)
             added = max(0, len(bm.faces) - before_face_count)
-            if filled_this_obj > 0 and added > 0:
+            if filled_this_obj > 0 and added > 0 and after_nm <= before_nm:
                 faces_added += added
                 bm.to_mesh(obj.data)
                 obj.data.update()
@@ -563,7 +705,12 @@ def fill_small_holes(
     }
 
 
-def _collect_world_components(objs: list[bpy.types.Object]) -> list[dict[str, Any]]:
+def _collect_world_components(objs: list[bpy.types.Object], weld_eps: float = 1e-6) -> list[dict[str, Any]]:
+    """Collect world-space connected components grouped by quantized local vertex positions.
+
+    Grouping by quantized position ensures glTF normal/UV seam splits never split a single
+    continuous surface into phantom disconnected floaters.
+    """
     comps: list[dict[str, Any]] = []
     for obj in objs:
         bm = bmesh.new()
@@ -573,32 +720,52 @@ def _collect_world_components(objs: list[bpy.types.Object]) -> list[dict[str, An
             bm.faces.ensure_lookup_table()
             if not bm.faces:
                 continue
-            visited: set[int] = set()
+
+            # Map every BMVert index to a quantized local position key
+            vert_key: list[tuple[int, int, int]] = []
+            key_to_verts: dict[tuple[int, int, int], list[int]] = {}
+            for v in bm.verts:
+                k = (
+                    int(round(v.co.x / weld_eps)),
+                    int(round(v.co.y / weld_eps)),
+                    int(round(v.co.z / weld_eps)),
+                )
+                vert_key.append(k)
+                key_to_verts.setdefault(k, []).append(v.index)
+
+            visited_keys: set[tuple[int, int, int]] = set()
             mw = obj.matrix_world
             scale_area = abs(mw.determinant()) ** (2.0 / 3.0)
-            for v in bm.verts:
-                if v.index in visited:
+            for k_start in key_to_verts:
+                if k_start in visited_keys:
                     continue
-                q = deque([v])
-                visited.add(v.index)
+                q = deque([k_start])
+                visited_keys.add(k_start)
                 v_indices: list[int] = []
                 f_set: set[int] = set()
                 while q:
-                    cur = q.popleft()
-                    v_indices.append(cur.index)
-                    for f in cur.link_faces:
-                        f_set.add(f.index)
-                    for e in cur.link_edges:
-                        other = e.other_vert(cur)
-                        if other.index not in visited:
-                            visited.add(other.index)
-                            q.append(other)
+                    cur_k = q.popleft()
+                    for vi in key_to_verts[cur_k]:
+                        v_indices.append(vi)
+                        v_bm = bm.verts[vi]
+                        for f in v_bm.link_faces:
+                            f_set.add(f.index)
+                        for e in v_bm.link_edges:
+                            other_k = vert_key[e.other_vert(v_bm).index]
+                            if other_k not in visited_keys:
+                                visited_keys.add(other_k)
+                                q.append(other_k)
                 if not f_set:
                     continue
                 bmin = Vector((float("inf"), float("inf"), float("inf")))
                 bmax = Vector((float("-inf"), float("-inf"), float("-inf")))
                 csum = Vector((0.0, 0.0, 0.0))
+                uniq_keys: set[tuple[int, int, int]] = set()
                 for vi in v_indices:
+                    ck = vert_key[vi]
+                    if ck in uniq_keys:
+                        continue
+                    uniq_keys.add(ck)
                     wp = mw @ bm.verts[vi].co
                     csum += wp
                     bmin.x = min(bmin.x, wp.x)
@@ -607,7 +774,7 @@ def _collect_world_components(objs: list[bpy.types.Object]) -> list[dict[str, An
                     bmax.x = max(bmax.x, wp.x)
                     bmax.y = max(bmax.y, wp.y)
                     bmax.z = max(bmax.z, wp.z)
-                centroid = csum / float(max(1, len(v_indices)))
+                centroid = csum / float(max(1, len(uniq_keys)))
                 area = sum(bm.faces[fi].calc_area() for fi in f_set) * scale_area
                 comps.append(
                     {
@@ -640,6 +807,7 @@ def remove_small_floaters_guarded(
     ensure_object_mode()
     objs = _target_mesh_objects(object_name)
     comps = _collect_world_components(objs)
+    comps.sort(key=lambda c: c["area"], reverse=True)
     if len(comps) <= 1:
         return {
             "removed_component_count": 0,
@@ -882,7 +1050,13 @@ def boolean_carve_region(
             if _aabb_intersects(omin, omax, cmin, cmax, eps=1e-4):
                 intersecting.append(obj)
 
+        pre_welded: list[str] = []
         for obj in intersecting:
+            # Weld coincident glTF flat-normal/UV corner splits INSIDE each target object only
+            # so boolean operates on a true closed manifold solid instead of open paper faces.
+            if _weld_gltf_split_corners_if_closed(obj, dist=1e-6):
+                pre_welded.append(obj.name)
+
             mod = obj.modifiers.new(name="ForgeBooleanCarve", type="BOOLEAN")
             mod.operation = "DIFFERENCE"
             mod.object = cutter_obj
@@ -907,18 +1081,40 @@ def boolean_carve_region(
                     bm.edges.ensure_lookup_table()
                     bm.faces.ensure_lookup_table()
                     bmesh.ops.triangulate(bm, faces=list(bm.faces))
-                    bmesh.ops.dissolve_degenerate(bm, dist=1e-6, edges=list(bm.edges))
-                    bm.faces.ensure_lookup_table()
-                    degen = [f for f in bm.faces if f.calc_area() < 1e-9 or _has_duplicate_loop_verts(f)]
-                    if degen:
-                        bmesh.ops.delete(bm, geom=degen, context="FACES")
-                    loose_v = [v for v in bm.verts if not v.link_faces]
+                    _collapse_degenerates_manifold_safe(bm, area_eps=1e-9, edge_eps=1e-6, max_passes=4)
+                    bm.edges.ensure_lookup_table()
+                    pre_bd = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+                    pre_nm = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+                    bm_clean = bm.copy()
+                    adopted_clean = False
+                    try:
+                        bmesh.ops.dissolve_limit(
+                            bm_clean,
+                            angle_limit=math.radians(1.0),
+                            use_dissolve_boundaries=False,
+                            verts=list(bm_clean.verts),
+                            edges=list(bm_clean.edges),
+                            delimit={"MATERIAL", "SEAM", "SHARP"},
+                        )
+                        bmesh.ops.triangulate(bm_clean, faces=list(bm_clean.faces))
+                        _collapse_degenerates_manifold_safe(bm_clean, area_eps=1e-9, edge_eps=1e-6, max_passes=2)
+                        bm_clean.edges.ensure_lookup_table()
+                        bm_clean.faces.ensure_lookup_table()
+                        post_bd = sum(1 for e in bm_clean.edges if len(e.link_faces) == 1)
+                        post_nm = sum(1 for e in bm_clean.edges if len(e.link_faces) > 2)
+                        if len(bm_clean.faces) > 0 and post_bd <= pre_bd and post_nm <= pre_nm:
+                            adopted_clean = True
+                    except Exception:
+                        adopted_clean = False
+                    work_bm = bm_clean if adopted_clean else bm
+                    loose_v = [v for v in work_bm.verts if not v.link_faces]
                     if loose_v:
-                        bmesh.ops.delete(bm, geom=loose_v, context="VERTS")
-                    if len(bm.faces) > 0:
-                        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
-                        bm.to_mesh(obj.data)
+                        bmesh.ops.delete(work_bm, geom=loose_v, context="VERTS")
+                    if len(work_bm.faces) > 0:
+                        bmesh.ops.recalc_face_normals(work_bm, faces=list(work_bm.faces))
+                        work_bm.to_mesh(obj.data)
                         obj.data.update()
+                    bm_clean.free()
                 finally:
                     bm.free()
             affected.append(obj.name)
@@ -932,6 +1128,7 @@ def boolean_carve_region(
 
         return {
             "affected_objects": affected,
+            "pre_welded_objects": pre_welded,
             "removed_empty_objects": removed_empty,
             "cutter_kind": cutter_kind,
             "cutter_bounds_min": [round(float(x), 5) for x in cmin],
@@ -950,3 +1147,81 @@ def boolean_carve_region(
                     bpy.data.meshes.remove(me)
                 except Exception:
                     pass
+
+
+def clean_boolean_residual_fragments(
+    object_name: str = "",
+    allowed_fragment_bboxes_blender: list[list[list[float]]] | None = None,
+    protected_bounds_blender: list[list[list[float]]] | None = None,
+    max_fragment_area_ratio: float = 0.08,
+) -> dict[str, Any]:
+    """Safely remove ONLY explicitly authorized detached post-boolean residual fragments."""
+    ensure_object_mode()
+    if not allowed_fragment_bboxes_blender:
+        return {
+            "removed_fragment_count": 0,
+            "skipped_reasons": ["no_allowed_fragment_bboxes"],
+            "stats": inspect_scene_mesh_stats(),
+        }
+
+    objs = _target_mesh_objects(object_name)
+    comps = _collect_world_components(objs)
+    comps.sort(key=lambda c: c["area"], reverse=True)
+    if len(comps) <= 1:
+        return {
+            "removed_fragment_count": 0,
+            "skipped_reasons": ["single_component_only"],
+            "stats": inspect_scene_mesh_stats(),
+        }
+
+    total_area = max(1e-8, sum(c["area"] for c in comps))
+    allowed = _normalize_protected_boxes(allowed_fragment_bboxes_blender)
+    protected = _normalize_protected_boxes(protected_bounds_blender)
+
+    to_remove: dict[str, set[int]] = {}
+    removed_cnt = 0
+    skipped: list[str] = []
+
+    for comp in comps[1:]:
+        a_ratio = float(comp["area"]) / float(total_area)
+        if a_ratio > float(max_fragment_area_ratio):
+            skipped.append(f"{comp['obj_name']}:exceeds_area_ratio({a_ratio:.4f})")
+            continue
+        if any(_aabb_intersects(comp["bmin"], comp["bmax"], bmin, bmax, eps=1e-4) for bmin, bmax in protected):
+            skipped.append(f"{comp['obj_name']}:intersects_protected_region")
+            continue
+        if not any(_point_in_aabb(comp["centroid"], amin, amax, eps=2e-3) for amin, amax in allowed):
+            continue
+        to_remove.setdefault(comp["obj_name"], set()).update(comp["face_indices"])
+        removed_cnt += 1
+
+    for obj_name, fset in to_remove.items():
+        obj = bpy.data.objects.get(obj_name)
+        if obj is None or obj.type != "MESH":
+            continue
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bm.faces.ensure_lookup_table()
+            del_faces = [bm.faces[fi] for fi in fset if 0 <= fi < len(bm.faces)]
+            if del_faces:
+                bmesh.ops.delete(bm, geom=del_faces, context="FACES")
+            loose_v = [v for v in bm.verts if not v.link_faces]
+            if loose_v:
+                bmesh.ops.delete(bm, geom=loose_v, context="VERTS")
+            if len(bm.faces) == 0:
+                me = obj.data
+                bpy.data.objects.remove(obj, do_unlink=True)
+                if me.users == 0:
+                    bpy.data.meshes.remove(me)
+            else:
+                bm.to_mesh(obj.data)
+                obj.data.update()
+        finally:
+            bm.free()
+
+    return {
+        "removed_fragment_count": removed_cnt,
+        "skipped_reasons": skipped,
+        "stats": inspect_scene_mesh_stats(),
+    }

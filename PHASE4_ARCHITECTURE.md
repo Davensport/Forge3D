@@ -1,12 +1,12 @@
 # Forge3D — Phase 3 Closure Review & Phase 4 Architectural Plan
 
-**Status**: **Milestone 4A Implemented & Verified** *(Milestones 4B–4D Pending Approval)*  
+**Status**: **Milestones 4A & 4A.1 Implemented & Verified** *(Milestones 4B–4D Pending Approval)*  
 **Last Updated**: 2026-12-26  
 **Selected Direction**: **Deterministic-First Hybrid Inspection & Transactional Refinement Architecture**  
 **Target Hardware**: Windows 11 · AMD Ryzen 9 7900X · NVIDIA RTX 4070 Ti SUPER (16 GB VRAM) · 32 GB DDR5 · Blender 5.2.3 LTS
 
 > [!IMPORTANT]
-> **Milestone 4A** (transactional refinement loop, Authority Gate, `WorkingCopySandbox`, `RepairTransaction`, 6 guarded Blender 5.2 repair ops, SQLite `refinement_runs`/`refinement_steps`, crash recovery, and visual proof validation) is **complete and verified** (`18/18` checks PASS, `0` AI-only authorizations, `0` negative-control edits, `79 passed, 1 skipped` pytest, `max_stall_ms=198.5 ms`, `0` GL errors). Milestones 4B–4D remain pending approval.
+> **Milestones 4A & 4A.1** (transactional refinement loop, Authority Gate, `WorkingCopySandbox`, `RepairTransaction`, 7 guarded Blender 5.2 repair ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, residual analysis, explicit `RepairOutcome`, frozen-camera standalone embedded HTML proofs, SQLite `refinement_runs`/`refinement_steps`, and crash recovery) are **complete and verified** (`27/27` Tier 3 checks PASS, `0` AI-only authorizations, `0` negative-control edits, `88 passed, 1 skipped` + `3/3` real-GPU pytest, `max_stall_ms=224.9 ms`, `0` GL errors). Milestones 4B–4D remain pending explicit user approval.
 
 ---
 
@@ -263,3 +263,6 @@ Designed strictly for the user's existing local workstation — **zero cloud dep
    Raw `Hunyuan3D` meshes produce intentional small accessories (e.g., buttons, buckles, hair wisps in `Scout Head Test` with `22` components) and intentional open shells. Every T0/T1 cleanup op **must** remain gated by reference-overlap/symmetry/volume guards and automatic rollback.
 3. **Keep `Qwen3-VL` OUT of the fast inner accept/reject loop of Milestone 4A.**  
    At `8.56s/img` cold (`~60–240s` per asset) with `~41%` VLM-only precision, calling the VLM inside every inner edit iteration would be both slow and noisy. Use the **`< 3s` deterministic geometry + Phase 3B+ CV oracle** for every inner edit step, and reserve `Qwen3-VL` for outer session review, human-requested deep checks, and generating advisory descriptions.
+4. **Milestone 4B Readiness Assessment (Post-4A.1)**:
+   - **READY (Pending Explicit Approval)**: GLB round-trip export fidelity is solved (`RT1==RT2==RT3` identical, zero normal-fabrication bloat, zero hole-punching), render-vs-geometric topology separation prevents false regressions, actual post-edit rollback is proven across all 6 damage classes with byte-identical restores, and `RepairOutcome` honestly flags partial seam stubs (`improved_but_incomplete`).
+   - **Scope for 4B**: Build protected deformation vertex-group masks (`Forge3D_Target_*`, `Forge3D_Lock_*`), silhouette envelope push/pull, and optional flush seam cleanup/blending for the remaining `~5–11 mm` stubs left by conservative `ref_guard` boolean clearances.

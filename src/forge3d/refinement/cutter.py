@@ -304,15 +304,63 @@ def _find_depth_bounds_for_region(
             tri_z_max[core_bridge_mask],
             gap_thresh_norm,
         )
-        # Additional safety check: strictly distinguish 1 solid box (2 faces with depth <= 0.45*diag)
-        # vs 2+ disconnected depth slabs (real rear wall behind opening)
+        # Additional safety check: distinguish 1 solid single connected wall/core
+        # (2 depth slabs belonging to the SAME connected geometric component, e.g. ArchWall)
+        # vs 2+ separate components along the ray (real protected rear wall behind opening).
         if has_rear and len(slabs) >= 2:
-            first_span = (slabs[0][0], slabs[0][1])
-            notes.append(f"separated_ray_slabs={len(slabs)}")
-            if defect_class == "filled_opening":
-                return first_span[0], first_span[1], True, notes
-            safe_rear = min(first_span[1] + 0.01 * n_scale, slabs[1][0] - 0.02 * mesh_diag_world * n_scale)
-            return first_span[0], max(first_span[1], safe_rear), True, notes
+            same_single_component_wall = False
+            if defect_class == "filled_opening" and len(slabs) == 2:
+                # Quick quantized geometric Union-Find to map each hit face to its connected component
+                q = np.floor(verts_bl / 1e-5 + 0.5).astype(np.int64)
+                order = np.lexsort((q[:, 2], q[:, 1], q[:, 0]))
+                qs = q[order]
+                is_new = np.empty(len(qs), dtype=bool)
+                is_new[0] = True
+                is_new[1:] = np.any(qs[1:] != qs[:-1], axis=1)
+                gids = np.cumsum(is_new) - 1
+                inv = np.empty(len(verts_bl), dtype=np.int64)
+                inv[order] = gids
+                nv_g = int(gids[-1]) + 1
+                parent = list(range(nv_g))
+                for a, b, c in inv[faces].tolist():
+                    ra = a
+                    while parent[ra] != ra:
+                        parent[ra] = parent[parent[ra]]
+                        ra = parent[ra]
+                    rb = b
+                    while parent[rb] != rb:
+                        parent[rb] = parent[parent[rb]]
+                        rb = parent[rb]
+                    if ra != rb:
+                        parent[rb] = ra
+                    rc = c
+                    while parent[rc] != rc:
+                        parent[rc] = parent[parent[rc]]
+                        rc = parent[rc]
+                    if ra != rc:
+                        parent[rc] = ra
+
+                def _find_root(idx_v: int) -> int:
+                    rr = idx_v
+                    while parent[rr] != rr:
+                        parent[rr] = parent[parent[rr]]
+                        rr = parent[rr]
+                    return rr
+
+                hit_v0 = inv[faces[in_face_idxs, 0]].tolist()
+                s0_comps = {_find_root(hit_v0[k]) for k, dv in enumerate(c_depths.tolist()) if slabs[0][0] - 1e-5 <= dv <= slabs[0][1] + 1e-5}
+                s1_comps = {_find_root(hit_v0[k]) for k, dv in enumerate(c_depths.tolist()) if slabs[1][0] - 1e-5 <= dv <= slabs[1][1] + 1e-5}
+                if len(s0_comps) == 1 and s0_comps == s1_comps:
+                    same_single_component_wall = True
+                    notes.append("same_component_front_back_wall")
+
+            if not same_single_component_wall:
+                first_span = (slabs[0][0], slabs[0][1])
+                notes.append(f"separated_ray_slabs={len(slabs)}")
+                if defect_class == "filled_opening":
+                    return first_span[0], first_span[1], True, notes
+                safe_rear = min(first_span[1] + 0.01 * n_scale, slabs[1][0] - 0.02 * mesh_diag_world * n_scale)
+                return first_span[0], max(first_span[1], safe_rear), True, notes
 
     if not inside_z:
         return 0.0, 0.0, False, ["no_3d_geometry_hits_inside_contour"]
@@ -349,6 +397,9 @@ def build_safe_boolean_cutter(
     border_thickness_min_norm: float = 0.025,
     erode_opening_px: int = 1,
     extrude_pad_world: float = 0.015,
+    ref_guard_ksize: int = 13,
+    air_dilate_ksize: int = 7,
+    seam_clearance: float = 0.004,
 ) -> CutterVolumeSpec:
     """Construct a validated, shape-aware 3D cutter volume strictly from candidate geometry & aligned 2D masks.
 
@@ -418,11 +469,32 @@ def build_safe_boolean_cutter(
         # Expand strictly into empty background (~ref_guard) so NO paper-thin hollow shell rind
         # is left along the outer edge of an excised protrusion, while holding back >=4px from ALL
         # reference-matched body geometry (even when not explicitly listed in protected_regions)!
+        # Strip 1-2px silhouette registration fringes via morphological opening BEFORE isolating
+        # the largest foreground component so a rim cannot bridge an excess pod onto the main body.
         if np.any(diff_mask):
-            k_air = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-            k_ref = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+            k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            opened = cv2.morphologyEx(diff_mask.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open) > 127
+            if np.any(opened):
+                diff_mask = opened
+            n_lbl, lbl_img, stats, _ = cv2.connectedComponentsWithStats(diff_mask.astype(np.uint8), connectivity=8)
+            if n_lbl > 2:
+                best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+                diff_mask = lbl_img == best_lbl
+            ka = max(3, int(air_dilate_ksize) | 1)
+            kr = max(3, int(ref_guard_ksize) | 1)
+            k_air = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ka, ka))
+            k_ref = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kr, kr))
             ref_guard = cv2.dilate(ref_mask.astype(np.uint8) * 255, k_ref) > 127
-            cand = (cv2.dilate(diff_mask.astype(np.uint8) * 255, k_air) > 127) & (~ref_guard) & roi_mask
+            roi_expand = np.ones((rh, rw), dtype=bool)
+            if cluster.bbox_2d_norm is not None and len(cluster.bbox_2d_norm) == 4:
+                bx0, by0, bx1, by1 = cluster.bbox_2d_norm
+                ex0 = max(0, int((bx0 - 0.04) * rw))
+                ey0 = max(0, int((by0 - 0.04) * rh))
+                ex1 = min(rw, int((bx1 + 0.04) * rw) + 1)
+                ey1 = min(rh, int((by1 + 0.04) * rh) + 1)
+                roi_expand = np.zeros((rh, rw), dtype=bool)
+                roi_expand[ey0:ey1, ex0:ex1] = True
+            cand = (cv2.dilate(diff_mask.astype(np.uint8) * 255, k_air) > 127) & (~ref_guard) & roi_expand
             if np.any(cand):
                 diff_mask = cand
 
@@ -436,7 +508,7 @@ def build_safe_boolean_cutter(
         reg.ty,
         sh,
         sw,
-        approx_eps_ratio=0.012 if is_opening else 0.012,
+        approx_eps_ratio=0.005,
         erode_px=erode_opening_px if is_opening else 0,
     )
     if len(poly_uv) < 3 or contour_ref is None:
@@ -539,7 +611,7 @@ def build_safe_boolean_cutter(
     all_corners = np.vstack((pts_world, pts_world + ext_vec[None, :]))
     c_min = all_corners.min(axis=0)
     c_max = all_corners.max(axis=0)
-    clearance = 0.004
+    clearance = float(seam_clearance)
 
     for preg in protected_regions or []:
         if len(preg.bounds_3d_blender) != 2:
@@ -551,32 +623,38 @@ def build_safe_boolean_cutter(
         if not _aabb_intersects(c_min, c_max, b_min, b_max, eps=1e-4):
             continue
 
-        if not is_opening:
-            # Attempt a conservative single-axis trim along X or Z if overlap is strictly a small seam sliver
-            trimmed = False
-            for ax in (0, 2):
-                span = float(c_max[ax] - c_min[ax])
-                if span <= 1e-4:
-                    continue
-                ov_lo = max(float(c_min[ax]), float(b_min[ax]))
-                ov_hi = min(float(c_max[ax]), float(b_max[ax]))
-                ov = max(0.0, ov_hi - ov_lo)
-                if ov > 0.0 and (ov / span) <= 0.20:
-                    if float(c_min[ax]) < float(b_min[ax]) <= float(c_max[ax]):
-                        lim = float(b_min[ax]) - clearance
-                        pts_world[:, ax] = np.minimum(pts_world[:, ax], lim)
-                        trimmed = True
-                    elif float(c_min[ax]) <= float(b_max[ax]) < float(c_max[ax]):
-                        lim = float(b_max[ax]) + clearance
-                        pts_world[:, ax] = np.maximum(pts_world[:, ax], lim)
-                        trimmed = True
-            if trimmed:
+        plane_axes = (1, 2) if view_name in ("left", "right") else (0, 2)
+        max_frac = 0.10 if is_opening else 0.25
+        trim_candidates: list[tuple[float, int, str, float]] = []
+        for ax in plane_axes:
+            span = float(c_max[ax] - c_min[ax])
+            if span <= 1e-4:
+                continue
+            ov_lo = max(float(c_min[ax]), float(b_min[ax]))
+            ov_hi = min(float(c_max[ax]), float(b_max[ax]))
+            ov = max(0.0, ov_hi - ov_lo)
+            frac = ov / span
+            if ov > 0.0 and frac <= max_frac:
+                if float(c_min[ax]) < float(b_min[ax]) <= float(c_max[ax]):
+                    trim_candidates.append((frac, ax, "max", float(b_min[ax]) - clearance))
+                elif float(c_min[ax]) <= float(b_max[ax]) < float(c_max[ax]):
+                    trim_candidates.append((frac, ax, "min", float(b_max[ax]) + clearance))
+        if trim_candidates:
+            trim_candidates.sort(key=lambda item: item[0])
+            for _frac, ax, side, lim in trim_candidates:
+                if side == "max":
+                    pts_world[:, ax] = np.minimum(pts_world[:, ax], lim)
+                else:
+                    pts_world[:, ax] = np.maximum(pts_world[:, ax], lim)
                 all_corners = np.vstack((pts_world, pts_world + ext_vec[None, :]))
                 c_min = all_corners.min(axis=0)
                 c_max = all_corners.max(axis=0)
-                notes.append(f"trimmed_seam_clearance_from:{preg.label}")
+                tag = "trimmed_opening_clearance_from" if is_opening else "trimmed_seam_clearance_from"
+                notes.append(f"{tag}:{preg.label}")
                 if not _aabb_intersects(c_min, c_max, b_min, b_max, eps=1e-4):
-                    continue
+                    break
+            if not _aabb_intersects(c_min, c_max, b_min, b_max, eps=1e-4):
+                continue
 
         return CutterVolumeSpec(
             safe=False,
@@ -619,3 +697,50 @@ def build_safe_boolean_cutter(
         solver="EXACT",
         notes=notes,
     )
+
+
+def build_boolean_cutter_candidates(
+    cluster: DefectCluster,
+    mesh_path: str | Path,
+    render_result: InspectionRenderResult | None,
+    comparison: ReferenceComparisonSummary | None,
+    protected_regions: list[ProtectedRegionSpec] | None = None,
+    *,
+    border_thickness_min_norm: float = 0.025,
+) -> list[CutterVolumeSpec]:
+    """Generate up to 2 bounded safe cutter candidates (tight contour-fit first, conservative fallback second)."""
+    candidates: list[CutterVolumeSpec] = []
+    # Candidate A: tight contour-fit with minimal safe clearance (minimizes residual slivers/hairlines)
+    cand_a = build_safe_boolean_cutter(
+        cluster=cluster,
+        mesh_path=mesh_path,
+        render_result=render_result,
+        comparison=comparison,
+        protected_regions=protected_regions,
+        border_thickness_min_norm=border_thickness_min_norm,
+        erode_opening_px=0,
+        ref_guard_ksize=5,
+        air_dilate_ksize=17,
+        seam_clearance=0.0015,
+    )
+    cand_a.notes.append("candidate=tight_contour_fit")
+    candidates.append(cand_a)
+
+    # Candidate B: conservative margin fallback (leaves >=4mm clearance to avoid coplanar slivers)
+    cand_b = build_safe_boolean_cutter(
+        cluster=cluster,
+        mesh_path=mesh_path,
+        render_result=render_result,
+        comparison=comparison,
+        protected_regions=protected_regions,
+        border_thickness_min_norm=border_thickness_min_norm,
+        erode_opening_px=2,
+        ref_guard_ksize=9,
+        air_dilate_ksize=13,
+        seam_clearance=0.004,
+    )
+    cand_b.notes.append("candidate=conservative_margin")
+    # Avoid exact duplicate geometry parameters
+    if cand_b.cutter_bounds_blender != cand_a.cutter_bounds_blender or cand_b.safe != cand_a.safe:
+        candidates.append(cand_b)
+    return candidates

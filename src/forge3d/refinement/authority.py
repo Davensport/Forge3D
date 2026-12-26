@@ -28,6 +28,7 @@ OPERATION_RISK_TIERS: dict[str, OperationRiskTier] = {
     "fill_small_holes": OperationRiskTier.T1,
     "remove_small_floaters_guarded": OperationRiskTier.T1,
     "boolean_carve_region": OperationRiskTier.T2,
+    "clean_boolean_residual_fragments": OperationRiskTier.T2,
 }
 
 # Operation-specific defect eligibility (a Verified defect does NOT authorize every tool!)
@@ -37,10 +38,10 @@ ELIGIBLE_OPERATIONS_BY_DEFECT: dict[str, frozenset[str]] = {
     "inconsistent_normals": frozenset({"recalculate_normals"}),
     "boundary_holes": frozenset({"fill_small_holes"}),
     "small_floaters": frozenset({"remove_small_floaters_guarded"}),
-    "filled_opening": frozenset({"boolean_carve_region"}),
-    "excess_silhouette": frozenset({"boolean_carve_region"}),
-    "duplicated_asymmetry": frozenset({"boolean_carve_region"}),
-    "unintentional_symmetry": frozenset({"boolean_carve_region"}),
+    "filled_opening": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
+    "excess_silhouette": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
+    "duplicated_asymmetry": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
+    "unintentional_symmetry": frozenset({"boolean_carve_region", "clean_boolean_residual_fragments"}),
 }
 
 _ALLOWED_LOCALIZATIONS = frozenset(

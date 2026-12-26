@@ -24,6 +24,12 @@ class PathParam(BaseModel):
     path: str = Field(min_length=1)
 
 
+class ImportModelParams(BaseModel):
+    path: str = Field(min_length=1)
+    merge_vertices: bool = False
+    import_shading: str = Field(default="NORMALS", pattern="^(NORMALS|FLAT|SMOOTH)$")
+
+
 class ImportGeneratedAssetParams(BaseModel):
     path: str = Field(min_length=1)
     collection_name: str = "Forge3D_Generated"
@@ -44,6 +50,7 @@ class RenderInspectionSuiteParams(BaseModel):
     camera_type: str = Field(default="ORTHO", pattern="^(ORTHO|PERSP)$")
     transparent_bg: bool = True
     object_names: list[str] | None = None
+    fixed_normalization: dict[str, Any] | None = None
 
 
 class RenderRegionCloseupParams(BaseModel):
@@ -62,6 +69,7 @@ class RenderRegionCloseupParams(BaseModel):
 class ExportMeshParams(BaseModel):
     path: str = Field(min_length=1)
     apply_modifiers: bool = True
+    export_normals: bool = True
 
 
 class RestoreCheckpointParams(BaseModel):
@@ -162,6 +170,13 @@ class BooleanCarveRegionParams(BaseModel):
     clean_local_degenerates: bool = True
 
 
+class CleanBooleanResidualFragmentsParams(BaseModel):
+    object_name: str = ""
+    allowed_fragment_bboxes_blender: list[list[list[float]]] | None = None
+    protected_bounds_blender: list[list[list[float]]] | None = None
+    max_fragment_area_ratio: float = Field(default=0.08, gt=0.0, le=0.25)
+
+
 class AssignMaterialParams(BaseModel):
     object_name: str = ""
     material_name: str = "ForgeMaterial"
@@ -260,7 +275,7 @@ def build_default_tool_registry() -> ToolRegistry:
             name="import_model",
             category=ToolCategory.PROJECT,
             description="Import a GLB, glTF, OBJ, or STL mesh into Blender.",
-            params_model=PathParam,
+            params_model=ImportModelParams,
         ),
         ToolDefinition(
             name="import_generated_asset",
@@ -407,6 +422,13 @@ def build_default_tool_registry() -> ToolRegistry:
             description="T2: Carve a validated, bounded 3D cutter volume via Blender 5.2 BOOLEAN DIFFERENCE with protected-bounds rejection.",
             phase_target="Phase 4A",
             params_model=BooleanCarveRegionParams,
+        ),
+        ToolDefinition(
+            name="clean_boolean_residual_fragments",
+            category=ToolCategory.GEOMETRY,
+            description="T2: Remove ONLY explicitly authorized detached post-boolean residual fragments disjoint from protected bounds.",
+            phase_target="Phase 4A.1",
+            params_model=CleanBooleanResidualFragmentsParams,
         ),
         ToolDefinition(
             name="assign_pbr_material",

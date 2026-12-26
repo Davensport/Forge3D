@@ -43,7 +43,11 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "ping": _handle_ping,
     "get_scene_info": _handle_get_scene_info,
     "reset_scene": lambda p: geometry_ops.reset_scene(),
-    "import_model": lambda p: geometry_ops.import_model(p["path"]),
+    "import_model": lambda p: geometry_ops.import_model(
+        p["path"],
+        bool(p.get("merge_vertices", False)),
+        str(p.get("import_shading", "NORMALS")),
+    ),
     "import_generated_asset": lambda p: geometry_ops.import_generated_asset(
         p["path"],
         p.get("collection_name", "Forge3D_Generated"),
@@ -63,6 +67,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         str(p.get("camera_type", "ORTHO")),
         bool(p.get("transparent_bg", True)),
         p.get("object_names"),
+        p.get("fixed_normalization"),
     ),
     "render_region_closeup": lambda p: inspection_render.render_region_closeup(
         p["output_dir"],
@@ -76,7 +81,11 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         bool(p.get("transparent_bg", True)),
         p.get("object_names"),
     ),
-    "export_glb": lambda p: geometry_ops.export_glb(p["path"], p.get("apply_modifiers", True)),
+    "export_glb": lambda p: geometry_ops.export_glb(
+        p["path"],
+        p.get("apply_modifiers", True),
+        bool(p.get("export_normals", True)),
+    ),
     "export_blend": lambda p: geometry_ops.export_blend(p["path"]),
     "export_obj": lambda p: geometry_ops.export_obj(p["path"], p.get("apply_modifiers", True)),
     "save_checkpoint": lambda p: geometry_ops.save_checkpoint(p["path"], p.get("preview_glb_path", "")),
@@ -155,6 +164,12 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         str(p.get("solver", "EXACT")),
         p.get("protected_bounds_blender"),
         bool(p.get("clean_local_degenerates", True)),
+    ),
+    "clean_boolean_residual_fragments": lambda p: repair_ops.clean_boolean_residual_fragments(
+        p.get("object_name", ""),
+        p.get("allowed_fragment_bboxes_blender"),
+        p.get("protected_bounds_blender"),
+        float(p.get("max_fragment_area_ratio", 0.08)),
     ),
     "assign_pbr_material": lambda p: geometry_ops.assign_pbr_material(
         p.get("object_name", ""),

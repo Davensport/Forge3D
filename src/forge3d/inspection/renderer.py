@@ -54,9 +54,10 @@ class InspectionRenderConfig:
     resolution: int = 512
     camera_type: str = "ORTHO"
     transparent_bg: bool = True
+    fixed_normalization: dict[str, Any] | None = None
 
     def normalized_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "pipeline_version": 3,
             "views": list(self.views),
             "passes": list(self.passes),
@@ -64,6 +65,9 @@ class InspectionRenderConfig:
             "camera_type": self.camera_type,
             "transparent_bg": bool(self.transparent_bg),
         }
+        if self.fixed_normalization is not None:
+            d["fixed_normalization"] = self.fixed_normalization
+        return d
 
 
 @dataclass
@@ -182,6 +186,7 @@ else:
         resolution=int(cfg.get("resolution", 512)),
         camera_type=str(cfg.get("camera_type", "ORTHO")),
         transparent_bg=bool(cfg.get("transparent_bg", True)),
+        fixed_normalization=cfg.get("fixed_normalization"),
     )
 print("FORGE3D_RENDER_OK:" + str(Path(cfg["output_dir"]) / "cameras.json"), flush=True)
 """

@@ -42,6 +42,7 @@ from forge3d.refinement.schemas import (
     OperationRiskTier,
     ProtectedRegionSpec,
     RefinementBudget,
+    RepairOutcome,
     RepairProposal,
 )
 from forge3d.tools.registry import build_default_tool_registry
@@ -292,8 +293,20 @@ def test_evaluator_blocks_regression_even_when_target_metric_improves(tmp_path: 
     p_aft = _make_box_glb(tmp_path / "aft.glb", center=(0.5, 0.0, 0.0))  # shifted -> damages locked region!
 
     g_orig = inspect_mesh_geometry(p_orig)
-    g_bef = g_orig.model_copy(update={"degenerate_triangle_count": 5, "non_manifold_edge_count": 0})
-    g_aft = g_orig.model_copy(update={"degenerate_triangle_count": 0, "non_manifold_edge_count": 3})  # regressed!
+    g_bef = g_orig.model_copy(
+        update={
+            "degenerate_triangle_count": 5,
+            "non_manifold_edge_count": 0,
+            "geometric_non_manifold_edge_count": 0,
+        }
+    )
+    g_aft = g_orig.model_copy(
+        update={
+            "degenerate_triangle_count": 0,
+            "non_manifold_edge_count": 3,
+            "geometric_non_manifold_edge_count": 3,
+        }
+    )  # regressed!
 
     c = DefectCluster(defect_class="degenerate_triangles")
     prot = [ProtectedRegionSpec(label="center_box", bounds_3d_blender=[[-0.6, -0.6, -0.6], [0.6, 0.6, 0.6]])]
@@ -410,3 +423,261 @@ def test_evaluator_spatial_self_intersection_check(tmp_path: Path) -> None:
     )
     assert not v1.accepted
     assert any("new_self_intersection_zone_created" in r for r in v1.rejection_reasons)
+
+
+def test_tool_registry_clean_boolean_residual_fragments() -> None:
+    reg = build_default_tool_registry()
+    td = reg.get("clean_boolean_residual_fragments")
+    assert td is not None and td.implemented_in_phase1 is True
+    assert OPERATION_RISK_TIERS["clean_boolean_residual_fragments"] == OperationRiskTier.T2
+    validated = reg.validate_call(
+        "clean_boolean_residual_fragments",
+        {"max_fragment_area_ratio": 0.05, "allowed_fragment_bboxes_blender": [[[0, 0, 0], [0.1, 0.1, 0.1]]]},
+    )
+    assert validated["max_fragment_area_ratio"] == 0.05
+
+
+def test_evaluator_boundary_loops_new_components_and_export_fidelity(tmp_path: Path) -> None:
+    p_orig = _make_box_glb(tmp_path / "ef_orig.glb", extents=(1.0, 1.0, 1.0))
+    p_bef = _make_box_glb(tmp_path / "ef_bef.glb", extents=(1.0, 1.0, 1.0))
+    p_aft = _make_box_glb(tmp_path / "ef_aft.glb", extents=(1.0, 1.0, 1.0))
+    g_base = inspect_mesh_geometry(p_orig)
+    c = DefectCluster(defect_class="degenerate_triangles")
+
+    # Reject hole-punching (geometric_boundary_loop_count regressed) & new disconnected component
+    # & fabricated vertex-split explosion
+    g_bef = g_base.model_copy(
+        update={
+            "degenerate_triangle_count": 4,
+            "geometric_vertex_count": 8,
+            "render_vertex_count": 8,
+            "geometric_boundary_loop_count": 0,
+            "geometric_boundary_edge_count": 0,
+            "geometric_disconnected_components": 1,
+            "has_vertex_normals_attr": False,
+        }
+    )
+    g_aft = g_base.model_copy(
+        update={
+            "degenerate_triangle_count": 0,
+            "geometric_vertex_count": 8,
+            "render_vertex_count": 36,  # huge fabricated split increase without source normals!
+            "geometric_boundary_loop_count": 2,
+            "geometric_boundary_edge_count": 6,
+            "geometric_disconnected_components": 3,
+            "has_vertex_normals_attr": True,
+        }
+    )
+    v = evaluate_repair_candidate(
+        operation_name="clean_degenerate_geometry",
+        cluster=c,
+        before_geo=g_bef,
+        after_geo=g_aft,
+        original_geo=g_bef,
+        before_mesh_path=p_bef,
+        after_mesh_path=p_aft,
+        original_mesh_path=p_orig,
+    )
+    assert v.accepted is False
+    assert v.outcome == RepairOutcome.REJECTED
+    assert any("no_boundary_loop_regression" in r for r in v.rejection_reasons)
+    assert any("no_unintended_new_components" in r for r in v.rejection_reasons)
+    assert any("shading_and_export_fidelity_ok" in r for r in v.rejection_reasons)
+
+
+def test_geometry_separates_render_vertices_from_geometric_topology(tmp_path: Path) -> None:
+    # Two-cube separate scene exported to GLB: vertices share positions only when duplicated inside object
+    box = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    # Force per-corner unshared vertices (24 render vertices representing 8 geometric vertices)
+    verts_split = box.vertices[box.faces.reshape(-1)]
+    faces_split = np.arange(len(verts_split), dtype=np.int64).reshape(-1, 3)
+    m_split = trimesh.Trimesh(vertices=verts_split, faces=faces_split, process=False)
+    p = tmp_path / "split_box.glb"
+    m_split.export(str(p), file_type="glb")
+
+    geo = inspect_mesh_geometry(p)
+    assert geo.render_vertex_count == 36
+    assert geo.geometric_vertex_count == 8
+    assert geo.render_seam_split_vertex_count == 28
+    assert geo.geometric_boundary_edge_count == 0
+    assert geo.geometric_boundary_loop_count == 0
+    assert geo.geometric_disconnected_components == 1
+    assert geo.geometric_watertight is True
+
+
+def test_evaluator_classifies_improved_but_incomplete_honestly(tmp_path: Path) -> None:
+    p_orig = _make_box_glb(tmp_path / "inc_orig.glb", extents=(1.0, 1.0, 1.0))
+    p_bef = _make_box_glb(tmp_path / "inc_bef.glb", extents=(1.0, 1.0, 1.0))
+    p_aft = _make_box_glb(tmp_path / "inc_aft.glb", extents=(1.0, 1.0, 1.0))
+    g_base = inspect_mesh_geometry(p_orig)
+    c = DefectCluster(defect_class="filled_opening", primary_view="front")
+
+    # Create mock comparison where opening count drops 2 -> 1 (improved, but 1 remains!)
+    comp_bef = ReferenceComparisonSummary(
+        mean_silhouette_iou=0.80,
+        views=[
+            ViewComparisonResult(
+                view="front", reference_path="r.png", render_path="b.png",
+                silhouette_iou=0.80,
+                opening_regions=[
+                    {"kind": "filled_opening", "bbox_norm": [0.3, 0.3, 0.7, 0.7]},
+                    {"kind": "filled_opening", "bbox_norm": [0.1, 0.1, 0.2, 0.2]},
+                ],
+            )
+        ],
+    )
+    comp_aft = ReferenceComparisonSummary(
+        mean_silhouette_iou=0.88,
+        views=[
+            ViewComparisonResult(
+                view="front", reference_path="r.png", render_path="a.png",
+                silhouette_iou=0.88,
+                opening_regions=[{"kind": "filled_opening", "bbox_norm": [0.1, 0.1, 0.2, 0.2]}],
+            )
+        ],
+    )
+    v_allow = evaluate_repair_candidate(
+        operation_name="boolean_carve_region",
+        cluster=c,
+        before_geo=g_base,
+        after_geo=g_base,
+        original_geo=g_base,
+        before_mesh_path=p_bef,
+        after_mesh_path=p_aft,
+        original_mesh_path=p_orig,
+        before_comp=comp_bef,
+        after_comp=comp_aft,
+        original_comp=comp_bef,
+        allow_partial_repair_acceptance=True,
+    )
+    assert v_allow.accepted is True
+    assert v_allow.outcome == RepairOutcome.IMPROVED_BUT_INCOMPLETE
+
+    v_strict = evaluate_repair_candidate(
+        operation_name="boolean_carve_region",
+        cluster=c,
+        before_geo=g_base,
+        after_geo=g_base,
+        original_geo=g_base,
+        before_mesh_path=p_bef,
+        after_mesh_path=p_aft,
+        original_mesh_path=p_orig,
+        before_comp=comp_bef,
+        after_comp=comp_aft,
+        original_comp=comp_bef,
+        allow_partial_repair_acceptance=False,
+    )
+    assert v_strict.accepted is False
+    assert v_strict.outcome == RepairOutcome.IMPROVED_BUT_INCOMPLETE
+
+
+def test_residuals_protects_reference_supported_thin_structure(tmp_path: Path) -> None:
+    from PIL import Image
+    from forge3d.refinement.residuals import _project_points_ref_support
+    from forge3d.inspection.renderer import InspectionRenderResult
+
+    # Opaque reference silhouette centered on transparent background -> projected points near center are supported
+    ref_p = tmp_path / "ref_full.png"
+    im_full = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    from PIL import ImageDraw
+    ImageDraw.Draw(im_full).rectangle((16, 16, 48, 48), fill=(200, 200, 200, 255))
+    im_full.save(ref_p)
+    # Empty transparent reference -> point is unsupported (floating unreferenced fragment!)
+    ref_empty = tmp_path / "ref_empty.png"
+    Image.new("RGBA", (64, 64), (0, 0, 0, 0)).save(ref_empty)
+
+    cam_json = tmp_path / "cameras.json"
+    cam_json.write_text(
+        json.dumps(
+            {
+                "normalization": {"scale": 1.0, "offset": [0.0, 0.0, 0.0]},
+                "cameras": {
+                    "front": {
+                        "resolution": 64,
+                        "view_matrix": np.eye(4).tolist(),
+                        "projection_matrix": np.eye(4).tolist(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    renders = InspectionRenderResult(
+        cache_key="k", output_dir=tmp_path, cameras_json_path=cam_json,
+        resolution=64, views=["front"], passes=["clay"], files={}, cameras={}, normalization={},
+    )
+    comp = ReferenceComparisonSummary(
+        views=[
+            ViewComparisonResult(
+                view="front", reference_path=str(ref_p), render_path=str(ref_p),
+                registration=RegistrationTransform(scale=1.0, tx=0.0, ty=0.0, confidence=1.0),
+            )
+        ]
+    )
+    pts = np.array([[0.0, 0.0, 0.0], [0.1, 0.1, 0.0]], dtype=np.float64)
+    assert _project_points_ref_support(pts, renders, comp, {"front": ref_p}) == 1.0
+    assert _project_points_ref_support(pts, renders, comp, {"front": ref_empty}) == 0.0
+
+    # Multi-view min-support: if excess in front (0.0) even though overlapping body in left (1.0),
+    # MUST return 0.0 so detached exhaust/pod chips are NOT misclassified as protected thin structures!
+    cam_json.write_text(
+        json.dumps(
+            {
+                "normalization": {"scale": 1.0, "offset": [0.0, 0.0, 0.0]},
+                "cameras": {
+                    "front": {"resolution": 64, "view_matrix": np.eye(4).tolist(), "projection_matrix": np.eye(4).tolist()},
+                    "left": {"resolution": 64, "view_matrix": np.eye(4).tolist(), "projection_matrix": np.eye(4).tolist()},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    comp_mv = ReferenceComparisonSummary(
+        views=[
+            ViewComparisonResult(
+                view="front", reference_path=str(ref_empty), render_path=str(ref_empty),
+                registration=RegistrationTransform(scale=1.0, tx=0.0, ty=0.0, confidence=1.0),
+            ),
+            ViewComparisonResult(
+                view="left", reference_path=str(ref_p), render_path=str(ref_p),
+                registration=RegistrationTransform(scale=1.0, tx=0.0, ty=0.0, confidence=1.0),
+            ),
+        ]
+    )
+    assert _project_points_ref_support(pts, renders, comp_mv, {"front": ref_empty, "left": ref_p}) == 0.0
+    comp_mv_ok = ReferenceComparisonSummary(
+        views=[
+            ViewComparisonResult(
+                view="front", reference_path=str(ref_p), render_path=str(ref_p),
+                registration=RegistrationTransform(scale=1.0, tx=0.0, ty=0.0, confidence=1.0),
+            ),
+            ViewComparisonResult(
+                view="left", reference_path=str(ref_p), render_path=str(ref_p),
+                registration=RegistrationTransform(scale=1.0, tx=0.0, ty=0.0, confidence=1.0),
+            ),
+        ]
+    )
+    assert _project_points_ref_support(pts, renders, comp_mv_ok, {"front": ref_p, "left": ref_p}) == 1.0
+
+
+def test_residuals_needle_sliver_vs_normal_fan_separation(tmp_path: Path) -> None:
+    from forge3d.refinement.residuals import _count_sliver_triangles_in_box
+
+    # Normal arch fan triangle: base=0.5, height=0.005 (AR ~ 50? no, AR=0.5*0.5/(2*0.00125)=100, alt=0.005 >= 0.002*diag=0.001)
+    # Use diag=1.0 unit box context by adding opposite corner vertex -> alt_thresh = 0.002
+    v_fan = np.array([
+        [0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.25, 0.005, 0.0],
+        [0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+    ], dtype=np.float64)
+    p_fan = tmp_path / "fan.glb"
+    trimesh.Trimesh(vertices=v_fan, faces=[[0, 1, 2], [3, 4, 5]], process=False).export(str(p_fan), file_type="glb")
+    assert _count_sliver_triangles_in_box(p_fan, None) == 0
+
+    # True crushed needle sliver: base=0.5, height=0.0005 (alt=0.0005 < 0.002*diag AND AR > 35)
+    v_needle = np.array([
+        [0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.25, 0.0005, 0.0],
+        [0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+    ], dtype=np.float64)
+    p_needle = tmp_path / "needle.glb"
+    trimesh.Trimesh(vertices=v_needle, faces=[[0, 1, 2], [3, 4, 5]], process=False).export(str(p_needle), file_type="glb")
+    assert _count_sliver_triangles_in_box(p_needle, None) == 1

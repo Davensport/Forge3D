@@ -161,7 +161,7 @@ def _has_geometric_corroboration(cluster: DefectCluster, findings_by_id: dict[st
 
 
 def _has_non_symmetry_small_floater(geometry: GeometryInspectionResult | None) -> bool:
-    if geometry is None or geometry.small_floater_count <= 0:
+    if geometry is None or (geometry.geometric_small_floater_count <= 0 and geometry.small_floater_count <= 0):
         return False
     comps = geometry.components
     if len(comps) <= 1:
@@ -267,18 +267,22 @@ def classify_cluster_evidence(
             return cluster
 
         if dcls == "boundary_holes":
-            if geometry is not None and geometry.boundary_loop_count > 0:
-                b_ratio = float(geometry.boundary_edge_count) / float(max(1, geometry.unique_edge_count))
-                is_small_closed = (
-                    b_ratio <= 0.15
-                    and geometry.boundary_loop_count <= 8
-                    and geometry.boundary_edge_count <= 16 * geometry.boundary_loop_count
-                )
-                if is_small_closed:
-                    cluster.evidence_tier = EvidenceTier.TIER_1_VERIFIED
-                    cluster.evidence_quality = EvidenceQuality.MEASURED_EXACT
-                    cluster.localization_class = LocalizationAccuracyClass.EXACT_INDICES
-                    return cluster
+            if geometry is not None:
+                use_geom = geometry.geometric_vertex_count > 0
+                bd_e = geometry.geometric_boundary_edge_count if use_geom else geometry.boundary_edge_count
+                bd_l = geometry.geometric_boundary_loop_count if use_geom else geometry.boundary_loop_count
+                if bd_l > 0:
+                    b_ratio = float(bd_e) / float(max(1, geometry.unique_edge_count))
+                    is_small_closed = (
+                        b_ratio <= 0.15
+                        and bd_l <= 8
+                        and bd_e <= 16 * bd_l
+                    )
+                    if is_small_closed:
+                        cluster.evidence_tier = EvidenceTier.TIER_1_VERIFIED
+                        cluster.evidence_quality = EvidenceQuality.MEASURED_EXACT
+                        cluster.localization_class = LocalizationAccuracyClass.EXACT_INDICES
+                        return cluster
             cluster.evidence_tier = EvidenceTier.TIER_2_SUSPECTED
             cluster.evidence_quality = EvidenceQuality.MEASURED_EXACT
             cluster.localization_class = LocalizationAccuracyClass.EXACT_INDICES
@@ -336,7 +340,12 @@ def classify_cluster_evidence(
             or any(f.confirmed_defect for f in linked if f.source_type == FindingSourceType.QUANTITATIVE_REFERENCE)
         )
         strong_area = cluster.area_ratio >= 0.04
-        if align_ok and (is_opening or (strong_area and multi_corrob)):
+        strong_corrob_asym = (
+            cluster.area_ratio >= 0.025
+            and len(cluster.corroborating_views) >= 2
+            and cluster.asymmetry_corroborated
+        )
+        if align_ok and (is_opening or (strong_area and multi_corrob) or strong_corrob_asym):
             cluster.evidence_tier = EvidenceTier.TIER_1_VERIFIED
             cluster.evidence_quality = EvidenceQuality.CV_CORROBORATED
         else:

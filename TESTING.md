@@ -26,8 +26,8 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase3b_geometry_and_comparison.py` | unit | Clean closed cube, synthetic defects (boundary hole, non-manifold edge, degenerate tri, flipped winding, NaN vert, equal 2-part vs tiny floater, self-intersections), isotropic silhouette alignment (incl. 1024 vs 512), Red/Blue overlay verification, intentional vs duplicated asymmetry |
 | `tests/test_phase3c_regions_reports_and_ui.py` | unit + `blender` + `ui` | Depth-aware 2D→3D projection strictly excluding occluded back faces, Pydantic report persistence & review state updates, JSON/HTML export, transparent `N/A` scoring, report diff/regression detection, agent advisory interfaces, offscreen `InspectionPanel` filter tests |
 | `tests/test_phase3d_vision_and_gpu_manager.py` | unit | `GpuResourceManager` sequential unload & pinning & OOM recovery, category prompt coverage & anti-hallucination rules, malformed JSON rejection & bounded retries, tool allowlist stripping, `llama.cpp` multimodal message interleaving, `.gguf` header verification & vision catalog |
-| `tests/test_phase4a_unit.py` | unit | ToolRegistry schemas for 6 repair ops, AI-only hard-block even at `0.99` confidence & `T2` mode, default `suggest_only`, `T2` blocked on real user projects, cross-view `DefectCluster` consolidation, perspective/alignment rejection, `WorkingCopySandbox` immutability/atomic promotion/retention, 11-category regression blocking, spatial SI zone check, SQLite persistence & crash recovery, last-checkpoint retention guard |
-| `tests/test_phase4a_blender_integration.py` | `blender` | Real headless Blender 5.2 verification of all 6 repair handlers (touching closed shells preserved, protected bounds refused, open cup uncapped & normal-skipped, symmetric studs preserved, all 4 synthetic defects fixed while companion preserved) plus automatic rollback on no-op, cancel, and simulated Blender crash relaunch |
+| `tests/test_phase4a_unit.py` | unit | 16 tests: ToolRegistry schemas for 7 repair ops (incl. `clean_boolean_residual_fragments`), AI-only hard-block, default `suggest_only`, `T2` blocked on real user projects, cross-view `DefectCluster` consolidation, perspective/alignment rejection, `WorkingCopySandbox` immutability/atomic promotion/retention, regression blocking (boundary loops, new components, fabricated normal splits, spatial SI), explicit `RepairOutcome` (`fully_repaired` vs `improved_but_incomplete`), render-vs-geometric topology separation, multi-view `min` ref-support protection, needle-sliver vs normal fan separation, SQLite persistence & crash recovery, last-checkpoint retention |
+| `tests/test_phase4a_blender_integration.py` | `blender` | 5 real headless Blender 5.2 tests: all repair handlers & guards, auto-rollback on no-op/cancel/crash relaunch, 3-pass GLB round-trip stability on mixed smooth/sharp UV+2-material cube, manifold-safe `clean_degenerate_geometry` zero hole-punching, and bit-identical `fixed_normalization` camera matrices |
 
 ## 4. Phase 3 Verification Results (2026-12-26, RTX 4070 Ti SUPER)
 
@@ -232,3 +232,38 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 8. Switch to **Live Mode** (verify safe checkpoint & relaunch opens visible Blender 5.2 with the potion bottle). Edit slightly, click **Sync Manual Edits**, and verify viewport updates.
 9. Export `.glb` and `.blend` and confirm existing files in `H:\Blender Assets` are never overwritten.
 10. Close Forge3D and confirm the Forge3D-owned Blender process exits cleanly without touching any unrelated Blender instance.
+
+## 6. Milestone 4A.1 Hardening & Export Fidelity Verification (2026-12-26)
+
+- **Offscreen Full Regression Suite**: **`88 passed, 1 skipped in 91.55s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 6.30s`**.
+- **Visible Desktop Validation (`scripts/validate_phase3_desktop.py`)**: **`max_stall_ms=224.9 ms`, `stalls_over_250ms=0`, `gl_errors=0`**, `0` orphaned `blender`/`llama-server` processes.
+- **Tier 3 Hardened Validation (`scripts/run_phase4a_validation.py`, `PASS` in `405.25s`)**:
+
+| Case | Category | Outcome | Status | Key Delta |
+| --- | --- | --- | :---: | --- |
+| `synthetic_mesh_integrity` | `defect_integrity` | `fully_repaired` | PASS | `degen:2->0, bad_n:16->0, g_loops:1->0, g_bd:4->0, g_comps:3->2, g_float:1->0` (`acc=4, rej=0`) |
+| `t3_missing_arch_opening` | `defect_boolean_opening` | `fully_repaired` | PASS | `open:2->0, iou:0.825->0.975` |
+| `t3_duplicated_rear_exhaust` | `defect_boolean_dup` | `improved_but_incomplete` | PASS | `iou:0.912->0.974` *(thin seam stub honestly flagged)* |
+| `duplicated_asymmetry` | `defect_boolean_dup` | `improved_but_incomplete` | PASS | `iou:0.960->0.990` *(thin edge wafer honestly flagged)* |
+| `gen_curved_arch_opening` | `generalization_curved_arch` | `fully_repaired` | PASS | `open:2->0, iou:0.890->0.996` (`acc=1, rej=0`) |
+| `gen_angled_excess_fin` | `generalization_angled_fin` | `improved_but_incomplete` | PASS | `iou:0.978->0.991` *(flush stub honestly flagged)* |
+| `gen_thin_protected_antenna_guard` | `generalization_thin_antenna_guard` | `fully_repaired` | PASS | `iou:0.938->0.980` *(thin antenna untouched)* |
+| 8 Negative Controls | `negative_*` | `requires_human_review` | PASS (8/8) | `0` false edits, `0` AI-only edits |
+| Pre-check + 6 Post-Edit Rollbacks + Timeout/Cancel/Crash + Restart Recovery | `rollback_test` / `recovery_test` | `rolled_back` | PASS (11/11) | Every targeted post-edit check fired (`protected_region_intact`, `no_unintended_new_components`, `no_self_intersection_regression`, `target_defect_improved`+`multiview_reference_consistent`, `multiview_reference_consistent`), byte-identical restore |
+| `TreasureChest_T0_Smoke_Copy` | `real_mesh_t0_smoke` | `fully_repaired` | PASS | `degen:52->0, dup_v:8->0, bd:0->0, nm:0->0`, source SHA-256 unchanged |
+
+- **Treasure Chest GLB Stage-by-Stage Export Fidelity (Disposable Copy)**:
+
+| Stage | Bytes | Render V | Geom V | Faces | Degen | Bd Edges | NM | Normals Attr |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `Original GLB` | `8,896,364` | `247,094` | `247,086` | `494,204` | `52` | `0` | `0` | `False` |
+| `Imported Blender (merge_v=True)` | — | `247,094` | `247,094` | `494,204` | `0` | `0` | `0` | `False` |
+| `No-Op RT1 GLB (export_nrm=False)` | `8,896,328` | `247,094` | `247,086` | `494,204` | `52` | `0` | `0` | `False` |
+| `No-Op RT2 GLB (export_nrm=False)` | `8,896,328` | `247,094` | `247,086` | `494,204` | `52` | `0` | `0` | `False` |
+| `No-Op RT3 GLB (export_nrm=False)` | `8,896,328` | `247,094` | `247,086` | `494,204` | `52` | `0` | `0` | `False` |
+| `Exported Repaired GLB` | `8,894,276` | `247,037` | `247,037` | `494,090` | `0` | `0` | `0` | `False` |
+| `Reimported Repaired Blender` | — | `247,037` | `247,037` | `494,090` | `0` | `0` | `0` | `False` |
+| `Repaired Re-Exported GLB` | `8,894,276` | `247,037` | `247,037` | `494,090` | `0` | `0` | `0` | `False` |
+
+- **Standalone Embedded Report**: `milestone4a1_proof/milestone4a1_report.html` (`4.83 MB`, all PNGs base64-embedded).

@@ -31,6 +31,7 @@ from forge3d.refinement.schemas import (
     DefectCluster,
     ProtectedRegionSpec,
     RefinementStepRecord,
+    RepairOutcome,
     RepairProposal,
     TransactionState,
 )
@@ -38,21 +39,47 @@ from forge3d.refinement.schemas import (
 logger = logging.getLogger(__name__)
 
 
+def build_fixed_normalization(render_result: InspectionRenderResult | None) -> dict[str, Any] | None:
+    """Extract frozen camera framing parameters from a baseline render result."""
+    if render_result is None or not render_result.normalization:
+        return None
+    fn = dict(render_result.normalization)
+    if "ortho_scale" not in fn:
+        for cam in (render_result.cameras or {}).values():
+            if "ortho_scale" in cam:
+                fn["ortho_scale"] = float(cam["ortho_scale"])
+                break
+    return fn
+
+
 def _geo_metrics_dict(geo: GeometryInspectionResult, comp: ReferenceComparisonSummary | None) -> dict[str, Any]:
     return {
         "vertex_count": geo.vertex_count,
+        "render_vertex_count": geo.render_vertex_count or geo.vertex_count,
+        "render_seam_split_vertex_count": geo.render_seam_split_vertex_count,
+        "geometric_vertex_count": geo.geometric_vertex_count or geo.vertex_count,
         "face_count": geo.face_count,
         "triangle_count": geo.triangle_count,
         "degenerate_triangle_count": geo.degenerate_triangle_count,
         "duplicate_vertex_count": geo.duplicate_vertex_count,
         "inconsistent_normal_edge_count": geo.inconsistent_normal_edge_count,
+        "geometric_inconsistent_normal_edge_count": geo.geometric_inconsistent_normal_edge_count,
         "non_manifold_edge_count": geo.non_manifold_edge_count,
+        "geometric_non_manifold_edge_count": geo.geometric_non_manifold_edge_count,
         "boundary_edge_count": geo.boundary_edge_count,
+        "geometric_boundary_edge_count": geo.geometric_boundary_edge_count,
         "boundary_loop_count": geo.boundary_loop_count,
+        "geometric_boundary_loop_count": geo.geometric_boundary_loop_count,
         "disconnected_components": geo.disconnected_components,
+        "geometric_disconnected_components": geo.geometric_disconnected_components,
         "small_floater_count": geo.small_floater_count,
+        "geometric_small_floater_count": geo.geometric_small_floater_count,
         "invalid_coordinate_count": geo.invalid_coordinate_count,
         "watertight": geo.watertight,
+        "geometric_watertight": geo.geometric_watertight,
+        "has_vertex_normals_attr": geo.has_vertex_normals_attr,
+        "has_uv_attr": geo.has_uv_attr,
+        "file_size_bytes": geo.file_size_bytes,
         "surface_area": geo.surface_area,
         "mean_silhouette_iou": comp.mean_silhouette_iou if comp else None,
         "opening_count": sum(len(v.opening_regions) for v in comp.views) if comp else None,
@@ -123,7 +150,10 @@ class RepairTransaction:
         render_resolution: int = 512,
         cancel_event: threading.Event | None = None,
         inject_failure_fn: Callable[[], None] | None = None,
+        execute_tool_fn: Callable[[BlenderBridge], None] | None = None,
+        extra_target_aabbs_blender: list[list[list[float]]] | None = None,
         skip_post_render: bool = False,
+        allow_partial_repair_acceptance: bool = True,
         geo_config: GeometryCheckConfig | None = None,
     ) -> None:
         self.bridge = bridge
@@ -146,7 +176,10 @@ class RepairTransaction:
         self.render_resolution = render_resolution
         self.cancel_event = cancel_event
         self.inject_failure_fn = inject_failure_fn
+        self.execute_tool_fn = execute_tool_fn
+        self.extra_target_aabbs_blender = extra_target_aabbs_blender
         self.skip_post_render = skip_post_render
+        self.allow_partial_repair_acceptance = allow_partial_repair_acceptance
         self.geo_config = geo_config or GeometryCheckConfig()
 
         self.step = RefinementStepRecord(
@@ -213,6 +246,10 @@ class RepairTransaction:
         if self.candidate_dir is not None:
             self.sandbox.cleanup_candidate_dir(self.candidate_dir)
         self.step.verdict = verdict_label
+        if verdict_label == "rejected":
+            self.step.outcome = RepairOutcome.ROLLED_BACK
+        elif verdict_label in ("cancelled", "timeout", "error"):
+            self.step.outcome = RepairOutcome.ROLLED_BACK
         self.step.rollback_ms = round((time.monotonic() - rb_t0) * 1000.0, 2)
         self.restored_mesh_path = self.sandbox.accepted_glb_path
         self._transition(TransactionState.ROLLED_BACK)
@@ -241,7 +278,11 @@ class RepairTransaction:
             self.bridge.execute_tool("reset_scene", {}, timeout=30.0)
             self.bridge.execute_tool(
                 "import_model",
-                {"path": str(self.sandbox.accepted_glb_path)},
+                {
+                    "path": str(self.sandbox.accepted_glb_path),
+                    "merge_vertices": True,
+                    "import_shading": "NORMALS",
+                },
                 timeout=60.0,
             )
             self.bridge.execute_tool(
@@ -264,18 +305,24 @@ class RepairTransaction:
             if self.inject_failure_fn is not None:
                 self.inject_failure_fn()
 
-            self.bridge.execute_tool(
-                self.proposal.operation_name,
-                self.proposal.params,
-                timeout=self.operation_timeout_seconds,
-            )
+            if self.execute_tool_fn is not None:
+                self.execute_tool_fn(self.bridge)
+            else:
+                self.bridge.execute_tool(
+                    self.proposal.operation_name,
+                    self.proposal.params,
+                    timeout=self.operation_timeout_seconds,
+                )
 
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise InterruptedError("cancelled_after_tool_call")
 
+            # Preserve source GLB normal-attribute contract so meshes without NORMAL attrs
+            # (e.g., raw Hunyuan3D GLBs) do not bloat 4.6x with fabricated per-corner flat normals.
+            export_normals = bool(self.original_geo.has_vertex_normals_attr)
             self.bridge.execute_tool(
                 "export_glb",
-                {"path": str(cand_glb), "apply_modifiers": True},
+                {"path": str(cand_glb), "apply_modifiers": True, "export_normals": export_normals},
                 timeout=60.0,
             )
             self.bridge.execute_tool(
@@ -327,12 +374,14 @@ class RepairTransaction:
         if need_renders:
             ren_t0 = time.monotonic()
             try:
+                fixed_norm = build_fixed_normalization(self.before_renders)
                 rcfg = InspectionRenderConfig(
                     views=list(CORE_ORTHO_VIEWS),
                     passes=["clay", "silhouette", "depth", "normal"],
                     resolution=self.render_resolution,
                     camera_type="ORTHO",
                     transparent_bg=True,
+                    fixed_normalization=fixed_norm,
                 )
                 self.after_renders = render_inspection_for_mesh(
                     cand_glb,
@@ -370,41 +419,48 @@ class RepairTransaction:
         eval_core_t0 = time.monotonic()
         target_aabb = None
         target_bboxes = {k: list(v) for k, v in self.proposal.target_bboxes_by_view.items()}
+        proj_aabbs: list[list[list[float]]] = []
         if self.proposal.cutter_spec and self.proposal.cutter_spec.cutter_bounds_blender:
             target_aabb = self.proposal.cutter_spec.cutter_bounds_blender
-            # Project the 3D cutter AABB into ALL rendered camera views so opposite views
-            # depicting the exact same cut volume are properly masked while everywhere else
-            # must still preserve protected_mask_iou >= 0.995!
-            if self.before_renders is not None and self.before_renders.cameras_json_path.exists():
-                try:
-                    import numpy as np
+            proj_aabbs.append(target_aabb)
+        for eb in self.extra_target_aabbs_blender or []:
+            if len(eb) == 2:
+                proj_aabbs.append(eb)
+        if proj_aabbs and self.before_renders is not None and self.before_renders.cameras_json_path.exists():
+            # Project the 3D cutter AABB + any explicitly authorized residual fragment boxes into ALL
+            # rendered camera views so the exact edited volume is masked while everywhere else still
+            # preserves protected_mask_iou >= 0.995!
+            try:
+                import numpy as np
 
-                    cd = json.loads(self.before_renders.cameras_json_path.read_text(encoding="utf-8"))
-                    norm = cd.get("normalization", {})
-                    ns = float(norm.get("scale", 1.0))
-                    no = np.asarray(norm.get("offset", [0.0, 0.0, 0.0]), dtype=np.float64)
-                    b0, b1 = np.asarray(target_aabb[0], dtype=np.float64), np.asarray(target_aabb[1], dtype=np.float64)
-                    corners = np.array(
-                        [[x, y, z] for x in (b0[0], b1[0]) for y in (b0[1], b1[1]) for z in (b0[2], b1[2])],
-                        dtype=np.float64,
+                cd = json.loads(self.before_renders.cameras_json_path.read_text(encoding="utf-8"))
+                norm = cd.get("normalization", {})
+                ns = float(norm.get("scale", 1.0))
+                no = np.asarray(norm.get("offset", [0.0, 0.0, 0.0]), dtype=np.float64)
+                all_corners_list = []
+                for ab in proj_aabbs:
+                    b0, b1 = np.asarray(ab[0], dtype=np.float64), np.asarray(ab[1], dtype=np.float64)
+                    all_corners_list.extend(
+                        [[x, y, z] for x in (b0[0], b1[0]) for y in (b0[1], b1[1]) for z in (b0[2], b1[2])]
                     )
-                    corners_norm = corners * ns + no
-                    hom = np.hstack((corners_norm, np.ones((8, 1), dtype=np.float64)))
-                    for vw, cam in (cd.get("cameras") or {}).items():
-                        vm = np.asarray(cam["view_matrix"], dtype=np.float64)
-                        pm = np.asarray(cam["projection_matrix"], dtype=np.float64)
-                        clip = (pm @ (vm @ hom.T)).T
-                        w = np.where(np.abs(clip[:, 3]) > 1e-8, clip[:, 3], 1.0)
-                        uu = (clip[:, 0] / w + 1.0) * 0.5
-                        vv = (1.0 - clip[:, 1] / w) * 0.5
-                        target_bboxes[vw] = [
-                            max(0.0, float(np.min(uu))),
-                            max(0.0, float(np.min(vv))),
-                            min(1.0, float(np.max(uu))),
-                            min(1.0, float(np.max(vv))),
-                        ]
-                except Exception as proj_exc:
-                    logger.debug("Could not project cutter bounds across all views: %s", proj_exc)
+                corners = np.asarray(all_corners_list, dtype=np.float64)
+                corners_norm = corners * ns + no
+                hom = np.hstack((corners_norm, np.ones((len(corners_norm), 1), dtype=np.float64)))
+                for vw, cam in (cd.get("cameras") or {}).items():
+                    vm = np.asarray(cam["view_matrix"], dtype=np.float64)
+                    pm = np.asarray(cam["projection_matrix"], dtype=np.float64)
+                    clip = (pm @ (vm @ hom.T)).T
+                    w = np.where(np.abs(clip[:, 3]) > 1e-8, clip[:, 3], 1.0)
+                    uu = (clip[:, 0] / w + 1.0) * 0.5
+                    vv = (1.0 - clip[:, 1] / w) * 0.5
+                    target_bboxes[vw] = [
+                        max(0.0, float(np.min(uu))),
+                        max(0.0, float(np.min(vv))),
+                        min(1.0, float(np.max(uu))),
+                        min(1.0, float(np.max(vv))),
+                    ]
+            except Exception as proj_exc:
+                logger.debug("Could not project cutter/fragment bounds across all views: %s", proj_exc)
         self.verdict = evaluate_repair_candidate(
             operation_name=self.proposal.operation_name,
             cluster=self.cluster,
@@ -420,11 +476,22 @@ class RepairTransaction:
             protected_regions=self.protected_regions,
             before_silhouettes=before_sils,
             after_silhouettes=after_sils,
+            after_renders=self.after_renders,
+            reference_paths=self.reference_paths,
             target_bboxes_by_view=target_bboxes,
             target_region_aabb_blender=target_aabb,
+            extra_target_aabbs_blender=self.extra_target_aabbs_blender,
+            allow_partial_repair_acceptance=self.allow_partial_repair_acceptance,
         )
         self.step.eval_ms = round((time.monotonic() - eval_core_t0) * 1000.0, 2)
+        self.step.outcome = self.verdict.outcome
+        self.step.residual_analysis = (
+            self.verdict.residual_analysis.model_dump() if self.verdict.residual_analysis is not None else {}
+        )
         self.step.metrics_after = _geo_metrics_dict(self.after_geo, self.after_comp)
+        self.step.metrics_after["repair_outcome"] = self.verdict.outcome.value
+        if self.step.residual_analysis:
+            self.step.metrics_after["residual_analysis"] = self.step.residual_analysis
         self.step.protected_eval = self.verdict.protected_eval.model_dump()
         self.step.rejection_reasons = list(self.verdict.rejection_reasons)
 

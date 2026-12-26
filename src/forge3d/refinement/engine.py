@@ -39,7 +39,7 @@ from forge3d.refinement.authority import (
     check_reference_alignment_compatibility,
 )
 from forge3d.refinement.clustering import consolidate_findings_to_clusters
-from forge3d.refinement.cutter import build_safe_boolean_cutter
+from forge3d.refinement.cutter import build_boolean_cutter_candidates, build_safe_boolean_cutter
 from forge3d.refinement.sandbox import WorkingCopySandbox, compute_file_sha256
 from forge3d.refinement.schemas import (
     ApprovalMode,
@@ -50,10 +50,16 @@ from forge3d.refinement.schemas import (
     RefinementBudget,
     RefinementRunSummary,
     RefinementStepRecord,
+    RepairOutcome,
     RepairProposal,
     TransactionState,
 )
-from forge3d.refinement.transaction import RepairTransaction, _geo_metrics_dict, _persist_step
+from forge3d.refinement.transaction import (
+    RepairTransaction,
+    _geo_metrics_dict,
+    _persist_step,
+    build_fixed_normalization,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +101,7 @@ def _persist_run(db: ProjectDatabase | None, summary: RefinementRunSummary) -> N
             "sandbox_disk_mb": summary.sandbox_disk_mb,
             "summary_json": json.dumps(
                 {
+                    "outcome": summary.outcome.value,
                     "original_integrity_verified": summary.original_integrity_verified,
                     "declined_steps": summary.declined_steps,
                     "ai_only_authorized_count": summary.ai_only_authorized_count,
@@ -232,6 +239,80 @@ def _propose_repair_for_cluster(
     return None
 
 
+def _propose_repairs_for_cluster(
+    cluster: DefectCluster,
+    mesh_path: Path,
+    render_result: InspectionRenderResult | None,
+    comparison: ReferenceComparisonSummary | None,
+    protected_regions: list[ProtectedRegionSpec],
+    geometry: GeometryInspectionResult,
+) -> list[RepairProposal]:
+    """Build ordered repair proposal candidate(s) for a cluster (tight-fit first for booleans)."""
+    dcls = cluster.defect_class
+    prot_boxes = [p.bounds_3d_blender for p in protected_regions]
+    target_boxes = {k: list(v) for k, v in cluster.bboxes_by_view.items()}
+    if not target_boxes and cluster.primary_view and cluster.bbox_2d_norm:
+        target_boxes[cluster.primary_view] = list(cluster.bbox_2d_norm)
+
+    if dcls in ("filled_opening", "excess_silhouette", "duplicated_asymmetry", "unintentional_symmetry"):
+        cutters = build_boolean_cutter_candidates(
+            cluster=cluster,
+            mesh_path=mesh_path,
+            render_result=render_result,
+            comparison=comparison,
+            protected_regions=protected_regions,
+        )
+        proposals: list[RepairProposal] = []
+        for idx, cutter in enumerate(cutters):
+            params: dict[str, Any] = {
+                "cutter_kind": cutter.cutter_kind,
+                "solver": cutter.solver,
+                "protected_bounds_blender": prot_boxes,
+                "clean_local_degenerates": True,
+            }
+            if cutter.safe:
+                params["polygon_3d_blender"] = cutter.polygon_3d_blender
+                params["extrude_vector_blender"] = cutter.extrude_vector_blender
+            tag = "tight" if idx == 0 else f"fallback_{idx}"
+            proposals.append(
+                RepairProposal(
+                    cluster_id=cluster.cluster_id,
+                    defect_class=dcls,
+                    operation_name="boolean_carve_region",
+                    risk_tier=OPERATION_RISK_TIERS["boolean_carve_region"],
+                    params=params,
+                    rationale=(
+                        f"Shape-aware contour prism boolean carve ({tag}) for verified {dcls} ({cluster.primary_view})."
+                        if cutter.safe
+                        else f"Declined unsafe boolean carve ({tag}) for {dcls}: {'; '.join(cutter.decline_reasons)}"
+                    ),
+                    requires_reference_alignment=True,
+                    cutter_spec=cutter,
+                    target_bboxes_by_view=target_boxes,
+                )
+            )
+        return proposals
+
+    single = _propose_repair_for_cluster(cluster, mesh_path, render_result, comparison, protected_regions, geometry)
+    return [single] if single is not None else []
+
+
+def _compute_run_outcome(summary: RefinementRunSummary) -> RepairOutcome:
+    """Derive honest run-level RepairOutcome without letting partial repairs masquerade as complete."""
+    acc_steps = [s for s in summary.steps if s.verdict == "accepted"]
+    if acc_steps:
+        if any(s.outcome == RepairOutcome.IMPROVED_BUT_INCOMPLETE for s in acc_steps):
+            return RepairOutcome.IMPROVED_BUT_INCOMPLETE
+        return RepairOutcome.FULLY_REPAIRED
+    if summary.rollback_count > 0:
+        return RepairOutcome.ROLLED_BACK
+    if summary.rejected_steps > 0:
+        return RepairOutcome.REJECTED
+    if summary.declined_steps > 0:
+        return RepairOutcome.REQUIRES_HUMAN_REVIEW
+    return RepairOutcome.UNCHANGED
+
+
 class RefinementEngine:
     """Executes the Milestone 4A deterministic-first, reversible transactional refinement loop."""
 
@@ -266,6 +347,7 @@ class RefinementEngine:
         overlay_dir: Path,
         extra_findings: list[InspectionFinding] | None = None,
         skip_render: bool = False,
+        fixed_normalization: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[
         GeometryInspectionResult,
@@ -286,6 +368,7 @@ class RefinementEngine:
                 resolution=self.render_resolution,
                 camera_type="ORTHO",
                 transparent_bg=True,
+                fixed_normalization=fixed_normalization,
             )
             ren = render_inspection_for_mesh(
                 mesh_path,
@@ -383,6 +466,7 @@ class RefinementEngine:
             cur_geo = orig_geo
             cur_comp = orig_comp
             cur_ren = orig_ren
+            baseline_fixed_norm = build_fixed_normalization(orig_ren)
             summary.initial_metrics = _geo_metrics_dict(orig_geo, orig_comp)
             summary.clusters = clusters
 
@@ -466,11 +550,15 @@ class RefinementEngine:
                     if stable_key in attempted_done_keys:
                         continue
 
-                    prop = _propose_repair_for_cluster(cls, sandbox.accepted_glb_path, cur_ren, cur_comp, prot, cur_geo)
-                    if prop is None:
+                    cand_props = _propose_repairs_for_cluster(
+                        cls, sandbox.accepted_glb_path, cur_ren, cur_comp, prot, cur_geo
+                    )
+                    if not cand_props:
                         attempted_done_keys.add(stable_key)
                         continue
-                    summary.proposals.append(prop)
+                    # Prefer first safe candidate when multiple boolean cutter margins exist
+                    safe_props = [p for p in cand_props if (p.cutter_spec is None or p.cutter_spec.safe)]
+                    prop_queue = safe_props if safe_props else [cand_props[0]]
 
                     al_res = (
                         check_reference_alignment_compatibility(
@@ -478,128 +566,358 @@ class RefinementEngine:
                             cls.corroborating_views or ([cls.primary_view] if cls.primary_view else None),
                             known_aligned_camera=self.known_aligned_camera,
                         )
-                        if prop.requires_reference_alignment
+                        if prop_queue[0].requires_reference_alignment
                         else None
                     )
-                    approved_flag = bool(human_approved_ops and prop.operation_name in human_approved_ops)
-                    dec = authorize_repair(
-                        cls,
-                        prop,
-                        self.approval_mode,
-                        tracker,
-                        self.budget,
-                        steps_taken=step_idx,
-                        elapsed_seconds=time.monotonic() - t0,
-                        sandbox_disk_mb=sandbox.disk_usage_mb(),
-                        alignment_result=al_res,
-                        is_isolated_validation_fixture=self.is_isolated_validation_fixture,
-                        human_approved_proposal=approved_flag,
-                    )
-                    summary.decisions.append(dec)
-                    if dec.authorized and cls.evidence_tier == EvidenceTier.TIER_3_AI_OBSERVATION:
-                        summary.ai_only_authorized_count += 1
+                    approved_flag = bool(human_approved_ops and prop_queue[0].operation_name in human_approved_ops)
 
-                    if not dec.authorized:
+                    accepted_this_cluster = False
+                    for prop_idx, prop in enumerate(prop_queue):
+                        summary.proposals.append(prop)
+                        dec = authorize_repair(
+                            cls,
+                            prop,
+                            self.approval_mode,
+                            tracker,
+                            self.budget,
+                            steps_taken=step_idx,
+                            elapsed_seconds=time.monotonic() - t0,
+                            sandbox_disk_mb=sandbox.disk_usage_mb(),
+                            alignment_result=al_res,
+                            is_isolated_validation_fixture=self.is_isolated_validation_fixture,
+                            human_approved_proposal=approved_flag,
+                        )
+                        summary.decisions.append(dec)
+                        if dec.authorized and cls.evidence_tier == EvidenceTier.TIER_3_AI_OBSERVATION:
+                            summary.ai_only_authorized_count += 1
+
+                        if not dec.authorized:
+                            step_idx += 1
+                            declined_rec = RefinementStepRecord(
+                                run_id=summary.run_id,
+                                step_index=step_idx,
+                                cluster_id=cls.cluster_id,
+                                defect_class=cls.defect_class,
+                                evidence_tier=cls.evidence_tier.value,
+                                evidence_quality=cls.evidence_quality.value,
+                                localization_class=cls.localization_class.value,
+                                operation_name=prop.operation_name,
+                                risk_tier=prop.risk_tier.value,
+                                params=prop.params,
+                                tx_state=TransactionState.DECLINED,
+                                verdict="declined",
+                                outcome=RepairOutcome.REQUIRES_HUMAN_REVIEW,
+                                blocking_reasons=list(dec.blocking_reasons),
+                                metrics_before=_geo_metrics_dict(cur_geo, cur_comp),
+                            )
+                            _persist_step(self.db, declined_rec)
+                            summary.steps.append(declined_rec)
+                            summary.declined_steps += 1
+                            summary.total_steps = step_idx
+                            attempted_done_keys.add(stable_key)
+                            break
+
+                        if not bridge.is_connected:
+                            bridge.launch_and_connect(self.blender_executable, mode=BlenderMode.BACKGROUND)
+
                         step_idx += 1
-                        declined_rec = RefinementStepRecord(
+                        att_num = tracker.attempts.get(stable_key, 0) + 1
+                        tx = RepairTransaction(
+                            bridge=bridge,
+                            blender_executable=self.blender_executable,
+                            sandbox=sandbox,
                             run_id=summary.run_id,
                             step_index=step_idx,
-                            cluster_id=cls.cluster_id,
-                            defect_class=cls.defect_class,
-                            evidence_tier=cls.evidence_tier.value,
-                            evidence_quality=cls.evidence_quality.value,
-                            localization_class=cls.localization_class.value,
-                            operation_name=prop.operation_name,
-                            risk_tier=prop.risk_tier.value,
-                            params=prop.params,
-                            tx_state=TransactionState.DECLINED,
-                            verdict="declined",
-                            blocking_reasons=list(dec.blocking_reasons),
-                            metrics_before=_geo_metrics_dict(cur_geo, cur_comp),
-                        )
-                        _persist_step(self.db, declined_rec)
-                        summary.steps.append(declined_rec)
-                        summary.declined_steps += 1
-                        summary.total_steps = step_idx
-                        attempted_done_keys.add(stable_key)
-                        continue
-
-                    if not bridge.is_connected:
-                        bridge.launch_and_connect(self.blender_executable, mode=BlenderMode.BACKGROUND)
-
-                    step_idx += 1
-                    att_num = tracker.attempts.get(stable_key, 0) + 1
-                    tx = RepairTransaction(
-                        bridge=bridge,
-                        blender_executable=self.blender_executable,
-                        sandbox=sandbox,
-                        run_id=summary.run_id,
-                        step_index=step_idx,
-                        cluster=cls,
-                        proposal=prop,
-                        attempt_number=att_num,
-                        before_geo=cur_geo,
-                        original_geo=orig_geo,
-                        before_comp=cur_comp,
-                        original_comp=orig_comp,
-                        before_renders=cur_ren,
-                        reference_paths=refs,
-                        protected_regions=prot,
-                        db=self.db,
-                        operation_timeout_seconds=self.budget.operation_timeout_seconds,
-                        render_resolution=self.render_resolution,
-                        cancel_event=cancel_event,
-                        skip_post_render=skip_render,
-                        geo_config=self.geo_config,
-                    )
-                    step_rec, verdict = tx.execute()
-                    summary.steps.append(step_rec)
-                    summary.total_steps = step_idx
-                    peak_rss = max(peak_rss, proc.memory_info().rss / (1024.0 * 1024.0))
-
-                    if step_rec.verdict == "accepted":
-                        summary.accepted_steps += 1
-                        tracker.record_attempt(stable_key, succeeded=True)
-                        # Stall check on consecutive tiny improvements
-                        if verdict is not None and abs(verdict.target_metric_delta) < self.budget.stall_epsilon:
-                            stall_counters[stable_key] = stall_counters.get(stable_key, 0) + 1
-                            if stall_counters[stable_key] >= self.budget.stall_consecutive_limit:
-                                attempted_done_keys.add(stable_key)
-                        else:
-                            stall_counters[stable_key] = 0
-                        # Recompute localization & clusters from scratch after topology change!
-                        iter_idx += 1
-                        cur_geo, cur_comp, cur_ren, clusters = self._inspect_state(
-                            sandbox.accepted_glb_path,
-                            refs,
-                            sandbox.renders_dir / f"iter_{iter_idx:03d}",
-                            sandbox.run_dir / f"overlays_iter_{iter_idx:03d}",
-                            extra_findings=advisory_ai_findings,
-                            skip_render=skip_render,
+                            cluster=cls,
+                            proposal=prop,
+                            attempt_number=att_num,
+                            before_geo=cur_geo,
+                            original_geo=orig_geo,
+                            before_comp=cur_comp,
+                            original_comp=orig_comp,
+                            before_renders=cur_ren,
+                            reference_paths=refs,
+                            protected_regions=prot,
+                            db=self.db,
+                            operation_timeout_seconds=self.budget.operation_timeout_seconds,
+                            render_resolution=self.render_resolution,
                             cancel_event=cancel_event,
+                            skip_post_render=skip_render,
+                            allow_partial_repair_acceptance=self.budget.allow_partial_repair_acceptance,
+                            geo_config=self.geo_config,
                         )
-                        summary.clusters = clusters
-                        attempted_done_keys.add(stable_key)
-                        sandbox.prune_work_artifacts(self.budget.max_checkpoints_retained)
-                        ran_any = True
-                        break
-                    else:
-                        summary.rejected_steps += 1
-                        if step_rec.tx_state == TransactionState.ROLLED_BACK:
-                            summary.rollback_count += 1
-                        cnt = tracker.record_attempt(stable_key, succeeded=False)
-                        if cnt >= self.budget.max_attempts_per_cluster or step_rec.verdict == "cancelled":
+                        step_rec, verdict = tx.execute()
+                        summary.steps.append(step_rec)
+                        summary.total_steps = step_idx
+                        peak_rss = max(peak_rss, proc.memory_info().rss / (1024.0 * 1024.0))
+
+                        if step_rec.verdict == "accepted":
+                            summary.accepted_steps += 1
+                            tracker.record_attempt(stable_key, succeeded=True)
+                            accepted_this_cluster = True
+                            if verdict is not None and abs(verdict.target_metric_delta) < self.budget.stall_epsilon:
+                                stall_counters[stable_key] = stall_counters.get(stable_key, 0) + 1
+                                if stall_counters[stable_key] >= self.budget.stall_consecutive_limit:
+                                    attempted_done_keys.add(stable_key)
+                            else:
+                                stall_counters[stable_key] = 0
+
+                            # Recompute localization & clusters from scratch after topology change
+                            iter_idx += 1
+                            cur_geo, cur_comp, cur_ren, clusters = self._inspect_state(
+                                sandbox.accepted_glb_path,
+                                refs,
+                                sandbox.renders_dir / f"iter_{iter_idx:03d}",
+                                sandbox.run_dir / f"overlays_iter_{iter_idx:03d}",
+                                extra_findings=advisory_ai_findings,
+                                skip_render=skip_render,
+                                fixed_normalization=baseline_fixed_norm,
+                                cancel_event=cancel_event,
+                            )
+
+                            # Guarded post-boolean detached unreferenced fragment cleanup (only when explicitly detected!)
+                            if (
+                                prop.operation_name == "boolean_carve_region"
+                                and verdict is not None
+                                and verdict.residual_analysis is not None
+                                and verdict.residual_analysis.detached_unreferenced_fragments
+                                and step_idx < self.budget.max_steps_per_run
+                                and self.is_isolated_validation_fixture
+                            ):
+                                allowed_boxes = [
+                                    f.bounds_3d_blender for f in verdict.residual_analysis.detached_unreferenced_fragments
+                                ]
+                                frag_prop = RepairProposal(
+                                    cluster_id=cls.cluster_id,
+                                    defect_class=cls.defect_class,
+                                    operation_name="clean_boolean_residual_fragments",
+                                    risk_tier=OPERATION_RISK_TIERS["clean_boolean_residual_fragments"],
+                                    params={
+                                        "allowed_fragment_bboxes_blender": allowed_boxes,
+                                        "protected_bounds_blender": [p.bounds_3d_blender for p in prot],
+                                        "max_fragment_area_ratio": 0.08,
+                                    },
+                                    rationale=f"Remove {len(allowed_boxes)} detached unreferenced post-boolean fragment(s).",
+                                    requires_reference_alignment=True,
+                                    cutter_spec=prop.cutter_spec,
+                                    target_bboxes_by_view=prop.target_bboxes_by_view,
+                                )
+                                fdec = authorize_repair(
+                                    cls,
+                                    frag_prop,
+                                    self.approval_mode,
+                                    tracker,
+                                    self.budget,
+                                    steps_taken=step_idx,
+                                    elapsed_seconds=time.monotonic() - t0,
+                                    sandbox_disk_mb=sandbox.disk_usage_mb(),
+                                    alignment_result=al_res,
+                                    is_isolated_validation_fixture=self.is_isolated_validation_fixture,
+                                    human_approved_proposal=approved_flag,
+                                )
+                                summary.proposals.append(frag_prop)
+                                summary.decisions.append(fdec)
+                                if fdec.authorized:
+                                    step_idx += 1
+                                    ftx = RepairTransaction(
+                                        bridge=bridge,
+                                        blender_executable=self.blender_executable,
+                                        sandbox=sandbox,
+                                        run_id=summary.run_id,
+                                        step_index=step_idx,
+                                        cluster=cls,
+                                        proposal=frag_prop,
+                                        attempt_number=1,
+                                        before_geo=cur_geo,
+                                        original_geo=orig_geo,
+                                        before_comp=cur_comp,
+                                        original_comp=orig_comp,
+                                        before_renders=cur_ren,
+                                        reference_paths=refs,
+                                        protected_regions=prot,
+                                        db=self.db,
+                                        operation_timeout_seconds=self.budget.operation_timeout_seconds,
+                                        render_resolution=self.render_resolution,
+                                        cancel_event=cancel_event,
+                                        skip_post_render=skip_render,
+                                        allow_partial_repair_acceptance=self.budget.allow_partial_repair_acceptance,
+                                        geo_config=self.geo_config,
+                                    )
+                                    fstep, fverdict = ftx.execute()
+                                    summary.steps.append(fstep)
+                                    summary.total_steps = step_idx
+                                    if fstep.verdict == "accepted":
+                                        summary.accepted_steps += 1
+                                        iter_idx += 1
+                                        cur_geo, cur_comp, cur_ren, clusters = self._inspect_state(
+                                            sandbox.accepted_glb_path,
+                                            refs,
+                                            sandbox.renders_dir / f"iter_{iter_idx:03d}",
+                                            sandbox.run_dir / f"overlays_iter_{iter_idx:03d}",
+                                            extra_findings=advisory_ai_findings,
+                                            skip_render=skip_render,
+                                            fixed_normalization=baseline_fixed_norm,
+                                            cancel_event=cancel_event,
+                                        )
+                                    else:
+                                        summary.rejected_steps += 1
+                                        if fstep.tx_state == TransactionState.ROLLED_BACK:
+                                            summary.rollback_count += 1
+
+                            summary.clusters = clusters
                             attempted_done_keys.add(stable_key)
-                        if step_rec.verdict == "cancelled":
-                            summary.status = "cancelled"
+                            sandbox.prune_work_artifacts(self.budget.max_checkpoints_retained)
+                            ran_any = True
                             break
-                        attempted_done_keys.add(stable_key)
+                        else:
+                            summary.rejected_steps += 1
+                            if step_rec.tx_state == TransactionState.ROLLED_BACK:
+                                summary.rollback_count += 1
+                            # Atomic boolean + guarded residual-fragment cleanup retry:
+                            # When boolean_carve_region is rolled back ONLY due to new detached unreferenced
+                            # fragments/slivers produced by the cut, run carve + guarded fragment cleanup
+                            # atomically inside a single disposable sandbox transaction under ALL strict checks.
+                            rej_keys = {r.split(":", 1)[0] for r in (verdict.rejection_reasons if verdict else [])}
+                            only_resid_rejs = bool(rej_keys) and rej_keys.issubset(
+                                {"no_unintended_new_components", "no_residual_slivers_regression"}
+                            )
+                            if (
+                                prop.operation_name == "boolean_carve_region"
+                                and only_resid_rejs
+                                and verdict is not None
+                                and verdict.residual_analysis is not None
+                                and verdict.residual_analysis.detached_unreferenced_fragments
+                                and step_idx < self.budget.max_steps_per_run
+                                and self.is_isolated_validation_fixture
+                            ):
+                                allowed_boxes = [
+                                    f.bounds_3d_blender for f in verdict.residual_analysis.detached_unreferenced_fragments
+                                ]
+                                frag_prop = RepairProposal(
+                                    cluster_id=cls.cluster_id,
+                                    defect_class=cls.defect_class,
+                                    operation_name="clean_boolean_residual_fragments",
+                                    risk_tier=OPERATION_RISK_TIERS["clean_boolean_residual_fragments"],
+                                    params={
+                                        "allowed_fragment_bboxes_blender": allowed_boxes,
+                                        "protected_bounds_blender": [p.bounds_3d_blender for p in prot],
+                                        "max_fragment_area_ratio": 0.08,
+                                    },
+                                    rationale=f"Atomic carve + removal of {len(allowed_boxes)} detached unreferenced fragment(s).",
+                                    requires_reference_alignment=True,
+                                    cutter_spec=prop.cutter_spec,
+                                    target_bboxes_by_view=prop.target_bboxes_by_view,
+                                )
+                                fdec = authorize_repair(
+                                    cls,
+                                    frag_prop,
+                                    self.approval_mode,
+                                    tracker,
+                                    self.budget,
+                                    steps_taken=step_idx,
+                                    elapsed_seconds=time.monotonic() - t0,
+                                    sandbox_disk_mb=sandbox.disk_usage_mb(),
+                                    alignment_result=al_res,
+                                    is_isolated_validation_fixture=self.is_isolated_validation_fixture,
+                                    human_approved_proposal=approved_flag,
+                                )
+                                summary.proposals.append(frag_prop)
+                                summary.decisions.append(fdec)
+                                if fdec.authorized:
+                                    step_idx += 1
+                                    carve_params = dict(prop.params)
+                                    clean_params = dict(frag_prop.params)
+
+                                    def _exec_carve_and_clean(br: BlenderBridge, _cp: dict[str, Any] = carve_params, _fp: dict[str, Any] = clean_params) -> None:
+                                        br.execute_tool("boolean_carve_region", _cp, timeout=self.budget.operation_timeout_seconds)
+                                        br.execute_tool("clean_boolean_residual_fragments", _fp, timeout=self.budget.operation_timeout_seconds)
+
+                                    # Evaluate with target metric of boolean_carve_region (strict IoU/opening + new_comps==0 + slivers<=8)
+                                    combo_prop = RepairProposal(
+                                        cluster_id=cls.cluster_id,
+                                        defect_class=cls.defect_class,
+                                        operation_name="boolean_carve_region",
+                                        risk_tier=OPERATION_RISK_TIERS["boolean_carve_region"],
+                                        params=carve_params,
+                                        rationale=frag_prop.rationale,
+                                        requires_reference_alignment=True,
+                                        cutter_spec=prop.cutter_spec,
+                                        target_bboxes_by_view=prop.target_bboxes_by_view,
+                                    )
+                                    ctx_tx = RepairTransaction(
+                                        bridge=bridge,
+                                        blender_executable=self.blender_executable,
+                                        sandbox=sandbox,
+                                        run_id=summary.run_id,
+                                        step_index=step_idx,
+                                        cluster=cls,
+                                        proposal=combo_prop,
+                                        attempt_number=att_num + 1,
+                                        before_geo=cur_geo,
+                                        original_geo=orig_geo,
+                                        before_comp=cur_comp,
+                                        original_comp=orig_comp,
+                                        before_renders=cur_ren,
+                                        reference_paths=refs,
+                                        protected_regions=prot,
+                                        db=self.db,
+                                        operation_timeout_seconds=self.budget.operation_timeout_seconds,
+                                        render_resolution=self.render_resolution,
+                                        cancel_event=cancel_event,
+                                        execute_tool_fn=_exec_carve_and_clean,
+                                        extra_target_aabbs_blender=allowed_boxes,
+                                        skip_post_render=skip_render,
+                                        allow_partial_repair_acceptance=self.budget.allow_partial_repair_acceptance,
+                                        geo_config=self.geo_config,
+                                    )
+                                    c_step, c_verdict = ctx_tx.execute()
+                                    summary.steps.append(c_step)
+                                    summary.total_steps = step_idx
+                                    if c_step.verdict == "accepted":
+                                        summary.accepted_steps += 1
+                                        tracker.record_attempt(stable_key, succeeded=True)
+                                        accepted_this_cluster = True
+                                        iter_idx += 1
+                                        cur_geo, cur_comp, cur_ren, clusters = self._inspect_state(
+                                            sandbox.accepted_glb_path,
+                                            refs,
+                                            sandbox.renders_dir / f"iter_{iter_idx:03d}",
+                                            sandbox.run_dir / f"overlays_iter_{iter_idx:03d}",
+                                            extra_findings=advisory_ai_findings,
+                                            skip_render=skip_render,
+                                            fixed_normalization=baseline_fixed_norm,
+                                            cancel_event=cancel_event,
+                                        )
+                                        summary.clusters = clusters
+                                        attempted_done_keys.add(stable_key)
+                                        sandbox.prune_work_artifacts(self.budget.max_checkpoints_retained)
+                                        ran_any = True
+                                        break
+                                    else:
+                                        summary.rejected_steps += 1
+                                        if c_step.tx_state == TransactionState.ROLLED_BACK:
+                                            summary.rollback_count += 1
+
+                            cnt = tracker.record_attempt(stable_key, succeeded=False)
+                            if step_rec.verdict == "cancelled":
+                                attempted_done_keys.add(stable_key)
+                                summary.status = "cancelled"
+                                break
+                            if cnt >= self.budget.max_attempts_per_cluster:
+                                attempted_done_keys.add(stable_key)
+                                break
+                            if prop_idx + 1 >= len(prop_queue):
+                                attempted_done_keys.add(stable_key)
+
+                    if accepted_this_cluster:
+                        break
 
                 if summary.status == "cancelled" or not ran_any:
                     break
 
             if summary.status == "running":
                 summary.status = "completed"
+            summary.outcome = _compute_run_outcome(summary)
             summary.final_metrics = _geo_metrics_dict(cur_geo, cur_comp)
             summary.final_mesh_path = str(sandbox.accepted_glb_path)
             summary.final_sha256 = sandbox.accepted_sha256

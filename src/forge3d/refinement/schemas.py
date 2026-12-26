@@ -58,6 +58,48 @@ class ApprovalMode(str, Enum):
     CONTROLLED_VALIDATION_T2 = "controlled_validation_t2"
 
 
+class RepairOutcome(str, Enum):
+    """Explicit honest repair outcome classification (never hides incomplete edits behind PASS)."""
+
+    FULLY_REPAIRED = "fully_repaired"
+    IMPROVED_BUT_INCOMPLETE = "improved_but_incomplete"
+    UNCHANGED = "unchanged"
+    REJECTED = "rejected"
+    ROLLED_BACK = "rolled_back"
+    REQUIRES_HUMAN_REVIEW = "requires_human_review"
+
+
+class ResidualFragmentInfo(BaseModel):
+    """Metadata for a detected post-boolean detached fragment or thin residual element."""
+
+    fragment_id: str
+    object_name: str = ""
+    bounds_3d_blender: list[list[float]]
+    face_count: int = 0
+    area_ratio: float = 0.0
+    thickness_norm: float = 0.0
+    reference_supported: bool = False
+    reference_overlap_ratio: float = 0.0
+    intersects_protected: bool = False
+    eligible_for_cleanup: bool = False
+    classification: str = ""  # detached_fragment, thin_protected_structure, residual_sliver
+
+
+class ResidualAnalysisResult(BaseModel):
+    """Generalizable post-edit residual geometry & reference discrepancy evaluation."""
+
+    new_disconnected_components: int = 0
+    detached_unreferenced_fragments: list[ResidualFragmentInfo] = Field(default_factory=list)
+    protected_thin_components: list[ResidualFragmentInfo] = Field(default_factory=list)
+    residual_sliver_count: int = 0
+    before_target_diff_px: int = 0
+    after_target_diff_px: int = 0
+    remaining_target_discrepancy_ratio: float = 0.0
+    remaining_openings_count: int = 0
+    has_visible_residual_remnant: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
 class TransactionState(str, Enum):
     """Journaled lifecycle states of a single repair transaction."""
 
@@ -203,6 +245,7 @@ class RefinementBudget(BaseModel):
     max_checkpoints_retained: int = Field(default=10, ge=2, le=100)
     stall_epsilon: float = Field(default=1e-4, ge=0.0)
     stall_consecutive_limit: int = Field(default=2, ge=1, le=10)
+    allow_partial_repair_acceptance: bool = True
 
 
 class CategoryCheckResult(BaseModel):
@@ -221,6 +264,7 @@ class AcceptanceVerdict(BaseModel):
     """Multi-category acceptance oracle verdict (no aggregate score can hide a regression)."""
 
     accepted: bool = False
+    outcome: RepairOutcome = RepairOutcome.REJECTED
     target_metric_name: str = ""
     target_metric_before: float = 0.0
     target_metric_after: float = 0.0
@@ -228,6 +272,7 @@ class AcceptanceVerdict(BaseModel):
     category_checks: list[CategoryCheckResult] = Field(default_factory=list)
     rejection_reasons: list[str] = Field(default_factory=list)
     protected_eval: ProtectedRegionEvaluation = Field(default_factory=ProtectedRegionEvaluation)
+    residual_analysis: ResidualAnalysisResult | None = None
 
 
 class RefinementStepRecord(BaseModel):
@@ -246,6 +291,7 @@ class RefinementStepRecord(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     tx_state: TransactionState = TransactionState.PREPARED
     verdict: str = "pending"  # accepted, rejected, declined, rolled_back, error, cancelled, timeout
+    outcome: RepairOutcome = RepairOutcome.UNCHANGED
     blocking_reasons: list[str] = Field(default_factory=list)
     rejection_reasons: list[str] = Field(default_factory=list)
     rollback_reason: str = ""
@@ -256,6 +302,7 @@ class RefinementStepRecord(BaseModel):
     metrics_before: dict[str, Any] = Field(default_factory=dict)
     metrics_after: dict[str, Any] = Field(default_factory=dict)
     protected_eval: dict[str, Any] = Field(default_factory=dict)
+    residual_analysis: dict[str, Any] = Field(default_factory=dict)
     operation_ms: float = 0.0
     render_ms: float = 0.0
     eval_ms: float = 0.0
@@ -279,6 +326,7 @@ class RefinementRunSummary(BaseModel):
     approval_mode: ApprovalMode = ApprovalMode.SUGGEST_ONLY
     is_isolated_validation_fixture: bool = False
     status: str = "running"  # running, completed, suggest_only_complete, cancelled, failed, recovered_rolled_back
+    outcome: RepairOutcome = RepairOutcome.UNCHANGED
     total_steps: int = 0
     accepted_steps: int = 0
     rejected_steps: int = 0

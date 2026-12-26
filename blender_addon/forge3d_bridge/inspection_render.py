@@ -483,6 +483,8 @@ def _render_in_isolated_scene(
                 "target_center": [round(float(x), 8) for x in target_center],
                 "orig_bounds_min": [round(float(x), 8) for x in orig_bounds_min],
                 "orig_bounds_max": [round(float(x), 8) for x in orig_bounds_max],
+                "ortho_scale": round(float(ortho_scale), 8),
+                "dist": round(float(dist), 8),
             },
             "cameras": cameras_meta,
             "files": rendered_files,
@@ -535,8 +537,14 @@ def render_inspection_suite(
     camera_type: str = "ORTHO",
     transparent_bg: bool = True,
     object_names: list[str] | None = None,
+    fixed_normalization: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Render standardized nondestructive inspection suite for the current Blender scene."""
+    """Render standardized nondestructive inspection suite for the current Blender scene.
+
+    When ``fixed_normalization`` is provided (from a prior render's ``cameras.json``),
+    camera transforms, scale, offset, target center, distance, and ``ortho_scale`` are
+    frozen exactly instead of re-framing around the modified mesh bounds.
+    """
     req_views = list(views or STANDARD_VIEWS)
     for v in req_views:
         if v not in STANDARD_VIEWS:
@@ -559,13 +567,24 @@ def render_inspection_suite(
     if not source_meshes:
         raise ValueError("No mesh objects available to render in the current scene.")
 
-    mn, mx = _compute_world_bounds(source_meshes)
-    center = (mn + mx) * 0.5
-    size = mx - mn
-    max_dim = max(size.x, size.y, size.z, 1e-4)
-    norm_scale = 1.0 / max_dim
-    target_center = Vector((0.0, 0.0, 0.5))
-    norm_offset = target_center - (center * norm_scale)
+    if fixed_normalization is not None:
+        norm_scale = float(fixed_normalization["scale"])
+        norm_offset = Vector(tuple(float(x) for x in fixed_normalization["offset"]))
+        target_center = Vector(tuple(float(x) for x in fixed_normalization.get("target_center", (0.0, 0.0, 0.5))))
+        mn = Vector(tuple(float(x) for x in fixed_normalization.get("orig_bounds_min", (0.0, 0.0, 0.0))))
+        mx = Vector(tuple(float(x) for x in fixed_normalization.get("orig_bounds_max", (1.0, 1.0, 1.0))))
+        ortho_scale = float(fixed_normalization.get("ortho_scale", 1.28))
+        dist = float(fixed_normalization.get("dist", 3.0))
+    else:
+        mn, mx = _compute_world_bounds(source_meshes)
+        center = (mn + mx) * 0.5
+        size = mx - mn
+        max_dim = max(size.x, size.y, size.z, 1e-4)
+        norm_scale = 1.0 / max_dim
+        target_center = Vector((0.0, 0.0, 0.5))
+        norm_offset = target_center - (center * norm_scale)
+        ortho_scale = 1.28
+        dist = 3.0
 
     return _render_in_isolated_scene(
         source_meshes=source_meshes,
@@ -578,8 +597,8 @@ def render_inspection_suite(
         norm_offset=norm_offset,
         orig_bounds_min=mn,
         orig_bounds_max=mx,
-        ortho_scale=1.28,
-        dist=3.0,
+        ortho_scale=ortho_scale,
+        dist=dist,
         camera_type=camera_type,
         transparent_bg=transparent_bg,
     )

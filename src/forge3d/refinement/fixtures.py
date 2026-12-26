@@ -25,6 +25,9 @@ FIXTURE_NAMES: tuple[str, ...] = (
     "neg_protected_rear_geometry",
     "neg_ambiguous_alignment",
     "neg_already_correct_cube",
+    "gen_curved_arch_opening",
+    "gen_angled_excess_fin",
+    "gen_thin_protected_antenna_guard",
 )
 
 _BLENDER_FIXTURES_SCRIPT = r"""
@@ -298,6 +301,68 @@ def build_scene(kind, is_ref):
     elif kind == "neg_already_correct_cube":
         add_box("CleanCube", (0.0, 0.0, 0.50), (1.0, 1.0, 1.0), m_steel)
         meta["kind"] = "negative_control"
+
+    elif kind == "gen_curved_arch_opening":
+        # Solid block with a curved semicircular arch cut through in reference (filled solid in candidate)
+        wall = add_box("ArchWall", (0.0, 0.0, 0.48), (0.92, 0.34, 0.84), m_steel)
+        base = add_box("ArchBase", (0.0, 0.0, 0.06), (0.96, 0.40, 0.12), m_rust)
+        if is_ref:
+            # Cut curved arch opening (rectangular lower + cylinder top)
+            c_rect = add_box("_ArchCutRect", (0.0, 0.0, 0.28), (0.38, 0.60, 0.34), None)
+            c_cyl = add_cyl("_ArchCutCyl", 24, 0.19, 0.60, (0.0, 0.0, 0.45), (math.pi / 2, 0.0, 0.0), None)
+            for c_obj in (c_rect, c_cyl):
+                bm_mod = wall.modifiers.new("Cut", "BOOLEAN")
+                bm_mod.operation = "DIFFERENCE"
+                bm_mod.solver = "EXACT"
+                bm_mod.object = c_obj
+                bpy.context.view_layer.objects.active = wall
+                bpy.ops.object.modifier_apply(modifier=bm_mod.name)
+                bpy.data.objects.remove(c_obj, do_unlink=True)
+        meta["kind"] = "generalization_curved_arch"
+        meta["expect_edits"] = True
+        meta["protected_regions"] = [
+            {"label": "arch_base", "bounds_3d_blender": aabb_bl(base), "reason": "Base plinth below curved arch"},
+        ]
+
+    elif kind == "gen_angled_excess_fin":
+        # Asymmetric hull with intentional left 35-deg angled fin duplicated erroneously on right
+        hull = add_box("Hull", (0.0, 0.0, 0.44), (0.68, 0.54, 0.60), m_steel)
+        deck = add_box("Deck", (0.0, -0.26, 0.44), (0.44, 0.08, 0.30), m_rust)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.50, 0.05, 0.60), rotation=(0.0, math.radians(-35.0), 0.0))
+        lf = bpy.context.active_object
+        lf.name = "LeftAngledFin"
+        lf.scale = (0.36, 0.14, 0.10)
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+        lf.data.materials.append(m_mint)
+        if not is_ref:
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-0.50, 0.05, 0.60), rotation=(0.0, math.radians(35.0), 0.0))
+            rf = bpy.context.active_object
+            rf.name = "RightAngledFinDup"
+            rf.scale = (0.36, 0.14, 0.10)
+            bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+            rf.data.materials.append(m_mint)
+        meta["kind"] = "generalization_angled_fin"
+        meta["expect_edits"] = True
+        meta["protected_regions"] = [
+            {"label": "hull", "bounds_3d_blender": aabb_bl(hull), "reason": "Main hull"},
+            {"label": "deck", "bounds_3d_blender": aabb_bl(deck), "reason": "Front deck plate"},
+            {"label": "left_fin", "bounds_3d_blender": aabb_bl(lf), "reason": "Intentional angled left fin"},
+        ]
+
+    elif kind == "gen_thin_protected_antenna_guard":
+        # Legitimate thin protected antenna (supported by ref) on left + duplicated side pod on right
+        body = add_box("CoreBody", (0.0, 0.0, 0.38), (0.64, 0.56, 0.52), m_steel)
+        ant = add_cyl("ThinAntenna", 12, 0.018, 0.52, (0.24, 0.0, 0.88), (0.0, 0.0, 0.0), m_gold)
+        l_pod = add_cyl("LeftPod", 16, 0.09, 0.24, (0.44, 0.0, 0.42), (0.0, math.pi / 2, 0.0), m_mint)
+        if not is_ref:
+            add_cyl("RightPodDup", 16, 0.09, 0.24, (-0.44, 0.0, 0.42), (0.0, math.pi / 2, 0.0), m_mint)
+        meta["kind"] = "generalization_thin_antenna_guard"
+        meta["expect_edits"] = True
+        meta["protected_regions"] = [
+            {"label": "core_body", "bounds_3d_blender": aabb_bl(body), "reason": "Main core body"},
+            {"label": "thin_antenna", "bounds_3d_blender": aabb_bl(ant), "reason": "Legitimate thin reference-supported antenna"},
+            {"label": "left_pod", "bounds_3d_blender": aabb_bl(l_pod), "reason": "Intentional left pod"},
+        ]
 
     bpy.context.view_layer.update()
     return meta

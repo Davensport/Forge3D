@@ -25,12 +25,15 @@ from forge3d.inspection.schemas import (
     GeometryInspectionResult,
     ReferenceComparisonSummary,
 )
+from forge3d.refinement.residuals import analyze_post_edit_residuals
 from forge3d.refinement.schemas import (
     AcceptanceVerdict,
     CategoryCheckResult,
     DefectCluster,
     ProtectedRegionEvaluation,
     ProtectedRegionSpec,
+    RepairOutcome,
+    ResidualAnalysisResult,
 )
 
 logger = logging.getLogger(__name__)
@@ -156,6 +159,7 @@ def compute_spatial_protected_evaluation(
     after_silhouettes: dict[str, Path] | None = None,
     target_bboxes_by_view: dict[str, list[float]] | None = None,
     target_region_aabb_blender: list[list[float]] | None = None,
+    extra_target_aabbs_blender: list[list[list[float]]] | None = None,
     protected_mask_iou_min: float = 0.995,
     max_locked_displacement_norm: float = 1e-4,
 ) -> ProtectedRegionEvaluation:
@@ -230,23 +234,28 @@ def compute_spatial_protected_evaluation(
                 failures.append(f"protected_mask_iou_breached:{view}({viou:.4f}<{protected_mask_iou_min:.4f})")
 
     # Spatial component preservation check (all non-target intentional components >= 0.5% faces)
+    # Use geometric_components fallback via raw vertices so flat-shaded GLB splits aren't miscounted as lost parts
     preserved_cnt = 0
     lost_labels: list[str] = []
     if before_geo is not None and after_geo is not None and len(before_geo.components) > 1:
-        t_min = t_max = None
+        target_boxes_bl: list[tuple[np.ndarray, np.ndarray]] = []
         if target_region_aabb_blender and len(target_region_aabb_blender) == 2:
             p0 = np.asarray(target_region_aabb_blender[0], dtype=np.float64)
             p1 = np.asarray(target_region_aabb_blender[1], dtype=np.float64)
-            t_min, t_max = np.minimum(p0, p1), np.maximum(p0, p1)
+            target_boxes_bl.append((np.minimum(p0, p1), np.maximum(p0, p1)))
+        for eb in extra_target_aabbs_blender or []:
+            if len(eb) == 2:
+                ep0 = np.asarray(eb[0], dtype=np.float64)
+                ep1 = np.asarray(eb[1], dtype=np.float64)
+                target_boxes_bl.append((np.minimum(ep0, ep1), np.maximum(ep0, ep1)))
         for comp in before_geo.components:
             if comp.is_small_floater:
                 continue
             c_min_bl = gltf_to_blender(np.asarray([comp.bounds_min], dtype=np.float64))[0]
             c_max_bl = gltf_to_blender(np.asarray([comp.bounds_max], dtype=np.float64))[0]
             bmin_c, bmax_c = np.minimum(c_min_bl, c_max_bl), np.maximum(c_min_bl, c_max_bl)
-            if t_min is not None and t_max is not None:
-                if bool(np.all(bmax_c >= t_min - 1e-3) and np.all(t_max >= bmin_c - 1e-3)):
-                    continue  # Intentional target component being edited
+            if any(bool(np.all(bmax_c >= tb_min - 1e-3) and np.all(tb_max >= bmin_c - 1e-3)) for tb_min, tb_max in target_boxes_bl):
+                continue  # Intentional target component or explicitly authorized residual box being removed
             # Check surface presence of this component inside its Blender AABB in the new mesh
             dst_in = _pts_in_aabb(va_bl, bmin_c, bmax_c, eps=max(1e-3, diag * 0.01))
             if int(np.sum(dst_in)) >= max(1, int(comp.vertex_count * 0.80)):
@@ -291,16 +300,24 @@ def _target_metric_pair(
         return "duplicate_vertex_count", b, a, (a < b)
 
     if operation_name == "recalculate_normals":
-        b, a = float(before_geo.inconsistent_normal_edge_count), float(after_geo.inconsistent_normal_edge_count)
+        b = float(before_geo.geometric_inconsistent_normal_edge_count or before_geo.inconsistent_normal_edge_count)
+        a = float(after_geo.geometric_inconsistent_normal_edge_count if before_geo.geometric_inconsistent_normal_edge_count else after_geo.inconsistent_normal_edge_count)
         return "inconsistent_normal_edge_count", b, a, (a < b)
 
     if operation_name == "fill_small_holes":
-        b, a = float(before_geo.boundary_loop_count), float(after_geo.boundary_loop_count)
+        b = float(before_geo.geometric_boundary_loop_count or before_geo.boundary_loop_count)
+        a = float(after_geo.geometric_boundary_loop_count if before_geo.geometric_boundary_loop_count else after_geo.boundary_loop_count)
         return "boundary_loop_count", b, a, (a < b)
 
     if operation_name == "remove_small_floaters_guarded":
-        b, a = float(before_geo.small_floater_count), float(after_geo.small_floater_count)
+        b = float(before_geo.geometric_small_floater_count or before_geo.small_floater_count)
+        a = float(after_geo.geometric_small_floater_count if before_geo.geometric_small_floater_count else after_geo.small_floater_count)
         return "small_floater_count", b, a, (a < b)
+
+    if operation_name == "clean_boolean_residual_fragments":
+        b = float(before_geo.geometric_disconnected_components or before_geo.disconnected_components)
+        a = float(after_geo.geometric_disconnected_components or after_geo.disconnected_components)
+        return "geometric_disconnected_components", b, a, (a < b)
 
     if operation_name == "boolean_carve_region":
         if before_comp is not None and after_comp is not None:
@@ -341,13 +358,17 @@ def evaluate_repair_candidate(
     protected_regions: list[ProtectedRegionSpec] | None = None,
     before_silhouettes: dict[str, Path] | None = None,
     after_silhouettes: dict[str, Path] | None = None,
+    after_renders: Any | None = None,
+    reference_paths: dict[str, Path] | None = None,
     target_bboxes_by_view: dict[str, list[float]] | None = None,
     target_region_aabb_blender: list[list[float]] | None = None,
+    extra_target_aabbs_blender: list[list[list[float]]] | None = None,
     global_iou_delta_min: float = -0.005,
     protected_mask_iou_min: float = 0.995,
     max_locked_displacement_norm: float = 1e-4,
+    allow_partial_repair_acceptance: bool = True,
 ) -> AcceptanceVerdict:
-    """Evaluate all 11 mandatory acceptance categories independently."""
+    """Evaluate all mandatory acceptance categories independently and classify exact RepairOutcome."""
     checks: list[CategoryCheckResult] = []
     rejections: list[str] = []
 
@@ -365,6 +386,22 @@ def evaluate_repair_candidate(
         )
         if not passed:
             rejections.append(f"{key}:{detail or f'{measured} (req {threshold})'}")
+
+    # Helper to use geometric topology when populated, falling back to raw counts
+    def _g_nm(g: GeometryInspectionResult) -> int:
+        return g.geometric_non_manifold_edge_count if g.geometric_vertex_count > 0 else g.non_manifold_edge_count
+
+    def _g_bd_e(g: GeometryInspectionResult) -> int:
+        return g.geometric_boundary_edge_count if g.geometric_vertex_count > 0 else g.boundary_edge_count
+
+    def _g_bd_l(g: GeometryInspectionResult) -> int:
+        return g.geometric_boundary_loop_count if g.geometric_vertex_count > 0 else g.boundary_loop_count
+
+    def _g_comp(g: GeometryInspectionResult) -> int:
+        return g.geometric_disconnected_components if g.geometric_vertex_count > 0 else g.disconnected_components
+
+    def _g_bad_n(g: GeometryInspectionResult) -> int:
+        return g.geometric_inconsistent_normal_edge_count if g.geometric_vertex_count > 0 else g.inconsistent_normal_edge_count
 
     # 1. Target defect measurably improved
     m_name, m_bef, m_aft, improved = _target_metric_pair(
@@ -390,18 +427,41 @@ def evaluate_repair_candidate(
         "invalid or empty output mesh" if not topo_ok else "",
     )
 
-    # 3. Non-manifold regression (vs before AND original)
-    nm_ok = (
-        after_geo.non_manifold_edge_count <= before_geo.non_manifold_edge_count
-        and after_geo.non_manifold_edge_count <= original_geo.non_manifold_edge_count
-    )
+    # 3. Non-manifold regression (geometric topology, vs before AND original)
+    bnm, anm, onm = _g_nm(before_geo), _g_nm(after_geo), _g_nm(original_geo)
+    nm_ok = (anm <= bnm) and (anm <= onm)
     _add(
         "no_non_manifold_regression",
-        "Non-Manifold Regression",
+        "Non-Manifold Regression (Geometric)",
         nm_ok,
-        f"{before_geo.non_manifold_edge_count} -> {after_geo.non_manifold_edge_count} (orig={original_geo.non_manifold_edge_count})",
+        f"{bnm} -> {anm} (orig={onm})",
         "<= before & <= orig",
         "non-manifold edges increased" if not nm_ok else "",
+    )
+
+    # 3b. Boundary loops & hole-punching regression (distinguishes true holes from GLB render splits!)
+    bbe, abe, obe = _g_bd_e(before_geo), _g_bd_e(after_geo), _g_bd_e(original_geo)
+    bbl, abl, obl = _g_bd_l(before_geo), _g_bd_l(after_geo), _g_bd_l(original_geo)
+    bd_ok = (abe <= bbe) and (abl <= bbl) and (abe <= obe) and (abl <= obl)
+    _add(
+        "no_boundary_loop_regression",
+        "Boundary Loops / No Holes Punched",
+        bd_ok,
+        f"edges {bbe}->{abe}, loops {bbl}->{abl} (orig {obe}/{obl})",
+        "<= before & <= orig",
+        f"new boundary opening/hole created ({bbe}->{abe} edges, {bbl}->{abl} loops)" if not bd_ok else "",
+    )
+
+    # 3c. Unintended new disconnected components
+    bcmp, acmp = _g_comp(before_geo), _g_comp(after_geo)
+    new_comp_ok = acmp <= bcmp
+    _add(
+        "no_unintended_new_components",
+        "No New Disconnected Components",
+        new_comp_ok,
+        f"{bcmp} -> {acmp}",
+        "<= before",
+        f"created {acmp - bcmp} unintended disconnected component(s)" if not new_comp_ok else "",
     )
 
     # 4. Degenerate geometry regression (vs before AND original)
@@ -427,6 +487,40 @@ def evaluate_repair_candidate(
         str(after_geo.invalid_coordinate_count),
         "== 0",
         "NaN/Inf coordinates present" if not inv_ok else "",
+    )
+
+    # 5b. Shading, attribute & export fidelity check (prevents silent GLB vertex explosion / lost UVs/mats)
+    rv_bef = before_geo.render_vertex_count or before_geo.vertex_count
+    rv_aft = after_geo.render_vertex_count or after_geo.vertex_count
+    is_hygiene_op = operation_name in (
+        "clean_degenerate_geometry",
+        "remove_doubles_safe",
+        "recalculate_normals",
+        "fill_small_holes",
+        "remove_small_floaters_guarded",
+    )
+    rv_ok = True
+    fid_reasons: list[str] = []
+    if is_hygiene_op and rv_bef > 0 and rv_aft > int(rv_bef * 1.15) + 16:
+        rv_ok = False
+        fid_reasons.append(f"render_vertex_inflation({rv_bef}->{rv_aft})")
+    if before_geo.has_uv_attr and not after_geo.has_uv_attr:
+        rv_ok = False
+        fid_reasons.append("lost_uv_attribute")
+    if before_geo.material_names and not after_geo.material_names:
+        rv_ok = False
+        fid_reasons.append("lost_material_assignments")
+    bn_b, bn_a = _g_bad_n(before_geo), _g_bad_n(after_geo)
+    if bn_a > bn_b:
+        rv_ok = False
+        fid_reasons.append(f"winding_regressed({bn_b}->{bn_a})")
+    _add(
+        "shading_and_export_fidelity_ok",
+        "Shading & Export Fidelity",
+        rv_ok,
+        f"render_v={rv_bef}->{rv_aft}, uv={after_geo.has_uv_attr}, nrm={after_geo.has_vertex_normals_attr}, bad_n={bn_b}->{bn_a}",
+        "no >15% bloat, preserve UVs/mats/winding",
+        "; ".join(fid_reasons),
     )
 
     # 6. Self-intersections (when measured on both): strictly forbid ANY new SI on SI-free meshes
@@ -523,6 +617,7 @@ def evaluate_repair_candidate(
         after_silhouettes=after_silhouettes,
         target_bboxes_by_view=target_bboxes_by_view,
         target_region_aabb_blender=target_region_aabb_blender,
+        extra_target_aabbs_blender=extra_target_aabbs_blender,
         protected_mask_iou_min=protected_mask_iou_min,
         max_locked_displacement_norm=max_locked_displacement_norm,
     )
@@ -607,7 +702,7 @@ def evaluate_repair_candidate(
             "no reference comparison provided",
         )
 
-    # 11. Cumulative drift check against immutable original
+    # 11. Cumulative drift check against immutable original (geometric topology + IoU)
     drift_ok = True
     drift_detail = ""
     if original_comp is not None and after_comp is not None and original_comp.mean_silhouette_iou is not None and after_comp.mean_silhouette_iou is not None:
@@ -616,8 +711,9 @@ def evaluate_repair_candidate(
             drift_ok = False
             drift_detail = f"cumulative IoU drift vs original {orig_iou_d:+.4f}"
     if drift_ok and (
-        after_geo.non_manifold_edge_count > original_geo.non_manifold_edge_count
+        _g_nm(after_geo) > _g_nm(original_geo)
         or after_geo.degenerate_triangle_count > original_geo.degenerate_triangle_count
+        or _g_bd_l(after_geo) > _g_bd_l(original_geo)
     ):
         drift_ok = False
         drift_detail = "cumulative topology drift vs original"
@@ -630,9 +726,48 @@ def evaluate_repair_candidate(
         drift_detail,
     )
 
-    accepted = all(c.passed for c in checks)
+    # 12. Residual geometry & target discrepancy analysis (honest FULLY_REPAIRED vs IMPROVED_BUT_INCOMPLETE)
+    residual_res: ResidualAnalysisResult | None = None
+    if operation_name in ("boolean_carve_region", "clean_boolean_residual_fragments"):
+        residual_res = analyze_post_edit_residuals(
+            before_mesh_path=before_mesh_path,
+            after_mesh_path=after_mesh_path,
+            before_geo=before_geo,
+            after_geo=after_geo,
+            before_comp=before_comp,
+            after_comp=after_comp,
+            after_renders=after_renders,
+            reference_paths=reference_paths,
+            target_bounds_blender=target_region_aabb_blender,
+            target_bboxes_by_view=target_bboxes_by_view,
+            protected_regions=protected_regions,
+        )
+        sliver_ok = residual_res.residual_sliver_count <= 8
+        _add(
+            "no_residual_slivers_regression",
+            "Residual Slivers Check",
+            sliver_ok,
+            f"new_slivers={residual_res.residual_sliver_count}, unref_frags={len(residual_res.detached_unreferenced_fragments)}",
+            "new_slivers<=8",
+            "excessive new high-aspect sliver triangles in target region" if not sliver_ok else "",
+        )
+
+    all_passed = all(c.passed for c in checks)
+    if not all_passed:
+        outcome = RepairOutcome.REJECTED
+        accepted = False
+    elif residual_res is not None and residual_res.has_visible_residual_remnant:
+        outcome = RepairOutcome.IMPROVED_BUT_INCOMPLETE
+        accepted = bool(allow_partial_repair_acceptance)
+        if not accepted:
+            rejections.append("partial_repair_policy:residual_remnant_remains")
+    else:
+        outcome = RepairOutcome.FULLY_REPAIRED
+        accepted = True
+
     return AcceptanceVerdict(
         accepted=accepted,
+        outcome=outcome,
         target_metric_name=m_name,
         target_metric_before=round(m_bef, 5),
         target_metric_after=round(m_aft, 5),
@@ -640,4 +775,5 @@ def evaluate_repair_candidate(
         category_checks=checks,
         rejection_reasons=rejections,
         protected_eval=prot_eval,
+        residual_analysis=residual_res,
     )

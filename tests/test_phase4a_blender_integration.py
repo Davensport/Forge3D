@@ -219,3 +219,125 @@ def test_transaction_auto_rollback_on_bad_repair_cancel_and_crash(tmp_path: Path
         assert compute_file_sha256(sb.accepted_glb_path) == orig_sha
     finally:
         bridge.disconnect(graceful=True)
+
+
+@pytest.mark.blender
+def test_glb_roundtrip_stability_preserves_normals_uvs_and_materials(tmp_path: Path) -> None:
+    """3 consecutive GLB round-trips on a mixed smooth/sharp, UV-mapped, 2-material cube stay stable."""
+    import json
+    import subprocess
+
+    exe = _blender_exe()
+    base_glb = tmp_path / "mixed_cube.glb"
+    script = tmp_path / "make_mixed_cube.py"
+    script.write_text(
+        f"""
+import bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0.5))
+obj = bpy.context.active_object
+m1 = bpy.data.materials.new("MatA")
+m2 = bpy.data.materials.new("MatB")
+obj.data.materials.append(m1)
+obj.data.materials.append(m2)
+for i, p in enumerate(obj.data.polygons):
+    p.use_smooth = (i < 3)
+    p.material_index = 0 if i < 3 else 1
+obj.data.update()
+bpy.ops.export_scene.gltf(filepath=r"{base_glb}", export_format="GLB", export_normals=True, export_texcoords=True, export_materials="EXPORT")
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([exe, "--background", "--factory-startup", "--python", str(script)], check=True, capture_output=True)
+
+    counts: list[tuple[int, int, int, int]] = []
+    cur = base_glb
+    bridge = BlenderBridge()
+    bridge.launch_and_connect(exe, mode=BlenderMode.BACKGROUND)
+    try:
+        for i in range(3):
+            bridge.execute_tool("reset_scene", {})
+            bridge.execute_tool("import_model", {"path": str(cur), "merge_vertices": True, "import_shading": "NORMALS"})
+            nxt = tmp_path / f"rt_{i + 1}.glb"
+            bridge.execute_tool("export_glb", {"path": str(nxt), "apply_modifiers": True, "export_normals": True})
+            g = inspect_mesh_geometry(nxt)
+            counts.append((g.render_vertex_count, g.geometric_vertex_count, g.face_count, g.geometric_boundary_edge_count))
+            assert g.has_vertex_normals_attr is True
+            assert g.has_uv_attr is True
+            cur = nxt
+        # Zero progressive inflation across RT1 -> RT2 -> RT3
+        assert counts[0] == counts[1] == counts[2], f"Round-trip drift detected: {counts}"
+    finally:
+        bridge.disconnect(graceful=True)
+
+
+@pytest.mark.blender
+def test_clean_degenerate_geometry_never_punches_boundary_holes(tmp_path: Path) -> None:
+    """Manifold-safe degenerate collapse must drop degenerate triangles to 0 with 0 new boundary edges."""
+    from forge3d.refinement.fixtures import generate_validation_fixtures
+
+    exe = _blender_exe()
+    fix = generate_validation_fixtures(tmp_path / "fix", exe, names=["synthetic_mesh_integrity"])
+    src = fix["synthetic_mesh_integrity"] / "candidate.glb"
+    g_before = inspect_mesh_geometry(src)
+
+    bridge = BlenderBridge()
+    bridge.launch_and_connect(exe, mode=BlenderMode.BACKGROUND)
+    try:
+        bridge.execute_tool("reset_scene", {})
+        bridge.execute_tool("import_model", {"path": str(src), "merge_vertices": True, "import_shading": "NORMALS"})
+        res = bridge.execute_tool("clean_degenerate_geometry", {})
+        assert res["after_degenerate"] == 0
+        assert res["after_boundary_edges"] <= res["before_boundary_edges"]
+        out_glb = tmp_path / "cleaned.glb"
+        bridge.execute_tool("export_glb", {"path": str(out_glb), "export_normals": bool(g_before.has_vertex_normals_attr)})
+        g_after = inspect_mesh_geometry(out_glb)
+        assert g_after.degenerate_triangle_count == 0
+        assert g_after.geometric_boundary_edge_count <= g_before.geometric_boundary_edge_count
+    finally:
+        bridge.disconnect(graceful=True)
+
+
+@pytest.mark.blender
+def test_fixed_normalization_freezes_camera_matrices_identically(tmp_path: Path) -> None:
+    """After-edit render with fixed_normalization must reproduce bit-identical camera matrices."""
+    import json
+    from forge3d.inspection.renderer import InspectionRenderConfig, render_inspection_for_mesh
+    from forge3d.refinement.transaction import build_fixed_normalization
+
+    exe = _blender_exe()
+    bridge = BlenderBridge()
+    bridge.launch_and_connect(exe, mode=BlenderMode.BACKGROUND)
+    try:
+        bridge.execute_tool("reset_scene", {})
+        bridge.execute_tool("create_primitive", {"kind": "cube", "name": "Small", "size": 1.0, "location": [0, 0, 0.5]})
+        p1 = tmp_path / "small.glb"
+        bridge.execute_tool("export_glb", {"path": str(p1)})
+
+        bridge.execute_tool("create_primitive", {"kind": "cube", "name": "Wide", "size": 2.0, "location": [2.0, 0, 1.0]})
+        p2 = tmp_path / "wide.glb"
+        bridge.execute_tool("export_glb", {"path": str(p2)})
+    finally:
+        bridge.disconnect(graceful=True)
+
+    r1 = render_inspection_for_mesh(
+        p1, exe, tmp_path / "c1",
+        config=InspectionRenderConfig(views=["front", "front_left_3q"], passes=["clay", "silhouette"], resolution=512),
+    )
+    fn = build_fixed_normalization(r1)
+    assert fn is not None
+    r2 = render_inspection_for_mesh(
+        p2, exe, tmp_path / "c2",
+        config=InspectionRenderConfig(
+            views=["front", "front_left_3q"],
+            passes=["clay", "silhouette"],
+            resolution=512,
+            fixed_normalization=fn,
+        ),
+    )
+    assert r1.normalization["scale"] == r2.normalization["scale"]
+    assert r1.normalization["offset"] == r2.normalization["offset"]
+    for vw in ("front", "front_left_3q"):
+        assert r1.cameras[vw]["view_matrix"] == r2.cameras[vw]["view_matrix"]
+        assert r1.cameras[vw]["projection_matrix"] == r2.cameras[vw]["projection_matrix"]
+        assert r1.cameras[vw]["ortho_scale"] == r2.cameras[vw]["ortho_scale"]
