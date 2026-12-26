@@ -1,0 +1,370 @@
+"""Local llama.cpp (llama-server.exe) VLM backend bound strictly to 127.0.0.1 with API-key auth."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import mimetypes
+import os
+import secrets
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import psutil
+
+from forge3d.models.catalog import LocalModelEntry
+from forge3d.vision.backends.base import (
+    VisionBackendAdapter,
+    VisionCancelledError,
+    VisionOOMError,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _find_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _encode_image_data_uri(path: Path) -> str:
+    mime, _ = mimetypes.guess_type(str(path))
+    if not mime:
+        mime = "image/png"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def build_multimodal_messages(
+    labeled_images: list[tuple[str, Path]],
+    system_prompt: str,
+    user_prompt: str,
+) -> list[dict[str, Any]]:
+    """Interleave short text labels between images to prevent multi-image token merging quirks in llama.cpp."""
+    content: list[dict[str, Any]] = []
+    for idx, (label, path) in enumerate(labeled_images, start=1):
+        content.append({"type": "text", "text": f"[Image {idx}: {label}]"})
+        content.append({"type": "image_url", "image_url": {"url": _encode_image_data_uri(path)}})
+    content.append({"type": "text", "text": user_prompt})
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": content},
+    ]
+
+
+class LlamaCppVisionBackend(VisionBackendAdapter):
+    """Supervises a Forge3D-owned local llama-server.exe process for Qwen3-VL GGUF inference."""
+
+    backend_id = "llamacpp_local"
+    display_name = "llama.cpp Local Server (CUDA GGUF)"
+
+    def __init__(self, server_executable: str | Path = "", context_size: int = 16384) -> None:
+        self.server_executable = str(server_executable or "")
+        self.context_size = int(context_size)
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._owned_pid: int | None = None
+        self._port: int = 0
+        self._api_key: str = ""
+        self._loaded_model: str = ""
+        self._log_file: Path | None = None
+        self._log_fh = None
+        self._cancel_flag = threading.Event()
+
+    def _resolve_server_exe(self, models_dir: Path | None = None) -> Path | None:
+        if self.server_executable:
+            p = Path(self.server_executable)
+            if p.exists():
+                return p
+        candidates: list[Path] = []
+        if models_dir is not None:
+            candidates.append(models_dir / "runtime" / "llama_cpp_bin" / "llama-server.exe")
+        repo_root = Path(__file__).resolve().parents[4]
+        candidates.append(repo_root / "llama_cpp_bin" / "llama-server.exe")
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
+
+    def is_running(self) -> bool:
+        if self._proc is None:
+            return False
+        if self._proc.poll() is not None:
+            self._owned_pid = None
+            self._loaded_model = ""
+            return False
+        return True
+
+    def env_info(self) -> dict[str, Any]:
+        exe = self._resolve_server_exe()
+        return {
+            "backend_id": self.backend_id,
+            "server_found": exe is not None,
+            "server_path": str(exe) if exe else "",
+            "running": self.is_running(),
+            "pid": self._owned_pid,
+            "loaded_model_id": self.loaded_model_id(),
+            "context_size": self.context_size,
+        }
+
+    def is_model_loaded(self, model_id: str | None = None) -> bool:
+        if not self.is_running() or not self._loaded_model:
+            return False
+        return True if model_id is None else self._loaded_model == model_id
+
+    def loaded_model_id(self) -> str:
+        return self._loaded_model if self.is_running() else ""
+
+    def load_model(self, entry: LocalModelEntry, models_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        exe = self._resolve_server_exe(models_dir)
+        if exe is None:
+            raise FileNotFoundError(
+                "llama-server.exe not found. Install the llama.cpp Windows CUDA runtime in Model Manager "
+                "or configure 'llama_server_path' in Settings."
+            )
+
+        target_dir = entry.model_dir(models_dir)
+        model_path = target_dir / entry.checkpoint_rel_path
+        mmproj_rel = ""
+        for f in entry.files:
+            if "mmproj" in f.rel_path.lower():
+                mmproj_rel = f.rel_path
+                break
+        mmproj_path = (target_dir / mmproj_rel) if mmproj_rel else Path()
+
+        if not model_path.exists():
+            raise FileNotFoundError(f"Vision model GGUF missing: {model_path}. Install '{entry.model_id}' first.")
+        if not mmproj_rel or not mmproj_path.exists():
+            raise FileNotFoundError(f"Vision projector mmproj GGUF missing: {mmproj_path}.")
+
+        with self._lock:
+            if self.is_model_loaded(entry.model_id):
+                return {"already_loaded": True, "model_id": entry.model_id, "load_seconds": 0.0}
+            self._shutdown_locked()
+
+            port = _find_free_loopback_port()
+            api_key = secrets.token_hex(32)
+            tmp_dir = Path(tempfile.gettempdir()) / "forge3d_vision_ipc"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            log_file = tmp_dir / f"llama_server_{secrets.token_hex(6)}.log"
+            log_fh = log_file.open("wb")
+
+            n_ctx = int(kwargs.get("context_size", self.context_size))
+            cmd = [
+                str(exe),
+                "-m", str(model_path),
+                "--mmproj", str(mmproj_path),
+                "--host", "127.0.0.1",
+                "--port", str(port),
+                "--api-key", api_key,
+                "-ngl", "99",
+                "-c", str(n_ctx),
+                "--parallel", "1",
+                "--no-webui",
+            ]
+            t0 = time.monotonic()
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            logger.info("Launching local llama-server on 127.0.0.1:%d for %s", port, entry.model_id)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                creationflags=creation_flags,
+            )
+            self._proc = proc
+            self._owned_pid = proc.pid
+            self._port = port
+            self._api_key = api_key
+            self._log_file = log_file
+            self._log_fh = log_fh
+
+            # Wait for /health == 200 (strictly loopback, offline)
+            health_url = f"http://127.0.0.1:{port}/health"
+            deadline = time.monotonic() + float(kwargs.get("startup_timeout", 90.0))
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    tail = self._read_log_tail()
+                    self._shutdown_locked()
+                    if "out of memory" in tail.lower() or "cuda_error_out_of_memory" in tail.lower():
+                        raise VisionOOMError(f"llama-server ran out of GPU VRAM:\n{tail}")
+                    raise RuntimeError(f"llama-server exited prematurely (code {proc.returncode}):\n{tail}")
+                try:
+                    req = urllib.request.Request(health_url, headers={"Authorization": f"Bearer {api_key}"})
+                    with urllib.request.urlopen(req, timeout=2.0) as resp:
+                        if resp.status == 200:
+                            load_s = round(time.monotonic() - t0, 3)
+                            self._loaded_model = entry.model_id
+                            logger.info("llama-server ready in %.2fs (PID %d)", load_s, proc.pid)
+                            return {"already_loaded": False, "model_id": entry.model_id, "load_seconds": load_s, "pid": proc.pid}
+                except Exception:
+                    pass
+                time.sleep(0.25)
+
+            tail = self._read_log_tail()
+            self._shutdown_locked()
+            raise TimeoutError(f"Timed out waiting for llama-server startup.\n{tail}")
+
+    def unload_model(self) -> dict[str, Any]:
+        with self._lock:
+            self._shutdown_locked()
+            return {"unloaded": True}
+
+    def analyze_images(
+        self,
+        labeled_images: list[tuple[str, Path]],
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_schema: dict[str, Any] | None = None,
+        max_tokens: int = 2048,
+        temperature: float = 0.1,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        if not self.is_running():
+            raise RuntimeError("Local llama-server vision model is not loaded.")
+        self._cancel_flag.clear()
+
+        messages = build_multimodal_messages(labeled_images, system_prompt, user_prompt)
+        body: dict[str, Any] = {
+            "model": self._loaded_model or "qwen3-vl",
+            "messages": messages,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "stream": False,
+        }
+        if json_schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "inspection_response", "strict": True, "schema": json_schema},
+            }
+
+        try:
+            return self._post_chat(body, cancel_event=cancel_event)
+        except urllib.error.HTTPError as exc:
+            err_txt = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            # Graceful fallback if grammar stack rejects complex schema with multimodal tokens
+            if json_schema is not None and exc.code in (400, 422, 500) and "grammar" in err_txt.lower():
+                logger.warning("llama-server grammar error; retrying without response_format constraint.")
+                body.pop("response_format", None)
+                return self._post_chat(body, cancel_event=cancel_event)
+            if "out of memory" in err_txt.lower():
+                raise VisionOOMError(err_txt) from exc
+            raise RuntimeError(f"llama-server HTTP {exc.code}: {err_txt[:1000]}") from exc
+
+    def _post_chat(self, body: dict[str, Any], cancel_event: threading.Event | None = None) -> str:
+        if self._cancel_flag.is_set() or (cancel_event and cancel_event.is_set()):
+            raise VisionCancelledError("Vision inference cancelled.")
+
+        url = f"http://127.0.0.1:{self._port}/v1/chat/completions"
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self._api_key}",
+            },
+            method="POST",
+        )
+        # Execute request in a thread so cancellation stops promptly without hanging
+        box: dict[str, Any] = {}
+
+        def _do() -> None:
+            try:
+                with urllib.request.urlopen(req, timeout=240.0) as resp:
+                    box["raw"] = resp.read().decode("utf-8", errors="replace")
+            except Exception as exc:
+                box["exc"] = exc
+
+        t = threading.Thread(target=_do, daemon=True)
+        t.start()
+        while t.is_alive():
+            if self._cancel_flag.is_set() or (cancel_event and cancel_event.is_set()):
+                self.emergency_stop()
+                raise VisionCancelledError("Vision inference cancelled by user.")
+            t.join(timeout=0.15)
+
+        if "exc" in box:
+            raise box["exc"]
+        parsed = json.loads(box["raw"])
+        return str(parsed["choices"][0]["message"]["content"])
+
+    def request_cancel(self) -> None:
+        self._cancel_flag.set()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._shutdown_locked()
+
+    def emergency_stop(self) -> int:
+        with self._lock:
+            return self._kill_locked()
+
+    def _shutdown_locked(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3.0)
+            except Exception:
+                self._kill_locked()
+        self._proc = None
+        self._owned_pid = None
+        self._port = 0
+        self._loaded_model = ""
+        self._cleanup_log_locked()
+
+    def _kill_locked(self) -> int:
+        pid = self._owned_pid
+        killed = 0
+        if pid is not None:
+            try:
+                parent = psutil.Process(pid)
+                for ch in parent.children(recursive=True):
+                    try:
+                        ch.kill()
+                        killed += 1
+                    except psutil.Error:
+                        pass
+                parent.kill()
+                killed += 1
+            except psutil.NoSuchProcess:
+                pass
+            except Exception as exc:
+                logger.warning("Failed terminating llama-server PID %d: %s", pid, exc)
+        self._proc = None
+        self._owned_pid = None
+        self._port = 0
+        self._loaded_model = ""
+        self._cleanup_log_locked()
+        return killed
+
+    def _read_log_tail(self) -> str:
+        if self._log_file and self._log_file.exists():
+            try:
+                return self._log_file.read_text(encoding="utf-8", errors="replace")[-1600:].strip()
+            except Exception:
+                pass
+        return ""
+
+    def _cleanup_log_locked(self) -> None:
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
+        if self._log_file and self._log_file.exists():
+            try:
+                self._log_file.unlink()
+            except OSError:
+                pass
+        self._log_file = None

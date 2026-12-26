@@ -1,0 +1,9 @@
+# Optional isolated .venv-vision dependencies for TransformersVisionBackend (Qwen3-VL BF16 / 4-bit NF4).
+# NOT required when using the primary recommended llama.cpp CUDA GGUF backend.
+transformers>=4.57.0
+accelerate>=1.0.0
+bitsandbytes>=0.48.0
+qwen-vl-utils>=0.0.14
+Pillow>=10.4
+safetensors>=0.5
+psutil>=6.0

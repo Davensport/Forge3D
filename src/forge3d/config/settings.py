@@ -61,6 +61,12 @@ class AppSettings(BaseModel):
     checkpoint_retention_count: int = Field(default=20, ge=2, le=200)
     preferred_blender_mode: Literal["live", "background"] = Field(default="background")
     gpu_vram_budget_mb: int = Field(default=14500, ge=2048, le=131072)
+    gpu_vram_reserve_mb: int = Field(default=2048, ge=512, le=16384)
+    vision_backend_type: Literal["llamacpp_local", "transformers_vision_local"] = Field(default="llamacpp_local")
+    default_vision_model: str = Field(default="qwen3-vl-8b-gguf-q8")
+    auto_unload_vision_model: bool = Field(default=False)
+    llama_server_path: str = Field(default="")
+    vision_worker_python: str = Field(default="")
     auto_checkpoint_steps: bool = Field(default=True)
     window_geometry_b64: str = Field(default="")
     window_state_b64: str = Field(default="")
@@ -72,6 +78,13 @@ class AppSettings(BaseModel):
             return Path(self.ai_worker_python.strip())
         repo_root = Path(__file__).resolve().parents[3]
         return repo_root / ".venv-ai" / "Scripts" / "python.exe"
+
+    def resolve_vision_worker_python(self) -> Path:
+        """Return configured vision worker python executable or default <repo>/.venv-vision/Scripts/python.exe."""
+        if self.vision_worker_python.strip():
+            return Path(self.vision_worker_python.strip())
+        repo_root = Path(__file__).resolve().parents[3]
+        return repo_root / ".venv-vision" / "Scripts" / "python.exe"
 
     def add_recent_project(self, project_dir: str, limit: int = 12) -> None:
         norm = str(Path(project_dir).resolve())

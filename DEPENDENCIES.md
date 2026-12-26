@@ -72,3 +72,14 @@ Verified installed on this host (Python 3.13.3, **4.83 GiB** disk usage; desktop
 | **TripoSG** | `VAST-AI-Research/TripoSG` | Single | ~8–16 GB | MIT | Future commercial-friendly adapter |
 | **Step1X-3D** | `stepfun-ai/Step1X-3D` | Single | ~16 GB | Apache 2.0 | Future commercial-friendly adapter |
 | **ComfyUI Local Backend** | `comfyanonymous/ComfyUI` | Configurable | Backend-dependent | GPL-3.0 | Option B alternative (not selected for Phase 2) |
+
+## 6. Phase 3 Local Vision-Language Model Research (Verified 2026-12-26)
+
+| Candidate | Official Source | Format / Quant | Exact Download | Est. VRAM (16K ctx) | License | Windows Status |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| **Qwen3-VL 8B Instruct (GGUF Q8_0)** *(Primary Recommended)* | `Qwen/Qwen3-VL-8B-Instruct-GGUF` | Q8_0 LLM + F16 `mmproj` | **9.19 GiB** (`9,868,549,280` B) | ~10.8–12.0 GiB | Apache 2.0 | Supported via prebuilt `llama.cpp` CUDA 12.4 (`b13718`, MIT) |
+| **Qwen3-VL 8B Instruct (GGUF Q4_K_M)** *(Lighter 8B)* | `Qwen/Qwen3-VL-8B-Instruct-GGUF` | Q4_K_M LLM + F16 `mmproj` | **5.76 GiB** (`6,186,814,624` B) | ~7.0–8.5 GiB | Apache 2.0 | Supported via `llama.cpp` CUDA 12.4 |
+| **Qwen3-VL 4B Instruct (GGUF Q8_0)** *(Compact)* | `Qwen/Qwen3-VL-4B-Instruct-GGUF` | Q8_0 LLM + F16 `mmproj` | **4.77 GiB** (`5,116,586,400` B) | ~6.0–7.0 GiB | Apache 2.0 | Supported via `llama.cpp` CUDA 12.4 |
+| **Qwen3-VL 4B Instruct (BF16)** *(Alt Backend)* | `Qwen/Qwen3-VL-4B-Instruct` | BF16 safetensors | **8.28 GiB** | ~9.5–11.0 GiB | Apache 2.0 | Supported via optional `.venv-vision` |
+| **Qwen3-VL 8B Instruct (FP8)** *(Rejected on Win)* | `Qwen/Qwen3-VL-8B-Instruct-FP8` | FineGrainedFP8 | 9.88 GiB | ~10.6 GiB | Apache 2.0 | **Rejected**: requires `triton` + online Hub kernel download (breaks strict offline Windows isolation) |
+| **llama.cpp Runtime (CUDA 12.4 Win x64)** | `ggml-org/llama.cpp` (`b13718`) | Prebuilt zips (`llama` + `cudart`) | **747.5 MiB** (`783,847,008` B) | — | MIT *(+CUDA EULA)* | Verified compatible with RTX 4070 Ti SUPER (CC 8.9, CUDA Driver 13.2) |

@@ -20,18 +20,23 @@
 - [x] 13-state generation job runner, sequential VRAM candidate generation, cancellation, CUDA OOM handling, non-destructive validation, Blender `Forge3D_Generated` import
 - [ ] Download `tencent/Hunyuan3D-2mv` weights (`4.59 GiB`, pending user confirmation) & run genuine single-view/multiview benchmarks on asymmetric test asset
 
-## Phase 3 — Vision, Standardized Rendering & Geometry Inspection
-- Standardized multi-angle Blender Cycles/EEVEE render suite (orthographic & 3/4)
-- Depth map & normal map capture
-- Silhouette overlap & landmark alignment metrics (OpenCV)
-- Enhanced self-intersection and surface continuity checks
-- Local Vision-Language Model (VLM) adapter for defect identification
+## Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis *(3A–3D Complete; 3E Gated on VLM Weight Approval)*
+- [x] **3A**: Standardized 10-angle nondestructive Blender 5.2 inspection rendering pipeline (`clay`, `silhouette`, `depth`, `normal`, `ao`, `wireframe`, `original_material`, content-addressed cache), viewport lighting presets (`Neutral Studio`, `Sculpt Inspection`, `Soft Studio`, `High Contrast`, `Original Material`), clay shader, exposure, grid-below-asset controls, fixed progress reporting, and on-demand Blender EEVEE Studio Preview
+- [x] **3B**: Deterministic `O(F)` / `O(F log F)` geometry inspection engine (non-manifold, boundary loops, degenerate, NaN/Inf, duplicates, connected components & floater heuristic, inconsistent winding, watertight/volume, aspect ratios, polygon density, bounded self-intersection/thin-region/curvature checks) + isotropic reference-to-model silhouette comparison with Red/Blue missing/excess overlays & asymmetry consistency
+- [x] **3C**: Depth-aware visibility-correct 2D→3D region projection, manual rectangular ROI selector, regional reference provenance & 1024px close-ups, versioned Pydantic inspection report schemas, SQLite indexing, JSON/HTML export, transparent 8-indicator Quality Scorecard (`N/A` when unmeasured), candidate report diffs, read-only agent advisory interfaces, and full Inspect Workspace UI
+- [x] **3D**: Centralized `GpuResourceManager` (sequential residency, VRAM reserve, OOM recovery, pinning), interchangeable `VisionBackendAdapter` (`LlamaCppVisionBackend` + `TransformersVisionBackend`), category-specific anti-hallucination prompts (`CHARACTER`, `ORGANIC`, `PRECISION`, `PROP`), bounded-retry structured JSON validation, `.gguf` header verification, and Model Manager/Settings integration
+- [ ] **3E**: Download approved local Qwen3-VL weights + `llama.cpp` runtime and run genuine offline VLM inspection benchmarks across all 4 read-only benchmark projects
 
-## Phase 4 — Autonomous Modeling, Sculpting & Refinement Loop
+## Phase 4 — Autonomous Blender Modeling and Sculpting
 - Structured agent loop: Observe → Plan → Checkpoint → Modify → Render → Evaluate → Accept/Revert
 - Direct `bmesh` sculpting alternatives for headless execution alongside Live GUI brush tools
 - Stall detection, regression protection, natural-language intervention parsing
 - Region-specific geometry locking (vertex group protection across refinement passes)
+
+## Phase 4.5 — Regional Reconstruction and Component Integration
+- Independent high-resolution generation of localized regions (heads, hands, boots, equipment, mechanical parts) using dedicated regional references
+- Depth-aware seam extraction, non-destructive alignment, boolean/voxel stitching, and transition blending back onto the primary asset
+- Before/after regional inspection comparison and regression rollback per component
 
 ## Phase 5 — Materials, UV Mapping & Texturing
 - Automated UV unwrapping & packing

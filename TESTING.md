@@ -22,6 +22,29 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase2_generation.py` | unit + AI worker | Aspect-preserving 512×512 preprocessing, all 5 multiview routing combinations, zero-dependency Union-Find mesh validator & non-destructive cleanup, 13-stage job runner lifecycle/cancel/OOM/invalid mesh rejection, real `.venv-ai` worker auth/missing-model/crash-recovery |
 | `tests/test_phase2_blender_assets.py` | `blender` + unit | Real headless Blender 5.2 asymmetric test totem creation, 4-view orthographic RGBA rendering (`front`/`back`/`left`/`right` distinction), non-destructive `import_generated_asset` into `Forge3D_Generated` collection with `Mat_Forge3D_StudioClay`, and `BlenderIPCClient` stale-socket reconnect regression test |
 | `tests/test_phase2_1_freeze_and_recovery.py` | unit + `blender` | Fast `O(F)` mesh loader (no SciPy fallback), `GuiResponsivenessWatchdog` stall/stack-dump verification, raw mesh preservation on Blender post-import failure, interrupted job & orphan candidate recovery, and clean startup Cube removal preserving user-created `"Cube"` |
+| `tests/test_phase3a_render_and_viewport.py` | unit + `blender` + `ui` | Inspection tool allowlist, lighting preset shader checks, real 10-angle nondestructive Blender 5.2 inspection suite (clay/silhouette/16-bit depth/normal), cache hit & invalidation, regional close-up render, progress bar reset |
+| `tests/test_phase3b_geometry_and_comparison.py` | unit | Clean closed cube, synthetic defects (boundary hole, non-manifold edge, degenerate tri, flipped winding, NaN vert, equal 2-part vs tiny floater, self-intersections), isotropic silhouette alignment (incl. 1024 vs 512), Red/Blue overlay verification, intentional vs duplicated asymmetry |
+| `tests/test_phase3c_regions_reports_and_ui.py` | unit + `blender` + `ui` | Depth-aware 2D→3D projection strictly excluding occluded back faces, Pydantic report persistence & review state updates, JSON/HTML export, transparent `N/A` scoring, report diff/regression detection, agent advisory interfaces, offscreen `InspectionPanel` filter tests |
+| `tests/test_phase3d_vision_and_gpu_manager.py` | unit | `GpuResourceManager` sequential unload & pinning & OOM recovery, category prompt coverage & anti-hallucination rules, malformed JSON rejection & bounded retries, tool allowlist stripping, `llama.cpp` multimodal message interleaving, `.gguf` header verification & vision catalog |
+
+## 4. Phase 3 Verification Results (2026-12-26, RTX 4070 Ti SUPER)
+
+- **Offscreen Regression Suite**: **47 passed, 1 skipped** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Real-GPU OpenGL 3.3 Core Desktop Test (`tests/test_gl_desktop_validation.py`)**: **3 passed** in `7.66s` (`0` GL errors).
+- **Visible GPU Phase 3 Desktop Validation (`scripts/validate_phase3_desktop.py`)**:
+  - Live `reference_comparison` inspection on 247k-vert / 494k-tri `Treasure Chest Test` (read-only copy): **5 findings, `9.07s`, `mean_iou=0.9093`**
+  - Watchdog during inspection + continuous orbiting: **`max_stall_ms=196.2 ms`, `0` stalls > 250ms, `0` GL errors**
+  - Caught & fixed `GL.glLineWidth(2.0)` raising `GLError 1281` in OpenGL 3.3 Core Profile (`_draw_highlight_box`).
+- **Read-Only Deterministic Benchmark Baseline (`scripts/run_phase3_readonly_audit.py`, zero writes to `H:\Forge3D\Projects\*`)**:
+
+| Benchmark | Category | Verts / Tris | Components (Floaters) | Non-Manifold | Degen | Watertight | Mesh Integrity | Mean IoU | Mean Prop | L/R Asym (Ref / Ren) |
+| --- | --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| Treasure Chest Test | `prop` | 247,094 / 494,204 | 1 (0) | 0 | 52 | Yes | **98%** | **0.9093** | **0.9635** | 0.0011 / 0.0003 |
+| Drake Creature Test | `organic` | 771,564 / 1,543,116 | 7 (**6**) | 16 | 1,022 | No | **66%** | **0.8767** | **0.9753** | 0.0500 / 0.0016 |
+| Scout Human Test | `character` | 79,974 / 159,948 | 1 (0) | 4 | 54 | No | **82%** | **0.9018** | **0.9850** | 0.0754 / 0.0793 |
+| Scout Head Test | `character` | 287,012 / 573,964 | 22 (**21**) | 4 | 196 | No | **80%** | **0.9401** | **0.9698** | 0.0377 / 0.0163 |
+
+*(VLM semantic inspection benchmarks — Milestone 3E — are pending user confirmation to download `Qwen/Qwen3-VL-8B-Instruct-GGUF` and `llama.cpp`.)*
 
 ### Selective Runs
 

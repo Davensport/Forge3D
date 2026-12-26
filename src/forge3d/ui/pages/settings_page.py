@@ -56,6 +56,22 @@ class SettingsPage(QWidget):
         self.vram_budget.setSuffix(" MiB")
         self.vram_budget.setValue(settings.gpu_vram_budget_mb)
 
+        self.vram_reserve = QSpinBox()
+        self.vram_reserve.setRange(512, 16384)
+        self.vram_reserve.setSingleStep(256)
+        self.vram_reserve.setSuffix(" MiB")
+        self.vram_reserve.setValue(settings.gpu_vram_reserve_mb)
+
+        self.vision_backend = QComboBox()
+        self.vision_backend.addItem("llama.cpp CUDA GGUF (Recommended)", "llamacpp_local")
+        self.vision_backend.addItem("Transformers .venv-vision (Alt)", "transformers_vision_local")
+        vidx = self.vision_backend.findData(settings.vision_backend_type)
+        if vidx >= 0:
+            self.vision_backend.setCurrentIndex(vidx)
+
+        self.llama_server_path = self._path_picker(settings.llama_server_path, is_file=True)
+        self.llama_server_path[1].setPlaceholderText("Auto-detect H:\\Forge3D\\Models\\runtime\\llama_cpp_bin\\llama-server.exe")
+
         self.pref_mode = QComboBox()
         self.pref_mode.addItem("Background Headless", "background")
         self.pref_mode.addItem("Live GUI", "live")
@@ -77,6 +93,9 @@ class SettingsPage(QWidget):
         form.addRow("Blender Executable:", self.blender_exe[0])
         form.addRow("Checkpoint Retention:", self.chk_retention)
         form.addRow("GPU VRAM Budget:", self.vram_budget)
+        form.addRow("GPU VRAM Reserve:", self.vram_reserve)
+        form.addRow("Vision Backend:", self.vision_backend)
+        form.addRow("llama-server.exe:", self.llama_server_path[0])
         form.addRow("Preferred Blender Mode:", self.pref_mode)
         form.addRow("", self.auto_chk)
         form.addRow("", self.auto_unload)
@@ -118,6 +137,9 @@ class SettingsPage(QWidget):
         self.settings.blender_executable = self.blender_exe[1].text().strip()
         self.settings.checkpoint_retention_count = self.chk_retention.value()
         self.settings.gpu_vram_budget_mb = self.vram_budget.value()
+        self.settings.gpu_vram_reserve_mb = self.vram_reserve.value()
+        self.settings.vision_backend_type = self.vision_backend.currentData()
+        self.settings.llama_server_path = self.llama_server_path[1].text().strip()
         self.settings.preferred_blender_mode = self.pref_mode.currentData()
         self.settings.auto_checkpoint_steps = self.auto_chk.isChecked()
         self.settings.auto_unload_ai_model = self.auto_unload.isChecked()

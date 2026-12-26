@@ -51,7 +51,11 @@ from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
 from forge3d.generation.job_runner import GenerationJobWorker
 from forge3d.generation.schemas import CandidateResult, GenerationJobResult, GenerationParams
 from forge3d.generation.validator import create_optional_cleaned_copy
+from forge3d.hardware.gpu_manager import GpuResourceManager
 from forge3d.hardware.monitor import HardwareMonitor
+from forge3d.inspection.job_runner import InspectionJobWorker
+from forge3d.inspection.schemas import AssetRegion, InspectionFinding, InspectionReport
+from forge3d.inspection.storage import save_inspection_report
 from forge3d.models.manager import ModelManagerService
 from forge3d.project.exporter import resolve_safe_export_path
 from forge3d.project.manager import ProjectManager
@@ -66,9 +70,13 @@ from forge3d.ui.pages.settings_page import SettingsPage
 from forge3d.ui.widgets.bottom_panel import BottomPanel
 from forge3d.ui.widgets.control_bar import ControlBar
 from forge3d.ui.widgets.left_panel import LeftPanel
+from forge3d.ui.widgets.regional_dialog import RegionalInspectionDialog
 from forge3d.ui.widgets.right_panel import RightPanel
 from forge3d.ui.widgets.studio_preview_dialog import BlenderStudioPreviewDialog
 from forge3d.ui.widgets.viewport_panel import ViewportPanel
+from forge3d.vision.backends.llamacpp_backend import LlamaCppVisionBackend
+from forge3d.vision.backends.transformers_backend import TransformersVisionBackend
+from forge3d.vision.inspector import VisionInspector
 
 logger = logging.getLogger(__name__)
 
@@ -142,9 +150,22 @@ class MainWindow(QMainWindow):
         self.settings = settings or AppSettings.load()
         self.bridge = BlenderBridge()
         self.ai_backend = Hunyuan3DLocalBackend(self.settings.resolve_ai_worker_python())
+        self.vision_backend = (
+            TransformersVisionBackend(self.settings.resolve_vision_worker_python())
+            if self.settings.vision_backend_type == "transformers_vision_local"
+            else LlamaCppVisionBackend(server_executable=self.settings.llama_server_path)
+        )
+        self.vision_inspector = VisionInspector(self.vision_backend)
+        self.gpu_manager = GpuResourceManager(
+            reserve_mb=float(self.settings.gpu_vram_reserve_mb),
+            budget_mb=float(self.settings.gpu_vram_budget_mb),
+        )
+        self.gpu_manager.register_unload_hook("generation", self.ai_backend.unload_model)
+        self.gpu_manager.register_unload_hook("vision", self.vision_backend.unload_model)
         self.project: ProjectManager | None = None
         self._worker: ProgressiveJobWorker | None = None
         self._gen_worker: GenerationJobWorker | None = None
+        self._insp_worker: InspectionJobWorker | None = None
         self._bg_tasks: list[BackgroundTaskWorker] = []
         self.auto_apply_recovery: bool = False
 
@@ -275,7 +296,7 @@ class MainWindow(QMainWindow):
             self._nav_buttons[key] = b
             nav_l.addWidget(b)
         nav_l.addStretch(1)
-        ver_lbl = QLabel(f"  Phase 2  •  v{__version__}")
+        ver_lbl = QLabel(f"  Phase 3  •  v{__version__}")
         ver_lbl.setObjectName("muted")
         ver_lbl.setStyleSheet("padding: 6px 10px;")
         nav_l.addWidget(ver_lbl)
@@ -378,6 +399,11 @@ class MainWindow(QMainWindow):
         rp.sync_manual_edits_clicked.connect(self.sync_manual_edits)
         rp.inspect_blender_clicked.connect(self.run_blender_inspection)
         rp.instructions_saved.connect(lambda _t: self.statusBar().showMessage("Instructions saved to project.", 3000))
+        ip = rp.inspection_panel
+        ip.inspect_requested.connect(self.start_inspection)
+        ip.cancel_inspection_requested.connect(self.cancel_inspection)
+        ip.regional_inspection_requested.connect(self.open_regional_inspection_dialog)
+        ip.focus_finding_requested.connect(self._on_focus_finding)
 
         bp = self.bottom_panel
         bp.restore_checkpoint_requested.connect(self.restore_checkpoint)
@@ -657,6 +683,99 @@ class MainWindow(QMainWindow):
             on_success=_on_ok,
             busy_message=f"Rendering Blender EEVEE studio preview for {mesh_path.name}…",
         )
+
+    # --- Phase 3 Inspection Workspace ---
+    def start_inspection(self, mode: str, category: AssetCategory, resolution: int) -> None:
+        mesh_path = self._current_active_mesh_path()
+        if mesh_path is None:
+            QMessageBox.information(self, "No Model Loaded", "Load or generate a 3D model first.")
+            return
+        if self._insp_worker and self._insp_worker.isRunning():
+            QMessageBox.information(self, "Inspection Active", "An inspection job is already running.")
+            return
+
+        svc = ModelManagerService(Path(self.settings.models_dir))
+        vis_entry = svc.get_model(self.settings.default_vision_model)
+        if vis_entry is not None and not vis_entry.installed:
+            vis_entry = None
+        if vis_entry is None:
+            inst = svc.list_installed_vision_models()
+            vis_entry = inst[0] if inst else None
+
+        cache_root = (
+            self.project.root_dir / "renders" / "inspection_cache"
+            if self.project is not None
+            else Path(os.environ.get("TEMP", ".")) / "forge3d_inspection_cache"
+        )
+        self.right_panel.inspection_panel.set_running(True)
+        self._insp_worker = InspectionJobWorker(
+            mesh_path=mesh_path,
+            mode=mode,
+            category=category,
+            render_resolution=resolution,
+            project=self.project,
+            blender_executable=self.settings.blender_executable,
+            cache_root=cache_root,
+            vision_inspector=self.vision_inspector if vis_entry is not None else None,
+            vision_model_entry=vis_entry,
+            models_dir=Path(self.settings.models_dir),
+            gpu_manager=self.gpu_manager,
+            parent=self,
+        )
+        self._insp_worker.stage_changed.connect(self.right_panel.inspection_panel.update_stage)
+        self._insp_worker.report_ready.connect(self._on_inspection_report_ready)
+        self._insp_worker.job_failed.connect(self._on_inspection_failed)
+        self._insp_worker.job_cancelled.connect(self._on_inspection_cancelled)
+        self._insp_worker.start()
+
+    def cancel_inspection(self) -> None:
+        if self._insp_worker and self._insp_worker.isRunning():
+            self._insp_worker.cancel()
+
+    def _on_inspection_report_ready(self, report: InspectionReport) -> None:
+        self.right_panel.inspection_panel.set_running(False)
+        self.right_panel.inspection_panel.set_report(report)
+        self.statusBar().showMessage(
+            f"Inspection finished: {len(report.findings)} finding(s) in {report.total_duration_seconds:.1f}s (VLM: {report.vision_status}).",
+            6000,
+        )
+
+    def _on_inspection_failed(self, msg: str) -> None:
+        self.right_panel.inspection_panel.set_running(False)
+        self.right_panel.inspection_panel.status_lbl.setText(f"Failed: {msg}")
+        QMessageBox.warning(self, "Inspection Failed", msg)
+
+    def _on_inspection_cancelled(self, msg: str) -> None:
+        self.right_panel.inspection_panel.set_running(False)
+        self.right_panel.inspection_panel.status_lbl.setText(msg)
+
+    def _on_focus_finding(self, finding: InspectionFinding) -> None:
+        if finding.focus_bounds_gltf and len(finding.focus_bounds_gltf) == 2:
+            self.viewport_panel.viewport.focus_bounds(
+                finding.focus_bounds_gltf[0],
+                finding.focus_bounds_gltf[1],
+            )
+        else:
+            self.viewport_panel.viewport.set_highlight_bounds(None)
+
+    def open_regional_inspection_dialog(self, report: InspectionReport) -> None:
+        storage_root = (
+            self.project.root_dir / "inspections" / report.report_id
+            if self.project is not None
+            else Path(os.environ.get("TEMP", ".")) / "forge3d_regional" / report.report_id
+        )
+        dlg = RegionalInspectionDialog(report, self.settings.blender_executable, storage_root, self)
+        dlg.focus_region_requested.connect(
+            lambda reg: (
+                self.viewport_panel.viewport.focus_bounds(reg.bounds_3d_gltf[0], reg.bounds_3d_gltf[1])
+                if reg.bounds_3d_gltf and len(reg.bounds_3d_gltf) == 2
+                else None
+            )
+        )
+        dlg.exec()
+        if self.project is not None:
+            save_inspection_report(report, project=self.project)
+        self.right_panel.inspection_panel.set_report(report)
 
     def _preview_and_go_workspace(self, path_str: str) -> None:
         self._load_asset_path(path_str)
@@ -963,8 +1082,28 @@ class MainWindow(QMainWindow):
         if entry is None:
             QMessageBox.warning(self, "Unknown Model", f"Model '{model_id}' not found in catalog.")
             return
+        if entry.model_role == "vision":
+            def _do_load_v() -> dict:
+                ok, msg, _unl = self.gpu_manager.ensure_capacity_for("vision", entry.estimated_vram_gb * 1024.0)
+                if not ok:
+                    raise RuntimeError(msg)
+                res = self.vision_backend.load_model(entry, Path(self.settings.models_dir))
+                self.gpu_manager.mark_loaded("vision", entry.model_id, backend_id=self.vision_backend.backend_id, estimated_vram_mb=entry.estimated_vram_gb * 1024.0)
+                return res
+
+            self._run_bg_task(
+                f"load_vision_{model_id}",
+                _do_load_v,
+                on_success=lambda res: (
+                    self.model_manager_page.refresh(),
+                    self.statusBar().showMessage(f"Loaded vision model {entry.display_name} in {res.get('load_seconds', 0):.1f}s.", 6000),
+                ),
+                busy_message=f"Loading vision model {entry.display_name}…",
+            )
+            return
 
         def _on_ok(res: dict) -> None:
+            self.gpu_manager.mark_loaded("generation", entry.model_id, backend_id=self.ai_backend.backend_id, estimated_vram_mb=entry.estimated_vram_gb * 1024.0, measured_vram_mb=float(res.get("vram_allocated_mb", 0.0)))
             self.model_manager_page.refresh()
             self.right_panel.generation_panel.refresh_models()
             msg = (
@@ -975,30 +1114,43 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(msg, 6000)
             QMessageBox.information(self, "Model Loaded", msg)
 
-        self._run_bg_task(
-            f"load_model_{model_id}",
-            lambda: self.ai_backend.load_model(
+        def _do_load_g() -> dict:
+            ok, msg, _unl = self.gpu_manager.ensure_capacity_for("generation", entry.estimated_vram_gb * 1024.0)
+            if not ok:
+                raise RuntimeError(msg)
+            return self.ai_backend.load_model(
                 entry,
                 Path(self.settings.models_dir),
                 low_vram_offload=self.settings.low_vram_cpu_offload,
-            ),
+            )
+
+        self._run_bg_task(
+            f"load_model_{model_id}",
+            _do_load_g,
             on_success=_on_ok,
             busy_message=f"Loading {entry.display_name} into VRAM…",
         )
 
     def _unload_ai_model(self) -> None:
         def _on_ok(res: dict) -> None:
+            self.gpu_manager.mark_unloaded("generation")
+            self.gpu_manager.mark_unloaded("vision")
             self.model_manager_page.refresh()
             self.right_panel.generation_panel.refresh_models()
-            msg = f"Unloaded AI model (VRAM free: {res.get('vram_free_mb', 'n/a')} MiB)."
+            msg = f"Unloaded AI models (VRAM free: {res.get('vram_free_mb', 'n/a')} MiB)."
             logger.info(msg)
             self.statusBar().showMessage(msg, 5000)
 
+        def _do_unload() -> dict:
+            r = self.ai_backend.unload_model()
+            self.vision_backend.unload_model()
+            return r
+
         self._run_bg_task(
             "unload_ai_model",
-            lambda: self.ai_backend.unload_model(),
+            _do_unload,
             on_success=_on_ok,
-            busy_message="Unloading AI model from VRAM…",
+            busy_message="Unloading AI models from VRAM…",
         )
 
     def start_ai_generation(self, params: GenerationParams) -> None:
@@ -1196,20 +1348,26 @@ class MainWindow(QMainWindow):
     def emergency_stop(self) -> None:
         if self._gen_worker and self._gen_worker.isRunning():
             self._gen_worker.cancel()
+        if self._insp_worker and self._insp_worker.isRunning():
+            self._insp_worker.cancel()
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
         killed_bl = self.bridge.emergency_stop()
         killed_ai = self.ai_backend.emergency_stop()
+        killed_vis = self.vision_backend.emergency_stop()
+        self.gpu_manager.mark_unloaded("generation")
+        self.gpu_manager.mark_unloaded("vision")
         self._update_blender_ui_state()
         self.right_panel.generation_panel.set_running(False)
         self.right_panel.generation_panel.finish_progress(ok=False, cancelled=True)
+        self.right_panel.inspection_panel.set_running(False)
         self.bottom_panel.set_job_summary("Cancelled by Emergency Stop.", completed=False)
         self.model_manager_page.refresh()
         self.right_panel.generation_panel.refresh_models()
         self.control_bar.set_job_state("cancelled")
         msg = (
-            f"Emergency Stop terminated {killed_bl} owned Blender process(es) and "
-            f"{killed_ai} owned AI worker process(es). Last checkpoint preserved."
+            f"Emergency Stop terminated {killed_bl} Blender, {killed_ai} AI gen, and "
+            f"{killed_vis} vision worker process(es). Last checkpoint preserved."
         )
         logger.warning(msg)
         self.statusBar().showMessage(msg, 6000)
@@ -1320,6 +1478,8 @@ class MainWindow(QMainWindow):
         self.settings = new_settings
         self.ai_backend.worker_python = new_settings.resolve_ai_worker_python()
         self.bottom_panel.set_vram_budget(new_settings.gpu_vram_budget_mb)
+        self.gpu_manager.budget_mb = float(new_settings.gpu_vram_budget_mb)
+        self.gpu_manager.reserve_mb = float(new_settings.gpu_vram_reserve_mb)
         self.library_page.settings = new_settings
         self.model_manager_page.settings = new_settings
         self.model_manager_page.refresh()
@@ -1378,7 +1538,12 @@ class MainWindow(QMainWindow):
             self._hw_monitor.stop()
             self._hw_monitor.wait(1500)
 
+        if self._insp_worker and self._insp_worker.isRunning():
+            self._insp_worker.cancel()
+            self._insp_worker.wait(1500)
+
         self.ai_backend.shutdown()
+        self.vision_backend.shutdown()
 
         if self.bridge.is_connected:
             self.bridge.disconnect(graceful=True)

@@ -125,11 +125,12 @@ def _align_render_to_reference(
     s_w = ref_w / ren_w
     s0 = 0.5 * (s_h + s_w)
 
-    # Evaluate on a downsampled canvas for speed
+    # Evaluate on a downsampled canvas using the SAME pixel scale factor for both ref and render
     work_scale = min(1.0, 192.0 / max(rh, rw))
     wh, ww = max(32, int(round(rh * work_scale))), max(32, int(round(rw * work_scale)))
+    rsh, rsw = max(16, int(round(ren_mask.shape[0] * work_scale))), max(16, int(round(ren_mask.shape[1] * work_scale)))
     ref_sm = cv2.resize(ref_mask.astype(np.uint8) * 255, (ww, wh), interpolation=cv2.INTER_NEAREST) > 127
-    ren_sm = cv2.resize(ren_mask.astype(np.uint8) * 255, (ww, wh), interpolation=cv2.INTER_NEAREST) > 127
+    ren_sm = cv2.resize(ren_mask.astype(np.uint8) * 255, (rsw, rsh), interpolation=cv2.INTER_NEAREST) > 127
 
     best_iou = -1.0
     best_params = (s0, ref_cx - s0 * ren_cx, ref_cy - s0 * ren_cy)

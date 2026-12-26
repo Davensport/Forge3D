@@ -849,7 +849,7 @@ class GLViewportWidget(QOpenGLWidget):
             return
         GL.glEnable(GL.GL_BLEND)
         GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
-        GL.glLineWidth(2.0)
+        GL.glLineWidth(1.0)
         self._line_prog.bind()
         GL.glUniformMatrix4fv(self._line_prog.uniformLocation("u_mvp"), 1, GL.GL_FALSE, mvp_col_major)
         GL.glUniform1f(self._line_prog.uniformLocation("u_opacity"), 1.0)

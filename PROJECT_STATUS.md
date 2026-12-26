@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 2.1 — Application Freeze Fix & Real-World Desktop Validation *(Complete & Verified on RTX 4070 Ti SUPER)*  
+**Current Phase**: Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis *(Milestones 3A–3D Complete & Verified; Milestone 3E Pending VLM Weight Download Approval)*  
 **Last Updated**: 2026-12-26  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
@@ -54,6 +54,13 @@
 - `H:\Forge3D\Projects\Phase2_Asymmetric_Benchmark`: `0.13 GiB` (`0.14 GB`)
 - Free disk space: `D:` `857.70 GiB`, `H:` `1,851.42 GiB`
 
+### Phase 3 — Local AI Vision, Inspection & Visual Quality Analysis (3A–3D Complete; 3E Awaiting VLM Weight Approval)
+- [x] **3A — Standardized Rendering & Viewport/UI Upgrades**: 10-angle nondestructive Blender 5.2 inspection suite (`clay`, `silhouette`, 16-bit linear `depth`, `normal`, `ao`, `wireframe`, `original_material`) with content-addressed cache and `cameras.json`; 5 viewport lighting presets + Clay shader + exposure + grid-below-asset + fixed progress/ETA resets + on-demand Blender EEVEE Studio Preview.
+- [x] **3B — Deterministic Geometry & Reference Comparison**: `O(F)` / `O(F log F)` topology inspection (confirmed defects vs possible floaters) + isotropic silhouette registration (fixed 1024-vs-512 scale mismatch bug!), Red/Blue missing/excess overlays, and left/right asymmetry consistency checking.
+- [x] **3C — Regions, Reporting, Scoring & Inspect UI**: Depth-aware 2D→3D projection (strictly excluding occluded back faces), manual rectangular ROI dialog & regional ref provenance, Pydantic schemas, SQLite `inspections` table, JSON/HTML export, transparent 8-indicator Quality Scorecard (`N/A` when unmeasured), candidate report diffs, read-only Phase 4/4.5 agent interfaces, and full `InspectionPanel` workspace.
+- [x] **3D — GPU Resource Manager & Local VLM Architecture**: `GpuResourceManager` (sequential VRAM unloading, reserve, pinning, OOM recovery), interchangeable `VisionBackendAdapter` (`LlamaCppVisionBackend` + `TransformersVisionBackend` + `.venv-vision` script), category-specific anti-hallucination prompts, bounded-retry structured JSON validation, `.gguf` header checks, and Model Manager/Settings wiring. **No VLM weights or `llama.cpp` binaries downloaded yet.**
+- [ ] **3E — Real Local VLM Benchmarks**: Gated on explicit user approval to download `Qwen/Qwen3-VL-8B-Instruct-GGUF` (`9.19 GiB`) + `llama.cpp` CUDA 12.4 runtime (`747.5 MiB`).
+
 ## Retained Known Backlog Items (from Phase 1.1 & Phase 2)
 
 - Transparency sorting artifacts in Forge3D's custom viewport when viewing layered glass and liquid materials
@@ -63,4 +70,4 @@
 
 ## Next Gate
 
-Do **not** begin Phase 3 until Phase 2 results are reviewed and approved.
+Milestones 3A–3D are complete and verified (**47/47 offscreen + 3/3 real-GPU desktop GL tests pass; `max_stall_ms=196.2 ms`, `0` stalls > 250ms, `0` GL errors**). Awaiting explicit user confirmation to download Qwen3-VL weights and `llama.cpp` runtime before running **Milestone 3E** real local vision benchmarks. Do **not** begin Phase 4 or Phase 4.5.

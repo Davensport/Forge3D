@@ -44,6 +44,12 @@ class ModelManagerService:
     def list_installed_phase2_models(self) -> list[LocalModelEntry]:
         return [m for m in self.list_models() if m.installable_in_phase2 and m.installed]
 
+    def list_vision_models(self, gpu_vram_gb: float = 16.0) -> list[LocalModelEntry]:
+        return [m for m in self.list_models(gpu_vram_gb=gpu_vram_gb) if m.model_role == "vision"]
+
+    def list_installed_vision_models(self, gpu_vram_gb: float = 16.0) -> list[LocalModelEntry]:
+        return [m for m in self.list_vision_models(gpu_vram_gb=gpu_vram_gb) if m.installed]
+
     def build_download_plan(self, model_id: str) -> DownloadPlan:
         entry = self.get_model(model_id)
         if entry is None:

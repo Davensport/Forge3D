@@ -189,7 +189,7 @@ class ModelManagerPage(QWidget):
 
             if loaded_id and e.model_id == loaded_id:
                 st_txt, st_col = "Loaded in VRAM", ACCENT_TEAL
-            elif not e.installable_in_phase2:
+            elif not e.installable_in_current_phase:
                 st_txt, st_col = e.phase_available, TEXT_MUTED
             else:
                 st_txt, st_col = status_labels.get(e.install_status, (e.install_status, TEXT_MUTED))
@@ -240,18 +240,20 @@ class ModelManagerPage(QWidget):
             self.open_dir_btn.setEnabled(e is not None)
             return
 
-        can_install = e.installable_in_phase2 and not e.installed
+        can_install = e.installable_in_current_phase and not e.installed
         self.install_btn.setEnabled(can_install and e.install_status != "partial_download")
-        self.resume_btn.setEnabled(e.installable_in_phase2 and e.install_status == "partial_download")
-        self.verify_btn.setEnabled(e.installable_in_phase2 and e.installed)
-        self.load_btn.setEnabled(e.installable_in_phase2 and e.installed and loaded_id != e.model_id)
+        self.resume_btn.setEnabled(e.installable_in_current_phase and e.install_status == "partial_download")
+        self.verify_btn.setEnabled(e.installable_in_current_phase and e.installed)
+        self.load_btn.setEnabled(
+            e.installable_in_current_phase and e.installed and e.model_role != "runtime" and loaded_id != e.model_id
+        )
         self.unload_btn.setEnabled(bool(loaded_id))
-        self.remove_btn.setEnabled(e.install_status != "not_installed" and e.installable_in_phase2)
+        self.remove_btn.setEnabled(e.install_status != "not_installed" and e.installable_in_current_phase)
         self.open_dir_btn.setEnabled(True)
 
     def _on_install(self) -> None:
         e = self._selected_entry()
-        if e is None or not e.installable_in_phase2:
+        if e is None or not e.installable_in_current_phase:
             return
         svc = self._service()
         plan = svc.build_download_plan(e.model_id)

@@ -151,6 +151,13 @@ def test_reference_comparison_exact_missing_excess_and_overlay(tmp_path: Path) -
     assert res_ok.silhouette_iou > 0.98
     assert not res_ok.low_confidence
 
+    # Exact match at mismatched resolutions (1024px ref vs 512px render) -> IoU ~= 1.0
+    ref_hi = _make_rgba_silhouette(tmp_path / "ref_hi.png", [(320, 160, 704, 880)], size=1024)
+    ren_lo = _make_rgba_silhouette(tmp_path / "ren_lo.png", [(160, 80, 352, 440)], size=512)
+    res_mm = compare_view_silhouette("front", ref_hi, ren_lo, overlay_output_path=tmp_path / "ov_mm.png")
+    assert res_mm.silhouette_iou > 0.96, f"Expected IoU>0.96 across 1024 vs 512, got {res_mm.silhouette_iou}"
+    assert not res_mm.low_confidence
+
     # Missing right protrusion -> Red pixels in overlay
     ref_m = _make_rgba_silhouette(tmp_path / "ref_m.png", [(70, 50, 150, 210), (150, 90, 225, 165)])
     ren_m = _make_rgba_silhouette(tmp_path / "ren_m.png", [(70, 50, 150, 210)])

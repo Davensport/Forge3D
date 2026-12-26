@@ -117,13 +117,6 @@ class ViewportPanel(QFrame):
         bar1.addWidget(frame_btn)
 
         bar1.addStretch(1)
-        self.studio_preview_btn = QPushButton("Blender Preview")
-        self.studio_preview_btn.setObjectName("toolbarBtn")
-        self.studio_preview_btn.setToolTip("Render an on-demand Blender 5.2 EEVEE studio preview (separate from OpenGL viewport)")
-        self.studio_preview_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self.studio_preview_btn.clicked.connect(self.studio_preview_requested.emit)
-        bar1.addWidget(self.studio_preview_btn)
-
         import_btn = QPushButton("Import")
         import_btn.setObjectName("toolbarBtn")
         import_btn.setIcon(make_icon("import"))
@@ -277,6 +270,12 @@ class ViewportPanel(QFrame):
         bar3.addWidget(self.grid_below_chk)
 
         bar3.addStretch(1)
+        self.studio_preview_btn = QPushButton("Blender Preview")
+        self.studio_preview_btn.setObjectName("toolbarBtn")
+        self.studio_preview_btn.setToolTip("Render an on-demand Blender 5.2 EEVEE studio preview (separate from OpenGL viewport)")
+        self.studio_preview_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.studio_preview_btn.clicked.connect(self.studio_preview_requested.emit)
+        bar3.addWidget(self.studio_preview_btn)
         root.addLayout(bar3)
 
         # Modern OpenGL 3.3 Core viewport

@@ -85,6 +85,24 @@ def validate_safetensors_header(path: Path) -> tuple[bool, str]:
         return False, f"Safetensors header check failed: {exc}"
 
 
+def validate_gguf_header(path: Path) -> tuple[bool, str]:
+    """Verify GGUF binary framing (magic bytes 'GGUF' + version uint32 + tensor count uint64)."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 24:
+            return False, f"File too small to be valid GGUF ({file_size} bytes)."
+        with path.open("rb") as fh:
+            magic = fh.read(4)
+            if magic != b"GGUF":
+                return False, f"Invalid GGUF magic bytes: {magic!r}."
+            ver, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
+            if ver not in (2, 3):
+                return False, f"Unexpected GGUF version: {ver}."
+            return True, f"Valid GGUF v{ver} header ({n_tensors} tensors, {n_kv} kv entries)."
+    except Exception as exc:
+        return False, f"GGUF header check failed: {exc}"
+
+
 def verify_model_installation(
     entry: LocalModelEntry,
     models_dir: Path,
@@ -124,6 +142,12 @@ def verify_model_installation(
 
         if fpath.suffix.lower() == ".safetensors":
             hdr_ok, hdr_msg = validate_safetensors_header(fpath)
+            rec["header_ok"] = hdr_ok
+            rec["header_msg"] = hdr_msg
+            if not hdr_ok:
+                errors.append(f"{spec.rel_path}: {hdr_msg}")
+        elif fpath.suffix.lower() == ".gguf":
+            hdr_ok, hdr_msg = validate_gguf_header(fpath)
             rec["header_ok"] = hdr_ok
             rec["header_msg"] = hdr_msg
             if not hdr_ok:

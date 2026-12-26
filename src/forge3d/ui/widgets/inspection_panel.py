@@ -158,10 +158,13 @@ class InspectionPanel(QWidget):
 
         opt_row = QHBoxLayout()
         self.profile_combo = QComboBox()
+        self.profile_combo.setMinimumContentsLength(6)
+        self.profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for c in AssetCategory:
             self.profile_combo.addItem(c.value.title(), c)
         self.profile_combo.setToolTip("Category-specific inspection profile")
         self.res_combo = QComboBox()
+        self.res_combo.setMinimumWidth(68)
         for r in (512, 1024, 2048):
             self.res_combo.addItem(f"{r}px", r)
         opt_row.addWidget(QLabel("Profile:"))
@@ -175,35 +178,49 @@ class InspectionPanel(QWidget):
         cv.addWidget(self.inspect_current_btn)
 
         r1 = QHBoxLayout()
-        self.quick_geo_btn = QPushButton("Quick Geometry")
+        r1.setSpacing(4)
+        self.quick_geo_btn = QPushButton("Quick Geom")
         self.ref_cmp_btn = QPushButton("Ref Compare")
         self.quick_geo_btn.clicked.connect(lambda: self._emit_inspect("quick_geometry"))
         self.ref_cmp_btn.clicked.connect(lambda: self._emit_inspect("reference_comparison"))
-        r1.addWidget(self.quick_geo_btn)
-        r1.addWidget(self.ref_cmp_btn)
+        for b in (self.quick_geo_btn, self.ref_cmp_btn):
+            b.setObjectName("cardBtn")
+            b.setMinimumWidth(0)
+        r1.addWidget(self.quick_geo_btn, 1)
+        r1.addWidget(self.ref_cmp_btn, 1)
         cv.addLayout(r1)
 
         r2 = QHBoxLayout()
+        r2.setSpacing(4)
         self.full_ai_btn = QPushButton("Full AI Inspect")
-        self.regional_btn = QPushButton("Regions / ROI…")
+        self.regional_btn = QPushButton("Regions…")
         self.full_ai_btn.clicked.connect(lambda: self._emit_inspect("full"))
         self.regional_btn.clicked.connect(self._on_regional)
-        r2.addWidget(self.full_ai_btn)
-        r2.addWidget(self.regional_btn)
+        for b in (self.full_ai_btn, self.regional_btn):
+            b.setObjectName("cardBtn")
+            b.setMinimumWidth(0)
+        r2.addWidget(self.full_ai_btn, 1)
+        r2.addWidget(self.regional_btn, 1)
         cv.addLayout(r2)
 
         r3 = QHBoxLayout()
+        r3.setSpacing(4)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("dangerBtn")
         self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setMinimumWidth(0)
         self.cancel_btn.clicked.connect(self.cancel_inspection_requested.emit)
         self.history_btn = QPushButton("History")
+        self.history_btn.setObjectName("cardBtn")
+        self.history_btn.setMinimumWidth(0)
         self.history_btn.clicked.connect(self._on_history)
         self.export_btn = QPushButton("Export…")
+        self.export_btn.setObjectName("cardBtn")
+        self.export_btn.setMinimumWidth(0)
         self.export_btn.clicked.connect(self._on_export)
-        r3.addWidget(self.cancel_btn)
-        r3.addWidget(self.history_btn)
-        r3.addWidget(self.export_btn)
+        r3.addWidget(self.cancel_btn, 1)
+        r3.addWidget(self.history_btn, 1)
+        r3.addWidget(self.export_btn, 1)
         cv.addLayout(r3)
 
         self.status_lbl = QLabel("Idle — select a model and run an inspection.")
@@ -241,52 +258,57 @@ class InspectionPanel(QWidget):
         sf.addRow(self.inspect_btn)
         v.addWidget(sgrp)
 
-        # --- Quality Indicators ---
+        # --- Quality Indicators (single-column form prevents horizontal clipping in narrow dock) ---
         qgrp = QGroupBox("Quality Indicators (Measured / N/A)")
-        qg = QGridLayout(qgrp)
-        qg.setSpacing(4)
+        qg = QFormLayout(qgrp)
+        qg.setSpacing(3)
         ind_defs = (
-            ("mesh_integrity", "Mesh Integrity"),
-            ("silhouette_agreement", "Silhouette"),
-            ("proportion_agreement", "Proportions"),
-            ("feature_completeness", "Features"),
-            ("surface_definition", "Surface Detail"),
-            ("symmetry_consistency", "Symmetry"),
-            ("polygon_efficiency", "Poly Efficiency"),
-            ("game_readiness", "Game Ready"),
+            ("mesh_integrity", "Mesh Integrity:"),
+            ("silhouette_agreement", "Silhouette:"),
+            ("proportion_agreement", "Proportions:"),
+            ("feature_completeness", "Features:"),
+            ("surface_definition", "Surface Detail:"),
+            ("symmetry_consistency", "Symmetry:"),
+            ("polygon_efficiency", "Poly Efficiency:"),
+            ("game_readiness", "Game Ready:"),
         )
-        for idx, (ikey, ilbl) in enumerate(ind_defs):
-            name_l = QLabel(f"{ilbl}:")
-            name_l.setObjectName("muted")
+        for ikey, ilbl in ind_defs:
             val_l = QLabel("N/A")
+            val_l.setWordWrap(True)
             val_l.setStyleSheet("font-weight:600;")
             self._ind_labels[ikey] = val_l
-            qg.addWidget(name_l, idx // 2, (idx % 2) * 2)
-            qg.addWidget(val_l, idx // 2, (idx % 2) * 2 + 1)
+            qg.addRow(ilbl, val_l)
         v.addWidget(qgrp)
 
         # --- Findings List & Filter ---
         fgrp = QGroupBox("Findings")
         fv = QVBoxLayout(fgrp)
         flt = QHBoxLayout()
+        flt.setSpacing(3)
         self.sev_filter = QComboBox()
+        self.sev_filter.setMinimumContentsLength(4)
+        self.sev_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.sev_filter.addItem("All Sev", "")
         for s in FindingSeverity:
             self.sev_filter.addItem(s.value.title(), s.value)
         self.sev_filter.currentIndexChanged.connect(self._apply_filters)
         self.src_filter = QComboBox()
+        self.src_filter.setMinimumContentsLength(4)
+        self.src_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.src_filter.addItem("All Src", "")
         self.src_filter.addItem("Geometry", "measured_geometry")
         self.src_filter.addItem("Reference", "quantitative_reference")
         self.src_filter.addItem("AI Vision", "ai_visual_inference")
         self.src_filter.currentIndexChanged.connect(self._apply_filters)
         self.sort_combo = QComboBox()
-        self.sort_combo.addItem("Sort: Severity", "severity")
-        self.sort_combo.addItem("Sort: Confidence", "confidence")
+        self.sort_combo.setMinimumContentsLength(4)
+        self.sort_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.sort_combo.addItem("Severity", "severity")
+        self.sort_combo.addItem("Confidence", "confidence")
         self.sort_combo.currentIndexChanged.connect(self._apply_filters)
-        flt.addWidget(self.sev_filter)
-        flt.addWidget(self.src_filter)
-        flt.addWidget(self.sort_combo)
+        flt.addWidget(self.sev_filter, 1)
+        flt.addWidget(self.src_filter, 1)
+        flt.addWidget(self.sort_combo, 1)
         fv.addLayout(flt)
 
         self.findings_list = QListWidget()
@@ -310,28 +332,31 @@ class InspectionPanel(QWidget):
         imgs.addWidget(self.ev_ren)
         ev.addLayout(imgs)
 
-        ov_row = QHBoxLayout()
         self.ov_toggle = QCheckBox("Overlay (Red=Miss, Blue=Excess)")
         self.ov_toggle.setChecked(True)
         self.ov_toggle.toggled.connect(self._sync_overlay)
+        ev.addWidget(self.ov_toggle)
+        ov_row = QHBoxLayout()
+        ov_row.addWidget(QLabel("Opacity:"))
         self.ov_slider = QSlider(Qt.Orientation.Horizontal)
         self.ov_slider.setRange(0, 100)
         self.ov_slider.setValue(65)
         self.ov_slider.valueChanged.connect(self._sync_overlay)
-        ov_row.addWidget(self.ov_toggle)
-        ov_row.addWidget(self.ov_slider)
+        ov_row.addWidget(self.ov_slider, 1)
         ev.addLayout(ov_row)
 
         rev_row = QHBoxLayout()
+        rev_row.setSpacing(3)
         b_conf = QPushButton("Confirm")
         b_dism = QPushButton("Dismiss")
-        b_need = QPushButton("Needs Evidence")
+        b_need = QPushButton("Evidence?")
         b_conf.clicked.connect(lambda: self._update_selected_status(FindingStatus.CONFIRMED))
         b_dism.clicked.connect(lambda: self._update_selected_status(FindingStatus.DISMISSED))
         b_need.clicked.connect(lambda: self._update_selected_status(FindingStatus.NEEDS_ADDITIONAL_EVIDENCE))
         for b in (b_conf, b_dism, b_need):
             b.setObjectName("cardBtn")
-            rev_row.addWidget(b)
+            b.setMinimumWidth(0)
+            rev_row.addWidget(b, 1)
         ev.addLayout(rev_row)
         v.addWidget(egrp)
 
