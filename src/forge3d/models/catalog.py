@@ -426,7 +426,7 @@ def get_model_catalog(models_dir: Path | None = None, gpu_vram_gb: float = 16.0)
                 ),
             ],
             estimated_download_gb=9.19,
-            estimated_vram_gb=11.8,
+            estimated_vram_gb=10.8,
             license_name="Apache 2.0",
             license_url="https://www.apache.org/licenses/LICENSE-2.0",
             license_notes="Permissive open-source license suitable for research and commercial use.",

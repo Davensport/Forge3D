@@ -84,7 +84,25 @@ Both models ran identically on the same v2 `1024×1024` renders, mid-gray compos
 - **Chest L/R 4-image call (`2.39s`)**: Cross-image visual-prior leak caused `RIGHT_CLAY` to echo `RIGHT_REF` (`"No diamond"`).
 - **Chest single-image-per-call (`0.57–0.73s` each)**: **100% accurate** — `LEFT_CLAY` = Yes diamond + no plank grooves; `RIGHT_CLAY` = **Yes diamond** + no plank grooves; `RIGHT_REF` = **No diamond** + clear plank grooves.
 
-**Conclusion**: `Qwen3-VL-8B-Instruct Q8_0` has vastly better speed, VRAM/RAM headroom, and visual acuity — the multi-image `findings: []` prompt design is the bottleneck, motivating a single-image **Observe-Then-Compare** pipeline before declaring Phase 3 production-complete.
+**Conclusion**: `Qwen3-VL-8B-Instruct Q8_0` has vastly better speed, VRAM/RAM headroom, and visual acuity — the multi-image `findings: []` prompt design is the bottleneck, motivating the 3-stage **Observe-Then-Compare** pipeline evaluated below.
+
+### Milestone 3E v3 — 3-Stage Observe-Then-Compare Validation (`scripts/run_phase3e_observe_compare_validation.py`, `Qwen3-VL-8B Q8_0`, `mmproj_offload=True`, `pipeline_version=3`)
+
+- **Resource Envelope**: Load `18.04s`; peak VRAM **`14,660 MiB`** (`1,402 MiB` free); peak System RAM **`31,377 MiB`** (`server_rss=8.32 GiB`); post-shutdown VRAM `3,047 MiB` (`0` orphans); **100% schema compliance (`0` retries, `0` grammar fallbacks)**.
+- **Warm `ObservationCache` Effectiveness (`Treasure Chest`)**: Cold `196.9s` (`s1=146.5s`) → Warm **`14.8s`** (`s1=0.59s`, `22 hits / 0 misses`, **`13.3×` speedup**).
+- **Battery A — Blind 4-Project Benchmarks**:
+
+| Project | s1 (s) | s2 (s) | s3 (s) | Total (s) | Obs / Diffs | Stage 3 Verdicts | Final Findings | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| Treasure Chest Test | 146.5 | 8.7 | 41.8 | 196.9 | 16 / 3 | `confirmed: 1, rejected: 2` | 1 | **FP**: `lid (front)`; **Stage 1+2A CAUGHT duplicated `upper emblem (right)` (`unintentional_symmetry`)**, then **Stage 3 wrongly rejected it** |
+| Drake Creature Test | 202.5 | 5.9 | 31.1 | 239.5 | 16 / 1 | `confirmed: 1` | 1 | **TP**: `missing_component` — teeth absent in clay render (`0.95`); missed eyes/mouth/scales/claws |
+| Scout Human Test | 189.5 | 2.3 | 0.0 | 191.9 | 16 / 0 | `{}` | 0 | **FN**: missed face/fused fingers/boots (Stage 2A synonym gap + Stage 2B `[]` shortcut) |
+| Scout Head Test | 110.9 | 1.6 | 0.0 | 112.4 | 12 / 0 | `{}` | 0 | **FN**: missed eye softness / floating hair specks |
+
+- **Battery B — Negative Control**: `scout_head_identical_clay_self`: `0` diffs, `0` findings (**100% specificity**).
+- **Battery C — Unseen Synthetic 3D Variations**: `clean_asym_control`: **`0` findings** (PASS); `missing_component`, `duplicated_asymmetry`, `fused_geometry`: **`0` findings each** (`0/3` recall — free-form Stage 1 component names broke Stage 2A matching and Stage 2B emitted `suspected_findings: []`).
+- **Battery D — Controlled Ablation (`Treasure Chest L/R`)**: 4-image paired plain text = **`3/4`** (wrongly echoed `Ref R`'s `"No diamond"` onto `Clay R`); **1-image isolated plain text = `4/4` (`100%` accurate)**.
+- **Verdict**: Architecture eliminates cross-image prior leakage and proves strong caching/specificity, **but Phase 3 is NOT yet production-ready** (`50%` blind precision, `~8–10%` blind recall, `0/3` synthetic defect recall). Next iteration: fixed canonical observation slot keys + mandatory per-slot deterministic diff + targeted feature-presence verification (never equating omission with contradiction).
 
 ### Selective Runs
 

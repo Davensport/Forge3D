@@ -226,6 +226,8 @@ class InspectionFinding(BaseModel):
     recommended_correction: str = ""
     suggested_blender_tool: str = ""
     status: FindingStatus = FindingStatus.UNREVIEWED
+    verification_status: Literal["unverified", "confirmed", "probable", "uncertain", "rejected"] = "unverified"
+    evidence_provenance: list[str] = Field(default_factory=list)
     reviewer_notes: str = ""
 
 

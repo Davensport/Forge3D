@@ -222,19 +222,38 @@ class InspectionJobWorker(QThread):
             if self.mode == "full":
                 self._check_cancel()
                 if self.vision_inspector is not None and self.vision_model_entry is not None and self.models_dir is not None:
-                    self.stage_changed.emit("Running local AI vision-language inspection…", 3, total_steps)
+                    self.stage_changed.emit("Running local AI Observe-Then-Compare inspection…", 3, total_steps)
                     try:
-                        v_out = self.vision_inspector.inspect_asset(
-                            entry=self.vision_model_entry,
-                            models_dir=self.models_dir,
-                            category=self.category,
-                            reference_paths=ref_paths,
-                            render_result=render_res,
-                            mesh_path=self.mesh_path,
-                            geometry_summary=geo,
-                            gpu_manager=self.gpu_manager,
-                            cancel_event=self._cancel_event,
-                        )
+                        oc_fn = getattr(self.vision_inspector, "inspect_asset_observe_compare", None)
+                        if callable(oc_fn) and render_res is not None:
+                            v_out = oc_fn(
+                                entry=self.vision_model_entry,
+                                models_dir=self.models_dir,
+                                category=self.category,
+                                reference_paths=ref_paths,
+                                render_result=render_res,
+                                mesh_path=self.mesh_path,
+                                geometry_summary=geo,
+                                comparison=comp,
+                                blender_executable=self.blender_executable,
+                                cache_dir=eff_cache / render_res.cache_key / "observe_compare",
+                                gpu_manager=self.gpu_manager,
+                                enable_closeup_renders=bool(self.blender_executable),
+                                cancel_event=self._cancel_event,
+                                progress_cb=lambda m: self.stage_changed.emit(m, 3, total_steps),
+                            )
+                        else:
+                            v_out = self.vision_inspector.inspect_asset(
+                                entry=self.vision_model_entry,
+                                models_dir=self.models_dir,
+                                category=self.category,
+                                reference_paths=ref_paths,
+                                render_result=render_res,
+                                mesh_path=self.mesh_path,
+                                geometry_summary=geo,
+                                gpu_manager=self.gpu_manager,
+                                cancel_event=self._cancel_event,
+                            )
                         vision_status = "completed"
                         vision_model_id = v_out.model_id
                         vision_backend_id = v_out.backend_id

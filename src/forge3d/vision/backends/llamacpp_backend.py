@@ -65,7 +65,12 @@ def build_multimodal_messages(
     system_prompt: str,
     user_prompt: str,
 ) -> list[dict[str, Any]]:
-    """Interleave short text labels between images to prevent multi-image token merging quirks in llama.cpp."""
+    """Interleave short text labels between images; use plain string content for text-only calls."""
+    if not labeled_images:
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
     content: list[dict[str, Any]] = []
     for idx, (label, path) in enumerate(labeled_images, start=1):
         content.append({"type": "text", "text": f"[Image {idx}: {label}]"})

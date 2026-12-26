@@ -712,3 +712,42 @@ class VisionInspector:
             retries_used=retries,
             raw_response=raw_text,
         )
+
+    def inspect_asset_observe_compare(
+        self,
+        *,
+        entry: LocalModelEntry,
+        models_dir: Path,
+        category: AssetCategory,
+        reference_paths: dict[str, Path],
+        render_result: InspectionRenderResult,
+        mesh_path: Path | None = None,
+        geometry_summary: GeometryInspectionResult | None = None,
+        comparison: Any = None,
+        blender_executable: str = "",
+        cache_dir: Path | None = None,
+        gpu_manager: GpuResourceManager | None = None,
+        enable_closeup_renders: bool = False,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Any = None,
+    ):
+        """Run the 3-stage Observe-Then-Compare inspection pipeline (single-image isolation)."""
+        from forge3d.vision.observe_compare import run_observe_then_compare
+
+        return run_observe_then_compare(
+            backend=self.backend,
+            entry=entry,
+            models_dir=models_dir,
+            category=category,
+            reference_paths=reference_paths,
+            render_result=render_result,
+            mesh_path=mesh_path,
+            geometry_summary=geometry_summary,
+            comparison=comparison,
+            blender_executable=blender_executable,
+            cache_dir=cache_dir,
+            gpu_manager=gpu_manager,
+            enable_closeup_renders=enable_closeup_renders,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+        )

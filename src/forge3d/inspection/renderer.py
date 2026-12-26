@@ -57,7 +57,7 @@ class InspectionRenderConfig:
 
     def normalized_dict(self) -> dict[str, Any]:
         return {
-            "pipeline_version": 2,
+            "pipeline_version": 3,
             "views": list(self.views),
             "passes": list(self.passes),
             "resolution": int(self.resolution),
@@ -263,7 +263,7 @@ def _cache_complete(out_dir: Path, views: list[str], passes: list[str]) -> bool:
         return False
     try:
         data = json.loads(cam_path.read_text(encoding="utf-8"))
-        if int(data.get("pipeline_version", 1)) != 2:
+        if int(data.get("pipeline_version", 1)) != 3:
             return False
         files = data.get("files") or {}
         for v in views:

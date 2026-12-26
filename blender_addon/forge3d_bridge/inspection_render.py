@@ -241,12 +241,13 @@ def _extract_silhouette_from_rgba(rgba_path: Path, out_path: Path) -> None:
 
 def _setup_studio_lighting(scene: bpy.types.Scene, collection: bpy.types.Collection) -> list[bpy.types.Object]:
     created: list[bpy.types.Object] = []
-    # Balanced sculptural raking 4-light rig preserving subtle eyes, grooves, rivets, and scales without clipping
+    # Balanced sculptural 5-light rig with subtle symmetric side-fill so both anatomical sides read clearly
     rig = (
-        (1.45, (48.0, 0.0, 32.0), (1.0, 0.99, 0.97)),    # Key (raking 3/4)
-        (0.48, (58.0, 0.0, -135.0), (0.90, 0.95, 1.0)),  # Soft cool fill
-        (0.62, (68.0, 0.0, 150.0), (0.96, 0.98, 1.0)),   # Rim edge separation
-        (0.20, (140.0, 0.0, 0.0), (0.96, 0.97, 1.0)),    # Subtle underside bounce
+        (1.35, (48.0, 0.0, 32.0), (1.0, 0.99, 0.97)),     # Key (front-left +X raking 3/4)
+        (0.68, (52.0, 0.0, -42.0), (0.94, 0.96, 1.0)),    # Front-right fill (lifts -X side, ~2:1 key/fill)
+        (0.62, (66.0, 0.0, 150.0), (0.96, 0.98, 1.0)),    # Rear-left rim separation
+        (0.45, (66.0, 0.0, -150.0), (0.95, 0.97, 1.0)),   # Rear-right rim separation
+        (0.20, (140.0, 0.0, 0.0), (0.96, 0.97, 1.0)),     # Subtle underside bounce
     )
     for idx, (energy, rot_deg, color) in enumerate(rig):
         ld = bpy.data.lights.new(f"_ForgeInspectSun_{idx}", type="SUN")
@@ -464,7 +465,7 @@ def _render_in_isolated_scene(
             rendered_files[view_name] = view_files
 
         payload = {
-            "pipeline_version": 2,
+            "pipeline_version": 3,
             "output_dir": str(out_dir),
             "resolution": int(resolution),
             "views": views,

@@ -108,7 +108,7 @@ No horizontal mirroring is applied during preprocessing.
   - `mmproj-Qwen3VL-8B-Instruct-F16.gguf` — `1,159,029,824` B (`1.08 GiB`), SHA-256 `ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38`, GGUF v3 (`352` tensors, `23` kv entries)
 - **Runtime Reused (read-only)**: `D:\llama.cpp\llama-server.exe` (`b13718`, CUDA 12.4) — no extra runtime zip download required.
 - **Why not `Qwen3-VL-8B-Instruct-FP8`?** Verified directly on this host that `transformers 5.27.1`'s `FineGrainedFP8` backend fails with `ModuleNotFoundError: No module named 'triton'` and attempts an online Hub kernel download (`kernels-community/finegrained-fp8`).
-- **Measured Footprint (RTX 4070 Ti SUPER 16 GB / 32 GB RAM)**: `mmproj_offload=True`, peak VRAM `13,539 MiB` (`2,523 MiB` free), `llama-server` RSS `8.32 GiB`, peak host RAM `27.04 GiB`, single-image inference `0.57–0.73s` (`4.94s` warm load).
+- **Measured Footprint (RTX 4070 Ti SUPER 16 GB / 32 GB RAM)**: `mmproj_offload=True` (`estimated_vram_gb=10.8`), peak VRAM `13,539 MiB` (single-shot) to `14,660 MiB` (`1,402 MiB` free under full 3-stage Observe-Then-Compare), `llama-server` RSS `8.32 GiB`, peak host RAM `27.04–31.38 GiB`, single-image plain-text inference `0.57–0.73s` (`4.94s` warm load).
 - **License**: Apache 2.0 (`Qwen3-VL`), MIT (`llama.cpp`, CUDA redistributables follow NVIDIA CUDA EULA).
 - *(Optional standalone runtime zips, not downloaded)*: `llama-b13718-bin-win-cuda-12.4-x64.zip` (`374.2 MiB`), `cudart-llama-bin-win-cuda-12.4-x64.zip` (`373.3 MiB`).
 - **Alternative Options**:

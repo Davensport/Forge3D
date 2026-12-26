@@ -64,7 +64,7 @@ def test_render_cache_invalidates_outdated_pipeline_version(tmp_path: Path) -> N
     clay = out / "front_clay.png"
     clay.write_bytes(b"png")
     old_meta = {
-        "pipeline_version": 1,
+        "pipeline_version": 2,
         "views": ["front"],
         "passes": ["clay"],
         "files": {"front": {"clay": str(clay)}},
@@ -72,7 +72,7 @@ def test_render_cache_invalidates_outdated_pipeline_version(tmp_path: Path) -> N
     (out / "cameras.json").write_text(json.dumps(old_meta), encoding="utf-8")
     assert _cache_complete(out, ["front"], ["clay"]) is False
 
-    old_meta["pipeline_version"] = 2
+    old_meta["pipeline_version"] = 3
     (out / "cameras.json").write_text(json.dumps(old_meta), encoding="utf-8")
     assert _cache_complete(out, ["front"], ["clay"]) is True
 
