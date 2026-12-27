@@ -147,6 +147,12 @@ def test_run_workflow_button_executes_through_mainwindow_ui(qtbot, tmp_path: Pat
     assert manifest.final_exported_glb and Path(manifest.final_exported_glb).exists()
     assert wp.progress.value() == 100
     assert wp.stage_list.count() >= 8
+    # Verify synchronized main-app progress, ControlBar pill, Jobs & History, and Checkpoints
+    assert win.control_bar.job_pill.text() == "Completed"
+    assert win.bottom_panel.progress.value() == 100
+    assert "Workflow completed" in win.bottom_panel.job_label.text()
+    assert win.bottom_panel.chk_table.rowCount() >= 1
+    assert win.bottom_panel.ops_table.rowCount() >= 1
     win.close()
 
 

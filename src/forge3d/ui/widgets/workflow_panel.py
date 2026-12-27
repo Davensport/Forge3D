@@ -32,8 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 from forge3d.config.settings import AppSettings
-from forge3d.core.models import AssetCategory, GenerationQualityPreset
-from forge3d.hardware.memory_telemetry import capture_memory_telemetry
+from forge3d.core.models import AssetCategory, GenerationQualityPreset, HardwareSnapshot
+from forge3d.hardware.memory_telemetry import capture_memory_telemetry, query_windows_commit_mb
 from forge3d.pipeline.asset_workflow import (
     AssetWorkflowConfig,
     AssetWorkflowManifest,
@@ -189,12 +189,20 @@ class WorkflowPanel(QWidget):
         self.chk_bake.setChecked(True)
         self.chk_ai_tex = QCheckBox("Enable Optional Local AI Texturing (.venv-tex)")
         tex_py = Path(__file__).resolve().parents[4] / ".venv-tex" / "Scripts" / "python.exe"
-        if not tex_py.exists():
-            self.chk_ai_tex.setToolTip("Optional .venv-tex environment not detected; deterministic bake used.")
-            self.chk_ai_tex.setText("Optional Local AI Texturing (.venv-tex not installed)")
+        from forge3d.texturing.desktop_texturing import is_mvadapter_ready
+
+        ai_tex_ready, ai_tex_why = is_mvadapter_ready(
+            Path(self.settings.models_dir) if self.settings.models_dir else None,
+            tex_py if tex_py.exists() else None,
+        )
+        if not ai_tex_ready:
+            self.chk_ai_tex.setToolTip(f"AI texturing unavailable ({ai_tex_why}); deterministic projection bake used.")
+            self.chk_ai_tex.setText(f"Local AI Texturing ({ai_tex_why})")
             self.chk_ai_tex.setEnabled(False)
+            self.chk_ai_tex.setChecked(False)
         else:
-            self.chk_ai_tex.setToolTip("Uses installed isolated .venv-tex worker when available.")
+            self.chk_ai_tex.setToolTip("Runs offline 6-view MV-Adapter IG2MV SDXL via isolated .venv-tex.")
+            self.chk_ai_tex.setChecked(True)
         self.chk_godot = QCheckBox("Verify Clean Godot 4.7.2 Import")
         self.chk_godot.setChecked(True)
         for cb in (
@@ -330,6 +338,13 @@ class WorkflowPanel(QWidget):
         )
         self.cancel_btn.setEnabled(running)
 
+    def update_hardware_telemetry(self, snap: HardwareSnapshot) -> None:
+        """Fast non-blocking GUI update reusing HardwareMonitor snapshot + ctypes commit query."""
+        c_used, c_limit, c_free = query_windows_commit_mb()
+        v_txt = f"{snap.vram_free_mb:.0f}/{snap.vram_total_mb:.0f} MiB free" if snap.gpu_available and snap.vram_total_mb > 0 else "N/A"
+        c_txt = f"{c_free:.0f}/{c_limit:.0f} MiB free" if c_limit > 0 else "N/A"
+        self.mem_lbl.setText(f"VRAM: {v_txt}  |  Commit: {c_txt}")
+
     def refresh_memory_label(self) -> None:
         snap = capture_memory_telemetry()
         v_txt = f"{snap.gpu_vram_free_mb:.0f}/{snap.gpu_vram_total_mb:.0f} MiB free" if snap.gpu_vram_total_mb > 0 else "N/A"
@@ -339,6 +354,7 @@ class WorkflowPanel(QWidget):
     def refresh_worker_readiness(self) -> None:
         from forge3d.blender.detector import detect_blender_installations
         from forge3d.models.manager import ModelManagerService
+        from forge3d.texturing.desktop_texturing import is_mvadapter_ready
 
         bl_ok = bool(self.settings.blender_executable and Path(self.settings.blender_executable).exists())
         if not bl_ok:
@@ -355,14 +371,20 @@ class WorkflowPanel(QWidget):
                     model_name = inst[0].display_name
             except Exception:
                 pass
-        bl_txt = "Blender 5.2 ✓" if bl_ok else "Blender missing (configure in Settings)"
+        tex_py = Path(__file__).resolve().parents[4] / ".venv-tex" / "Scripts" / "python.exe"
+        tex_ok, tex_why = is_mvadapter_ready(
+            Path(self.settings.models_dir) if self.settings.models_dir else None,
+            tex_py if tex_py.exists() else None,
+        )
+        bl_txt = "Blender 5.2 ✓" if bl_ok else "Blender missing (Settings)"
         if ai_ok and model_ok:
             ai_txt = f".venv-ai + {model_name} ✓"
         elif not ai_ok:
-            ai_txt = ".venv-ai missing (run setup_ai_venv.ps1)"
+            ai_txt = ".venv-ai missing (setup_ai_venv.ps1)"
         else:
-            ai_txt = f"{model_name} not installed (install in Model Manager)"
-        self.workers_lbl.setText(f"Workers (auto-started): {bl_txt} | {ai_txt}")
+            ai_txt = f"{model_name} missing (Model Manager)"
+        tex_txt = ".venv-tex + MV-Adapter ✓" if tex_ok else f"AI Tex: {tex_why}"
+        self.workers_lbl.setText(f"Workers (auto-started): {bl_txt} | {ai_txt} | {tex_txt}")
 
     def apply_manifest(self, manifest: AssetWorkflowManifest, progress_frac: float | None = None) -> None:
         self._latest_manifest = manifest

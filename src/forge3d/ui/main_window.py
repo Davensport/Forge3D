@@ -6,6 +6,7 @@ import base64
 import logging
 import os
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
@@ -66,7 +67,9 @@ from forge3d.core.models import (
     ExportRecord,
     GenerationRecord,
     HardwareSnapshot,
+    JobRecord,
     MeshStats,
+    OperationRecord,
     ProcessingMode,
 )
 from forge3d.diagnostics.watchdog import GuiResponsivenessWatchdog
@@ -208,6 +211,14 @@ class MainWindow(QMainWindow):
         self._workflow_progress_signal.connect(self._on_workflow_progress)
         self._workflow_cancel_event: threading.Event | None = None
         self._workflow_worker: BackgroundTaskWorker | None = None
+        self._workflow_job_rec: JobRecord | None = None
+        self._workflow_start_monotonic: float = 0.0
+        self._workflow_last_frac: float = 0.0
+        self._workflow_last_msg: str = ""
+        self._workflow_done_stages: int = 0
+        self._workflow_elapsed_timer = QTimer(self)
+        self._workflow_elapsed_timer.setInterval(500)
+        self._workflow_elapsed_timer.timeout.connect(self._on_workflow_elapsed_tick)
         self.settings = settings or AppSettings.load()
         self.bridge = BlenderBridge()
         self.ai_backend = Hunyuan3DLocalBackend(self.settings.resolve_ai_worker_python())
@@ -1926,6 +1937,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Resumed job execution.", 4000)
 
     def stop_job(self) -> None:
+        if self._workflow_worker and self._workflow_worker.isRunning():
+            self.cancel_asset_workflow()
+            self.control_bar.set_job_state("cancelling")
+            self.statusBar().showMessage("Workflow cancellation requested — halting at next safe boundary.", 4000)
         if self._refine_worker and self._refine_worker.isRunning():
             self._refine_worker.cancel()
             self.statusBar().showMessage("Refine stop requested — halting at next safe boundary.", 4000)
@@ -2070,6 +2085,7 @@ class MainWindow(QMainWindow):
 
     def _on_hardware_snapshot(self, snap: HardwareSnapshot) -> None:
         self.bottom_panel.update_hardware(snap)
+        self.right_panel.workflow_panel.update_hardware_telemetry(snap)
 
     def _on_blender_path_changed(self, exe: str) -> None:
         self.settings.blender_executable = exe
@@ -2877,10 +2893,37 @@ class MainWindow(QMainWindow):
             ai_backend=self.ai_backend,
         )
 
+    def _on_workflow_elapsed_tick(self) -> None:
+        if self._workflow_start_monotonic <= 0.0:
+            return
+        elapsed = max(0.0, time.monotonic() - self._workflow_start_monotonic)
+        frac = max(0.0, min(1.0, self._workflow_last_frac))
+        eta = (elapsed * (1.0 - frac) / frac) if frac >= 0.05 else None
+        pct = int(round(frac * 100.0))
+        self.bottom_panel.update_job_progress(pct, 100, self._workflow_last_msg or "Running workflow…", elapsed, eta)
+
     def _on_workflow_progress(self, manifest, msg: str, frac: float) -> None:
         wp = self.right_panel.workflow_panel
         wp.apply_manifest(manifest, frac)
         wp.set_status_message(msg, frac)
+        self._workflow_last_frac = float(frac)
+        self._workflow_last_msg = msg
+        elapsed = max(0.0, time.monotonic() - self._workflow_start_monotonic) if self._workflow_start_monotonic > 0 else 0.0
+        eta = (elapsed * (1.0 - frac) / frac) if frac >= 0.05 else None
+        self.bottom_panel.update_job_progress(int(round(frac * 100.0)), 100, msg, elapsed, eta)
+        if self._workflow_job_rec is not None and self.project is not None:
+            done_cnt = sum(1 for s in manifest.stages if s.status in ("done", "skipped"))
+            self._workflow_job_rec.completed_steps = done_cnt
+            self._workflow_job_rec.current_step = msg
+            self._workflow_job_rec.elapsed_seconds = round(elapsed, 2)
+            self._workflow_job_rec.eta_seconds = round(eta, 1) if eta is not None else None
+            try:
+                self.project.record_job(self._workflow_job_rec)
+            except Exception:
+                pass
+            if done_cnt != self._workflow_done_stages:
+                self._workflow_done_stages = done_cnt
+                self._refresh_project_tables()
 
     def start_asset_workflow(self, cfg) -> None:
         self._launch_asset_workflow(cfg, resume_manifest=None)
@@ -2899,8 +2942,30 @@ class MainWindow(QMainWindow):
         proj = self.project
         cancel_ev = threading.Event()
         self._workflow_cancel_event = cancel_ev
+        self._workflow_start_monotonic = time.monotonic()
+        self._workflow_last_frac = 0.02
+        self._workflow_last_msg = "Starting local end-to-end workflow…"
+        self._workflow_done_stages = 0
+
+        job = JobRecord(
+            title=f"End-to-End Workflow: {cfg.asset_name}",
+            status="running",
+            total_steps=8,
+            completed_steps=0,
+            current_step=self._workflow_last_msg,
+        )
+        self._workflow_job_rec = job
+        try:
+            proj.record_job(job)
+        except Exception:
+            pass
+
         wp.set_running(True)
-        wp.set_status_message("Starting local workflow…", 0.02)
+        wp.set_status_message(self._workflow_last_msg, 0.02)
+        self.control_bar.set_job_state("running")
+        self.bottom_panel.update_job_progress(2, 100, self._workflow_last_msg, 0.0, None)
+        self._workflow_elapsed_timer.start()
+        self._refresh_project_tables()
 
         def _work():
             runner = self._build_workflow_runner()
@@ -2910,18 +2975,49 @@ class MainWindow(QMainWindow):
                 resume_manifest=resume_manifest,
                 cancel_event=cancel_ev,
                 progress_cb=lambda m, msg, frac: self._workflow_progress_signal.emit(m, msg, float(frac)),
+                job_id=job.id,
             )
 
         def _ok(manifest) -> None:
+            self._workflow_elapsed_timer.stop()
+            elapsed = max(0.0, time.monotonic() - self._workflow_start_monotonic)
             self._workflow_worker = None
             wp.set_running(False)
             wp.apply_manifest(manifest, 1.0)
-            self.left_panel.refresh_assets()
+            exp_name = Path(manifest.final_exported_glb).name if manifest.final_exported_glb else "output.glb"
+            summary = f"Workflow completed: {exp_name}"
+            job.status = "completed"
+            job.completed_steps = len(manifest.stages)
+            job.current_step = summary
+            job.elapsed_seconds = round(elapsed, 2)
+            job.eta_seconds = 0.0
+            try:
+                proj.record_job(job)
+                if manifest.final_exported_glb and Path(manifest.final_exported_glb).exists():
+                    ta = manifest.triangle_accounting or {}
+                    proj.record_checkpoint(
+                        CheckpointRecord(
+                            label=f"workflow:{manifest.run_id}",
+                            step_name=manifest.texturing_mode or "exported",
+                            blend_path=manifest.editable_blend or manifest.final_exported_glb,
+                            preview_glb_path=manifest.final_exported_glb,
+                            vertex_count=int(ta.get("total_vertices", 0)),
+                            face_count=int(ta.get("total_triangles", 0)),
+                        )
+                    )
+            except Exception as exc:
+                logger.warning("Failed to persist workflow completion records: %s", exc)
+            self._workflow_job_rec = None
+            self.control_bar.set_job_state("completed")
+            self.bottom_panel.set_job_summary(summary, completed=True, elapsed=elapsed)
+            self._refresh_project_tables()
             if manifest.final_exported_glb and Path(manifest.final_exported_glb).exists():
                 self._load_asset_path(manifest.final_exported_glb)
-            self.statusBar().showMessage(f"Workflow completed: {Path(manifest.final_exported_glb).name}", 6000)
+            self.statusBar().showMessage(summary, 6000)
 
         def _err(err_msg: str, tb: str) -> None:
+            self._workflow_elapsed_timer.stop()
+            elapsed = max(0.0, time.monotonic() - self._workflow_start_monotonic)
             self._workflow_worker = None
             wp.set_running(False)
             from forge3d.pipeline.asset_workflow import find_latest_workflow_manifest
@@ -2929,11 +3025,33 @@ class MainWindow(QMainWindow):
             lm = find_latest_workflow_manifest(proj)
             if lm is not None:
                 wp.apply_manifest(lm)
-            if "cancelled" in err_msg.lower():
+            is_cancel = "cancelled" in err_msg.lower()
+            job.status = "cancelled" if is_cancel else "failed"
+            job.error_message = err_msg
+            job.elapsed_seconds = round(elapsed, 2)
+            try:
+                proj.record_job(job)
+                proj.record_operation(
+                    OperationRecord(
+                        job_id=job.id,
+                        tool_name="workflow:run",
+                        status="cancelled" if is_cancel else "error",
+                        duration_ms=round(elapsed * 1000.0, 1),
+                        summary=err_msg[:240],
+                    )
+                )
+            except Exception:
+                pass
+            self._workflow_job_rec = None
+            self.control_bar.set_job_state("cancelled" if is_cancel else "failed")
+            if is_cancel:
                 wp.set_status_message("Workflow cancelled by user.", 0.0)
+                self.bottom_panel.set_job_summary("Workflow cancelled by user.", completed=False, elapsed=elapsed)
                 self.statusBar().showMessage("Workflow cancelled.", 4000)
             else:
+                self.bottom_panel.set_job_summary(f"Workflow failed: {err_msg}", completed=False, elapsed=elapsed)
                 self._show_error("Workflow Stopped", RuntimeError(err_msg), tb)
+            self._refresh_project_tables()
 
         self._workflow_worker = self._run_bg_task("End-to-End Asset Workflow", _work, _ok, _err)
 

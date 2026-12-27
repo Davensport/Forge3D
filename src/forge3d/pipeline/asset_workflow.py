@@ -45,6 +45,7 @@ from forge3d.core.models import (
     AssetCategory,
     BlenderMode,
     GenerationQualityPreset,
+    OperationRecord,
     utc_now_iso,
 )
 from forge3d.hardware.gpu_manager import GpuResourceManager
@@ -121,6 +122,8 @@ class AssetWorkflowManifest(BaseModel):
     coverage_summary: dict[str, Any] = Field(default_factory=dict)
     memory_snapshots: list[dict[str, Any]] = Field(default_factory=list)
     triangle_accounting: dict[str, Any] = Field(default_factory=dict)
+    texture_maps: dict[str, str] = Field(default_factory=dict)
+    texturing_mode: str = ""
     godot_verification: dict[str, Any] = Field(default_factory=dict)
     completed: bool = False
     failed_stage: str = ""
@@ -373,6 +376,7 @@ class AssetWorkflowRunner:
         resume_manifest: AssetWorkflowManifest | None = None,
         cancel_event: threading.Event | None = None,
         progress_cb: ProgressCallback | None = None,
+        job_id: str = "",
     ) -> AssetWorkflowManifest:
         if resume_manifest is not None:
             manifest = resume_manifest
@@ -408,6 +412,22 @@ class AssetWorkflowRunner:
             if progress_cb:
                 progress_cb(manifest, msg, frac)
 
+        def _record_op(sid: str, status: str, summary: str, elapsed_s: float = 0.0) -> None:
+            if not job_id:
+                return
+            try:
+                project.record_operation(
+                    OperationRecord(
+                        job_id=job_id,
+                        tool_name=f"workflow:{sid}",
+                        status=status,
+                        duration_ms=round(float(elapsed_s) * 1000.0, 1),
+                        summary=summary,
+                    )
+                )
+            except Exception as exc:
+                logger.debug("Failed to record workflow op: %s", exc)
+
         bridge: BlenderBridge | None = None
 
         def _ensure_blender() -> BlenderBridge:
@@ -418,6 +438,21 @@ class AssetWorkflowRunner:
                 bridge = BlenderBridge()
                 bridge.launch_and_connect(Path(self.blender_exe), BlenderMode.BACKGROUND)
             return bridge
+
+        def _release_blender() -> None:
+            nonlocal bridge
+            if bridge is not None:
+                try:
+                    if hasattr(bridge, "disconnect"):
+                        bridge.disconnect(graceful=True)
+                except Exception:
+                    pass
+                try:
+                    if hasattr(bridge, "process_manager"):
+                        bridge.process_manager.stop()
+                except Exception:
+                    pass
+                bridge = None
 
         try:
             # --- Stage 1: References & Coverage ---
@@ -534,14 +569,25 @@ class AssetWorkflowRunner:
                             except Exception:
                                 pass
                         step = int(ev.get("step") or 0)
-                        total = max(1, int(ev.get("total") or gen_params.num_inference_steps))
-                        stage_txt = str(ev.get("stage") or "inference")
-                        if stage_txt == "inference" and step > 0:
+                        total = max(1, int(ev.get("total_steps") or ev.get("total") or gen_params.num_inference_steps))
+                        stage_txt = str(ev.get("stage") or "running_inference")
+                        msg_ev = str(ev.get("message") or f"Diffusion step {step}/{total}")
+                        if stage_txt == "extracting_geometry":
+                            _emit("base_geometry", 0.34, msg_ev)
+                        elif step > 0:
                             frac = 0.22 + 0.11 * min(1.0, step / float(total))
                             _emit("base_geometry", frac, f"Generating geometry… step {step}/{total}")
 
                     try:
-                        load_res = backend.load_model(entry, Path(self.models_dir), low_vram_offload=True)
+                        # Smart VRAM offload: keep full CUDA speed when plenty of VRAM is free,
+                        # and enable memory-saving CPU offload when free VRAM is tighter (<7.5 GiB).
+                        pre_snap = capture_memory_telemetry()
+                        use_low_vram = bool(pre_snap.gpu_vram_total_mb > 0 and pre_snap.gpu_vram_free_mb < 7500.0)
+                        logger.info(
+                            "Stage 2 loading %s with low_vram_offload=%s (free_vram=%.0f MiB)",
+                            entry.model_id, use_low_vram, pre_snap.gpu_vram_free_mb,
+                        )
+                        load_res = backend.load_model(entry, Path(self.models_dir), low_vram_offload=use_low_vram)
                         self.gpu_manager.mark_loaded(
                             "generation",
                             entry.model_id,
@@ -567,6 +613,7 @@ class AssetWorkflowRunner:
                         st.status = "done"
                         st.elapsed_seconds = round(time.perf_counter() - t0, 2)
                         st.message = f"Generated raw mesh locally: {raw_out.name}"
+                        _record_op("base_geometry", "ok", st.message, st.elapsed_seconds)
                     except GenerationCancelledError as exc:
                         raise InterruptedError("Workflow cancelled by user.") from exc
                     finally:
@@ -720,28 +767,56 @@ class AssetWorkflowRunner:
                 _snap("after_regional_anatomy")
                 save_workflow_manifest(run_dir, manifest)
 
-            # --- Stage 6: Bake & Texture ---
+            # --- Stage 6: Real UV Unwrap, Cycles Bake, AI/Projection PBR & GLB Export ---
             st = smap["bake_texture"]
             if st.status != "done":
                 _check_cancel()
                 if not config.enable_bake_and_texture:
                     st.status = "skipped"
                     st.message = "Disabled by user."
+                    _record_op("bake_texture", "ok", "Skipped (disabled by user).")
                 else:
                     t0 = time.perf_counter()
                     st.status = "running"
-                    _emit("bake_texture", 0.78, f"Unwrapping UVs & baking {config.texture_resolution}px maps…")
-                    # Preserve optional AI texturing status honestly
-                    ai_note = ""
-                    if config.enable_ai_texturing:
-                        if self.texture_worker_python and Path(self.texture_worker_python).exists():
-                            ai_note = " (AI texture worker available; multi-view synthesis optional in R2-B/R3-E)"
-                        else:
-                            ai_note = " (AI texture worker .venv-tex not installed; deterministic bake used)"
-                    st.output_path = manifest.active_working_glb
+                    _emit("bake_texture", 0.72, f"Starting UV unwrap & {config.texture_resolution}px PBR texturing…")
+                    from forge3d.texturing.desktop_texturing import run_desktop_texturing_stage
+
+                    safe_static_tex, _, _ = filter_static_geometry_references(
+                        project.metadata.references,
+                        project.metadata.functional_references,
+                    )
+                    tex_res = run_desktop_texturing_stage(
+                        None,
+                        get_bridge=_ensure_blender,
+                        release_blender=_release_blender,
+                        project=project,
+                        asset_name=config.asset_name,
+                        asset_category=config.asset_category,
+                        art_style=config.art_style,
+                        highres_glb_path=manifest.highres_source_glb or manifest.active_working_glb,
+                        working_proxy_glb_path=manifest.active_working_glb,
+                        output_dir=run_dir / "stage6_texturing",
+                        static_refs=safe_static_tex,
+                        requested_resolution=int(config.texture_resolution),
+                        enable_ai_texturing=bool(config.enable_ai_texturing),
+                        texture_worker_python=self.texture_worker_python,
+                        models_dir=self.models_dir,
+                        gpu_manager=self.gpu_manager,
+                        cancel_event=cancel_event,
+                        progress_cb=lambda msg, p: _emit("bake_texture", 0.72 + 0.16 * float(p), msg),
+                    )
+                    manifest.active_working_glb = str(tex_res["textured_glb"])
+                    manifest.texture_maps = dict(tex_res["maps"])
+                    manifest.texturing_mode = str(tex_res["texturing_mode"])
+                    st.output_path = str(tex_res["textured_glb"])
                     st.status = "done"
                     st.elapsed_seconds = round(time.perf_counter() - t0, 2)
-                    st.message = f"Ready for UV/PBR bake @ {config.texture_resolution}px{ai_note}"
+                    ga = tex_res["glb_audit"]
+                    st.message = (
+                        f"{tex_res['texturing_mode']} @ {tex_res['effective_resolution']}px "
+                        f"({ga['materials']} mat, {ga['images']} img, {tex_res['uv_method']}){tex_res.get('note', '')}"
+                    )
+                    _record_op("bake_texture", "ok", st.message, st.elapsed_seconds)
                 _snap("after_bake_texture")
                 save_workflow_manifest(run_dir, manifest)
 
@@ -768,6 +843,7 @@ class AssetWorkflowRunner:
                 st.status = "done"
                 st.elapsed_seconds = round(time.perf_counter() - t0, 2)
                 st.message = f"Exported {exp_glb.name} ({manifest.triangle_accounting.get('total_triangles', 0):,} tris)"
+                _record_op("export", "ok", st.message, st.elapsed_seconds)
                 _snap("after_export")
                 save_workflow_manifest(run_dir, manifest)
 
@@ -792,6 +868,7 @@ class AssetWorkflowRunner:
                         if g_ver.godot_engine_import_ok
                         else f"Godot import issues: {len(g_ver.godot_errors)}"
                     )
+                    _record_op("godot_verify", "ok" if g_ver.godot_engine_import_ok else "error", st.message, st.elapsed_seconds)
                 save_workflow_manifest(run_dir, manifest)
 
             manifest.completed = True

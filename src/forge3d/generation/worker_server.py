@@ -383,6 +383,44 @@ class AIWorkerState:
                     "vae": pipe.vae,
                 }
             pipe.enable_model_cpu_offload(device="cuda")
+            # Hunyuan3DDiTPipeline.device is a plain attribute (not an Accelerate property).
+            # Keep it synced to CUDA so prepare_latents, timestep, and generator match hooked modules,
+            # and ensure unconditional_embedding() / prepare_image() outputs match pipe.device!
+            exec_dev = torch.device("cuda")
+            pipe.device = exec_dev
+
+            def _move_tree_to(obj: Any, dev: Any) -> Any:
+                if isinstance(obj, torch.Tensor):
+                    return obj.to(dev)
+                if isinstance(obj, dict):
+                    return {k: _move_tree_to(v, dev) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [_move_tree_to(v, dev) for v in obj]
+                if isinstance(obj, tuple):
+                    return tuple(_move_tree_to(v, dev) for v in obj)
+                return obj
+
+            cond_mod = getattr(pipe, "conditioner", None)
+            if cond_mod is not None and hasattr(cond_mod, "unconditional_embedding"):
+                if not getattr(cond_mod, "_forge3d_uncond_wrapped", False):
+                    orig_uncond = cond_mod.unconditional_embedding
+
+                    def _wrapped_uncond(*args: Any, _orig=orig_uncond, _dev=exec_dev, **kwargs: Any) -> Any:
+                        out = _orig(*args, **kwargs)
+                        return _move_tree_to(out, _dev)
+
+                    cond_mod.unconditional_embedding = _wrapped_uncond
+                    cond_mod._forge3d_uncond_wrapped = True
+
+            if hasattr(pipe, "prepare_image") and not getattr(pipe, "_forge3d_prep_img_wrapped", False):
+                orig_prep = pipe.prepare_image
+
+                def _wrapped_prep(*args: Any, _orig=orig_prep, _dev=exec_dev, **kwargs: Any) -> Any:
+                    out = _orig(*args, **kwargs)
+                    return _move_tree_to(out, _dev)
+
+                pipe.prepare_image = _wrapped_prep
+                pipe._forge3d_prep_img_wrapped = True
 
         torch.cuda.synchronize()
         load_sec = time.monotonic() - t0
@@ -518,7 +556,7 @@ class AIWorkerState:
                         }
                     )
 
-            gen_device = "cuda" if (torch.cuda.is_available() and not self.low_vram_offload) else "cpu"
+            gen_device = "cuda" if torch.cuda.is_available() else "cpu"
             generator = torch.Generator(device=gen_device).manual_seed(seed)
 
             call_kwargs: dict[str, Any] = {
@@ -570,6 +608,11 @@ class AIWorkerState:
                 **cuda_stats,
             }
         finally:
+            if self.low_vram_offload and self.pipeline is not None and hasattr(self.pipeline, "maybe_free_model_hooks"):
+                try:
+                    self.pipeline.maybe_free_model_hooks()
+                except Exception:
+                    pass
             try:
                 del mesh
             except Exception:
