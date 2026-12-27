@@ -157,14 +157,16 @@ def generate_component_candidates(
                 measured_vram_mb=peak_vram,
             )
 
+        existing_gen = sum(1 for c in node.candidates if c.source_type == "generated_regional")
         for idx in range(params.candidate_count):
             _check_cancel()
+            cand_num = existing_gen + idx + 1
             cand_seed = (params.seed + idx) % 2147483647
             cand_id = new_id("ccand")
             safe_name = sanitize_filename(node.name)
             raw_glb = (
                 dirs["candidates"]
-                / f"{run_tag}_{safe_name}_c{idx + 1}_s{cand_seed}_r{params.octree_resolution}_{cand_id[-6:]}.glb"
+                / f"{run_tag}_{safe_name}_c{cand_num}_s{cand_seed}_r{params.octree_resolution}_{cand_id[-6:]}.glb"
             )
             meta_path = raw_glb.with_suffix(".meta.json")
 
@@ -234,7 +236,7 @@ def generate_component_candidates(
             cand = ComponentCandidateRecord(
                 candidate_id=cand_id,
                 component_id=component_id,
-                label=f"{node.name} C{idx + 1} (s{cand_seed}, {params.octree_resolution}³)",
+                label=f"{node.name} C{cand_num} (s{cand_seed}, {params.octree_resolution}³)",
                 source_type="generated_regional",
                 raw_mesh_rel_path=_rel_or_abs(mgr, raw_glb),
                 raw_sha256=raw_sha,

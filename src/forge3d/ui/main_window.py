@@ -35,9 +35,14 @@ from forge3d import __app_name__, __version__
 from forge3d.blender.bridge import BlenderBridge, POTION_STEP_NAMES, ProgressiveJobWorker
 from forge3d.blender.detector import detect_blender_installations
 from forge3d.components import (
+    AssemblyBlenderSyncManager,
     AssemblyGraph,
+    AssemblyService,
+    CandidatePrepSpec,
     ComponentGenerationParams,
     ComponentWorkspaceManager,
+    FitPreviewRecord,
+    FitTransformSpec,
     RegionCutSpec,
     RegionalGenerationWorker,
     assign_dedicated_component_references,
@@ -49,6 +54,7 @@ from forge3d.components import (
     infer_slot_map_from_paths,
     replace_component_reference,
     resolve_project_path,
+    verify_modular_glb_export,
 )
 from forge3d.config.logging_setup import get_ui_log_handler
 from forge3d.config.settings import AppSettings
@@ -222,7 +228,12 @@ class MainWindow(QMainWindow):
         self._insp_worker: InspectionJobWorker | None = None
         self._refine_worker: RefinementSessionWorker | None = None
         self._component_mgr: ComponentWorkspaceManager | None = None
+        self._assembly_service: AssemblyService | None = None
+        self._assembly_sync = AssemblyBlenderSyncManager()
         self._assembly_graph: AssemblyGraph | None = None
+        self._pending_fit_previews: dict[str, FitPreviewRecord] = {}
+        self._pending_seam_previews: dict[str, FitPreviewRecord] = {}
+        self._ghost_original_enabled: bool = False
         self._bg_tasks: list[BackgroundTaskWorker] = []
         self.auto_apply_recovery: bool = False
         self._expand_saved_sizes: tuple[list[int], list[int]] | None = None
@@ -532,6 +543,21 @@ class MainWindow(QMainWindow):
         cp.compare_candidate_requested.connect(self._on_component_compare_candidate)
         cp.analyze_candidate_requested.connect(self._on_component_analyze_candidate)
         cp.activate_candidate_requested.connect(self._on_component_activate_candidate)
+        cp.auto_fit_requested.connect(self._on_component_auto_fit)
+        cp.fit_override_changed.connect(self._on_component_fit_override)
+        cp.undo_fit_requested.connect(self._on_component_undo_fit)
+        cp.reset_fit_requested.connect(self._on_component_reset_fit)
+        cp.ghost_original_toggled.connect(self._on_component_ghost_toggled)
+        cp.prepare_candidate_requested.connect(self._on_component_prepare_candidate)
+        cp.attach_socket_requested.connect(self._on_component_attach_socket)
+        cp.swap_socket_requested.connect(self._on_component_swap_socket)
+        cp.detach_socket_requested.connect(self._on_component_detach_socket)
+        cp.pivot_angle_changed.connect(self._on_component_pivot_angle_changed)
+        cp.preview_seam_requested.connect(self._on_component_preview_seam)
+        cp.accept_assembly_requested.connect(self._on_component_accept_assembly)
+        cp.reject_assembly_requested.connect(self._on_component_reject_assembly)
+        cp.sync_assembly_blender_requested.connect(self._on_sync_assembly_to_blender)
+        cp.export_modular_glb_requested.connect(self._on_export_modular_glb)
         self.viewport_panel.viewport.surface_point_picked.connect(self._on_viewport_surface_point_picked)
 
         bp = self.bottom_panel
@@ -728,6 +754,7 @@ class MainWindow(QMainWindow):
                 self._load_viewport_async(target_load, frame_camera=True)
         else:
             self._component_mgr = ComponentWorkspaceManager(proj)
+            self._assembly_service = AssemblyService(self._component_mgr)
             self._assembly_graph = self._component_mgr.init_or_load_assembly(None)
             self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=True)
         self.navigate_to("workspace")
@@ -2080,6 +2107,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self._component_mgr = ComponentWorkspaceManager(self.project)
+            self._assembly_service = AssemblyService(self._component_mgr)
             self._assembly_graph = self._component_mgr.init_or_load_assembly(mesh_path)
             intact, _exp, _act = self._component_mgr.verify_original_intact(self._assembly_graph)
             self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=intact)
@@ -2500,6 +2528,306 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Activated candidate for '{node.name}'. Sibling textures untouched.", 4000)
         except Exception as exc:
             self._show_error("Set Active Candidate Failed", exc)
+
+    # --- Phase 4.5B Assembly Workspace Handlers ---
+    def _ensure_assembly_service(self) -> AssemblyService | None:
+        if self._assembly_service is None and self._component_mgr is not None:
+            self._assembly_service = AssemblyService(self._component_mgr)
+        return self._assembly_service
+
+    def _on_component_ghost_toggled(self, enabled: bool) -> None:
+        self._ghost_original_enabled = bool(enabled)
+        if not enabled:
+            self.viewport_panel.viewport.load_compare_model(None)
+            return
+        if self.project is None or self._assembly_graph is None:
+            return
+        cid = self.right_panel.components_panel._selected_component_id
+        node = self._assembly_graph.nodes.get(cid)
+        if node is None or not node.raw_mesh_rel_path:
+            return
+        orig_p = resolve_project_path(self.project, node.raw_mesh_rel_path)
+        if orig_p.exists():
+            self.viewport_panel.viewport.load_compare_model_async(orig_p)
+            self.viewport_panel.viewport.set_compare_labels("ORIGINAL EXTRACT", "FITTED PREVIEW")
+
+    def _on_component_auto_fit(self, component_id: str, candidate_id: str) -> None:
+        spec = FitTransformSpec(align_normal=True, match_interface_diameter=True)
+        self._on_component_fit_override(component_id, candidate_id, spec)
+
+    def _on_component_fit_override(self, component_id: str, candidate_id: str, fit_spec: FitTransformSpec) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None or self.project is None:
+            return
+        graph = self._assembly_graph
+        cp = self.right_panel.components_panel
+        cp.set_assembly_info("Computing fit preview on isolated working copy…")
+
+        def _work():
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            return svc.preview_fit(
+                graph,
+                component_id,
+                candidate_id,
+                fit_spec=fit_spec,
+                include_ghost_original=self._ghost_original_enabled,
+                bridge=self.render_worker,
+            )
+
+        def _ok(rec: FitPreviewRecord) -> None:
+            self._pending_fit_previews[component_id] = rec
+            self._refresh_components_ui()
+            cp.set_assembly_state_badge("fitted_preview")
+            cp.set_assembly_info(
+                f"Fit preview ready: overlaps={rec.overlap_count}, "
+                f"gap mean={rec.gap_mean:.4f}, max={rec.gap_max:.4f}."
+            )
+            p = resolve_project_path(self.project, rec.preview_glb_rel_path)
+            if p.exists():
+                self._load_viewport_async(p, frame_camera=False)
+            if self._ghost_original_enabled and rec.ghost_original_glb_rel_path:
+                gp = resolve_project_path(self.project, rec.ghost_original_glb_rel_path)
+                if gp.exists():
+                    self.viewport_panel.viewport.load_compare_model_async(gp)
+
+        self._run_bg_task("Fit Component Preview", _work, _ok, lambda e, tb: self._show_error("Fit Preview Failed", RuntimeError(e), tb))
+
+    def _on_component_undo_fit(self, component_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None:
+            return
+        svc.undo_fit(self._assembly_graph, component_id)
+        self._refresh_components_ui()
+        self.right_panel.components_panel.set_assembly_info("Reverted to previous fit transform.")
+
+    def _on_component_reset_fit(self, component_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None:
+            return
+        svc.reset_fit(self._assembly_graph, component_id)
+        self._refresh_components_ui()
+        self.right_panel.components_panel.set_assembly_info("Reset fit transform to identity.")
+
+    def _on_component_prepare_candidate(self, component_id: str, candidate_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None:
+            return
+        graph = self._assembly_graph
+        cp = self.right_panel.components_panel
+        cp.set_assembly_info("Preparing candidate copy (micro-speck & boundary audit)…")
+
+        def _work():
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            return svc.prepare_candidate(
+                graph,
+                component_id,
+                candidate_id,
+                CandidatePrepSpec(remove_micro_specks_only=True, clean_degenerates=True),
+                bridge=self.render_worker,
+            )
+
+        def _ok(res: dict[str, Any]) -> None:
+            self._refresh_components_ui()
+            cp.set_assembly_info(
+                f"Prepared copy: {res['after_vertex_count']:,}v / {res['after_face_count']:,}f "
+                f"(removed {res['removed_micro_speck_islands']} micro-specks)."
+            )
+
+        self._run_bg_task("Prepare Component Candidate", _work, _ok, lambda e, tb: self._show_error("Prepare Failed", RuntimeError(e), tb))
+
+    def _on_component_attach_socket(self, component_id: str, candidate_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None or self.project is None:
+            return
+        graph = self._assembly_graph
+        node = graph.nodes.get(component_id)
+        if node is None:
+            return
+        out_glb = self.project.assemblies_dir / f"{graph.assembly_id}_rigid_assembled.glb"
+        cp = self.right_panel.components_panel
+        cp.set_assembly_info(f"Attaching '{node.name}' rigidly (no welding)…")
+
+        def _work():
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            return svc.attach_rigid_socket(
+                graph,
+                component_id,
+                candidate_id=candidate_id,
+                pivot_angle_deg=node.pivot_angle_deg,
+                bridge=self.render_worker,
+                output_glb_path=out_glb,
+            )
+
+        def _ok(res: dict[str, Any]) -> None:
+            self._refresh_components_ui()
+            cols = res.get("clearance_reports") or res.get("collision_checks") or []
+            overlaps = sum(int(c.get("overlap_pair_count", 0)) for c in cols)
+            cp.set_clearance_info(f"Attached rigidly ({len(cols)} checks, overlaps={overlaps}).")
+            if out_glb.exists():
+                self._load_viewport_async(out_glb, frame_camera=False)
+
+        self._run_bg_task("Attach Rigid Socket", _work, _ok, lambda e, tb: self._show_error("Attach Failed", RuntimeError(e), tb))
+
+    def _on_component_swap_socket(self, component_id: str, candidate_id: str) -> None:
+        self._on_component_attach_socket(component_id, candidate_id)
+
+    def _on_component_detach_socket(self, component_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None:
+            return
+        svc.detach_rigid_socket(self._assembly_graph, component_id)
+        self._refresh_components_ui()
+        self.right_panel.components_panel.set_clearance_info("Detached from socket (source preserved).")
+
+    def _on_component_pivot_angle_changed(self, component_id: str, angle_deg: float) -> None:
+        if self._assembly_graph is None or self._component_mgr is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        node.pivot_angle_deg = float(angle_deg)
+        self._component_mgr.save_assembly(self._assembly_graph)
+        self.right_panel.components_panel.set_clearance_info(
+            f"Pivot angle set to {angle_deg:.1f}° (click Attach/Sync to recompute BVH clearance)."
+        )
+
+    def _on_component_preview_seam(self, component_id: str, candidate_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None or self.project is None:
+            return
+        graph = self._assembly_graph
+        cp = self.right_panel.components_panel
+        cp.set_assembly_info("Running localized collar-band seam preview & 13 safety checks…")
+
+        def _work():
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            return svc.preview_seam_merge(
+                graph,
+                component_id,
+                candidate_id,
+                bridge=self.render_worker,
+            )
+
+        def _ok(rec: FitPreviewRecord) -> None:
+            self._pending_seam_previews[component_id] = rec
+            self._refresh_components_ui()
+            cp.update_safety_report(rec.safety_report)
+            p = resolve_project_path(self.project, rec.preview_glb_rel_path)
+            if p.exists():
+                self._load_viewport_async(p, frame_camera=False)
+            if rec.safety_report and rec.safety_report.overall_passed:
+                cp.set_assembly_info("Seam preview passed automated checks. Review visually before Accept.")
+            else:
+                cp.set_assembly_info("Seam preview has failed or unverified checks — Accept blocked.")
+
+        self._run_bg_task("Preview Seam Integration", _work, _ok, lambda e, tb: self._show_error("Seam Preview Failed", RuntimeError(e), tb))
+
+    def _on_component_accept_assembly(self, component_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None:
+            return
+        prev = self._pending_seam_previews.get(component_id)
+        if prev is None:
+            QMessageBox.information(self, "No Seam Preview", "Run 'Preview Seam' first and visually inspect the result.")
+            return
+        try:
+            dest = svc.accept_seam_preview(self._assembly_graph, prev)
+            self._pending_seam_previews.pop(component_id, None)
+            self._refresh_components_ui()
+            self._load_viewport_async(dest, frame_camera=False)
+            self.right_panel.components_panel.set_assembly_info(f"Accepted assembled master: {dest.name}")
+        except Exception as exc:
+            self._show_error("Accept Assembly Blocked", exc)
+
+    def _on_component_reject_assembly(self, component_id: str) -> None:
+        svc = self._ensure_assembly_service()
+        if svc is None or self._assembly_graph is None:
+            return
+        prev = self._pending_seam_previews.pop(component_id, None)
+        if prev is not None:
+            svc.reject_preview(self._assembly_graph, prev)
+        self._refresh_components_ui()
+        self.right_panel.components_panel.set_assembly_info("Rejected preview; previous assembly & source intact.")
+
+    def _on_sync_assembly_to_blender(self, force_overwrite: bool = False) -> None:
+        if not self.bridge.is_connected or self.project is None or self._assembly_graph is None:
+            QMessageBox.information(self, "Unavailable", "Connect Live Blender and open an assembly first.")
+            return
+        graph = self._assembly_graph
+        glb_rel = graph.assembled_master_rel_path or graph.original_source_rel_path
+        if not glb_rel:
+            QMessageBox.information(self, "No Assembly GLB", "Generate or assemble a component mesh first.")
+            return
+        glb_p = resolve_project_path(self.project, glb_rel)
+
+        def _ok(res: dict[str, Any]) -> None:
+            if res.get("conflict"):
+                dlg = SyncConflictDialog(
+                    str(res.get("expected_fingerprint") or ""),
+                    str(res.get("blender_fingerprint") or ""),
+                    int(res.get("blender_vertex_count") or 0),
+                    parent=self,
+                )
+                dlg.exec()
+                if dlg.choice == SyncConflictDialog.ACTION_PULL:
+                    pull_out = self.project.assemblies_dir / f"{graph.assembly_id}_blender_pull.glb"
+                    self._run_bg_task(
+                        "pull_assembly_blender",
+                        lambda: self._assembly_sync.pull_manual_edits(self.bridge, pull_out),
+                        on_success=lambda pr: self.right_panel.components_panel.set_assembly_info(
+                            f"Pulled manual edits from Forge3D_Assembly ({pr.get('size_bytes', 0):,} B)."
+                        ),
+                    )
+                elif dlg.choice == SyncConflictDialog.ACTION_OVERWRITE:
+                    self._on_sync_assembly_to_blender(force_overwrite=True)
+                return
+            self.right_panel.components_panel.set_assembly_info("Synced to Live Blender collection Forge3D_Assembly.")
+
+        self._run_bg_task(
+            "sync_assembly_blender",
+            lambda: self._assembly_sync.push_assembled_glb(self.bridge, glb_p, force_overwrite_manual=force_overwrite),
+            on_success=_ok,
+            busy_message="Syncing Forge3D_Assembly to Blender…",
+        )
+
+    def _on_export_modular_glb(self) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        graph = self._assembly_graph
+        out_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Modular Assembly GLB",
+            str(self.project.exports_dir / f"{graph.name.replace(' ', '_')}_assembly.glb"),
+            "glTF Binary (*.glb)",
+        )
+        if not out_str:
+            return
+        out_p = Path(out_str)
+        svc = self._ensure_assembly_service()
+        cp = self.right_panel.components_panel
+
+        def _work():
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            if svc is not None and any(n.assembly_mode == "rigid_socket" for cid, n in graph.nodes.items() if cid != graph.root_component_id):
+                svc.sync_rigid_assembly_to_blender(graph, self.render_worker, output_glb_path=out_p)
+            else:
+                src = resolve_project_path(self.project, graph.assembled_master_rel_path or graph.original_source_rel_path)
+                self.render_worker.execute_tool("reset_scene", {})
+                self.render_worker.execute_tool("import_model", {"path": str(src), "merge_vertices": False})
+                self.render_worker.execute_tool("export_assembly_glb", {"path": str(out_p), "export_normals": False})
+            return verify_modular_glb_export(
+                out_p,
+                expected_socket_names=[s.name for s in graph.sockets.values()],
+                godot_exe_available=False,
+            )
+
+        def _ok(v: dict[str, Any]) -> None:
+            cp.set_assembly_info(
+                f"Exported {out_p.name} ({v['size_bytes']:,} B, {v['node_count']} nodes, "
+                f"{v['socket_count']} sockets, structural_ok={v['structural_godot_compatible']})."
+            )
+
+        self._run_bg_task("Export Modular GLB", _work, _ok, lambda e, tb: self._show_error("Export Failed", RuntimeError(e), tb))
 
     def _show_error(self, title: str, exc: Exception, tb_text: str = "") -> None:
         logger.error("%s: %s\n%s", title, exc, tb_text or traceback.format_exc())

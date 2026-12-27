@@ -1,10 +1,10 @@
 # Forge3D Phase 4.5 Architecture — Universal Modular Asset System, Regional Reconstruction & Early Texturing Feasibility
 
-> **Status**: **Decisions 1–6 Approved — Milestone 4.5A Complete & Verified** (Milestones 4.5B, 5A, 4.5C, 5B+ pending explicit approval)  
-> **Baseline Commit**: `main` at `2015bba` (planning doc `e8dc917`; Milestone 4.5A verified 2026-12-26)  
+> **Status**: **Decisions 1–6 Approved — Milestones 4.5A & 4.5B Complete & Verified** (Phase 5A, 4.5C, 5B+ pending explicit approval)  
+> **Baseline Commit**: `main` at `82d8132` (4.5A verified 2026-12-26; 4.5B verified 2026-12-26)  
 > **Date**: 2026-12-26  
 > **Target Hardware**: Windows 11 Home / AMD Ryzen 9 7900X / NVIDIA RTX 4070 Ti SUPER (16 GB VRAM) / 32 GB DDR5 RAM / Blender 5.2.3 LTS / Python 3.13  
-> **Scope Guard**: Zero new model/dependency downloads; zero modifications to existing user projects (`H:\Forge3D\Projects\*`) or references (`H:\Forge3D\References\Drake Head\*`). Milestone 4.5B+ awaiting explicit user approval.
+> **Scope Guard**: Zero new model/dependency downloads; zero modifications to existing user projects (`H:\Forge3D\Projects\*`), references (`H:\Forge3D\References\Drake Head\*`), or preserved 4.5A candidates. Phase 5A+ awaiting explicit user approval.
 
 ---
 

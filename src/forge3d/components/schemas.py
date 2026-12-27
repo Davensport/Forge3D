@@ -195,6 +195,16 @@ class ComponentNode(BaseModel):
     cut_spec: RegionCutSpec | None = None
     boundary_metrics: BoundaryMetrics | None = None
     local_transform: Transform3D = Field(default_factory=Transform3D)
+    # Phase 4.5B fitting, rigid socket attachment & localized seam state
+    fit_transform: Transform3D | None = None
+    fit_history: list[Transform3D] = Field(default_factory=list)
+    attached: bool = False
+    attached_transform: Transform3D | None = None
+    pivot_angle_deg: float = 0.0
+    prepared_mesh_rel_path: str = ""
+    prepared_sha256: str = ""
+    last_safety_report: AssemblySafetyReport | None = None
+    assembly_state: Literal["original", "extracted", "candidate", "fitted_preview", "assembled"] = "extracted"
     # Future Phase 5A texturing independence (zero texturing implemented in 4.5A)
     uv_space_id: str = Field(default_factory=lambda: new_id("uvs"))
     independent_uv_space: bool = True
@@ -210,6 +220,81 @@ class ComponentNode(BaseModel):
     notes: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class FitTransformSpec(BaseModel):
+    """Universal fitting parameters relative to a host AttachmentSocket."""
+
+    offset_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    rotation_euler_deg: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    uniform_scale: float = Field(default=1.0, gt=0.01, le=20.0)
+    align_normal: bool = True
+    match_interface_diameter: bool = False
+    pivot_origin_blender: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    socket_offset_angle_deg: float = 0.0
+
+
+class SafetyCheckResult(BaseModel):
+    """Single mandatory assembly safety gate. Unexecuted checks MUST use status='unverified'."""
+
+    name: str
+    status: Literal["passed", "failed", "unverified", "warning"]
+    value: float | int | str | None = None
+    threshold: str = ""
+    detail: str = ""
+
+
+class AssemblySafetyReport(BaseModel):
+    """Comprehensive Mode 1 / Mode 2 assembly safety & quality verification report."""
+
+    overall_passed: bool = False
+    has_unverified: bool = False
+    checks: list[SafetyCheckResult] = Field(default_factory=list)
+    measured_boundary_host: BoundaryMetrics | None = None
+    measured_boundary_candidate: BoundaryMetrics | None = None
+    common_coord_boundary_ratio: float = 0.0
+    collar_width_frac_used: float = 0.0
+    collar_exception_note: str = ""
+    assembled_vertex_count: int = 0
+    assembled_face_count: int = 0
+    peak_rss_mb: float = 0.0
+    elapsed_seconds: float = 0.0
+    subjective_visual_review_note: str = (
+        "Automated geometry checks do NOT replace human visual review of silhouette, proportion, and style."
+    )
+
+
+class CandidatePrepSpec(BaseModel):
+    """Non-destructive candidate preparation spec (pedestal clip, band trim, micro-speck cleanup)."""
+
+    clip_plane_origin: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    clip_plane_normal: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    clip_box_center: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    clip_box_extents: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    clip_box_rotation_euler_deg: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    remove_micro_specks_only: bool = True
+    protected_component_indices: list[int] = Field(default_factory=list)
+    clean_degenerates: bool = True
+
+
+class FitPreviewRecord(BaseModel):
+    """Isolated fit preview record (never overwrites original, extracted, or accepted assembly)."""
+
+    preview_id: str = Field(default_factory=lambda: new_id("fprev"))
+    component_id: str
+    candidate_id: str = ""
+    socket_id: str = ""
+    assembly_mode: AssemblyMode = "rigid_socket"
+    transform: Transform3D = Field(default_factory=Transform3D)
+    fit_spec: FitTransformSpec = Field(default_factory=FitTransformSpec)
+    preview_glb_rel_path: str = ""
+    ghost_original_glb_rel_path: str = ""
+    collision_count: int = 0
+    gap_mean: float = 0.0
+    gap_max: float = 0.0
+    overlap_count: int = 0
+    safety_report: AssemblySafetyReport | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
 
 
 class SeamIntegrationSpec(BaseModel):
@@ -265,5 +350,8 @@ class AssemblyGraph(BaseModel):
     active_variants: dict[str, str] = Field(default_factory=dict)
     merged_cache_rel_path: str | None = None
     merged_cache_sha256: str | None = None
+    assembled_master_rel_path: str | None = None
+    assembled_master_sha256: str | None = None
+    assembled_polygon_count: int = 0
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops
+from . import assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -82,6 +82,50 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p["extracted_glb_path"],
         p["trimmed_base_glb_path"],
         bool(p.get("export_normals", False)),
+        bool(p.get("repair_mount_surface", False)),
+    ),
+    "prepare_component_candidate": lambda p: assembly_ops_bl.prepare_component_candidate(
+        p["input_glb_path"],
+        p["output_glb_path"],
+        p.get("prep_spec"),
+        bool(p.get("export_normals", False)),
+    ),
+    "fit_component_to_socket": lambda p: assembly_ops_bl.fit_component_to_socket(
+        p["host_glb_path"],
+        p["candidate_glb_path"],
+        p["socket_origin_blender"],
+        p["socket_normal_blender"],
+        host_interface_diameter=float(p.get("host_interface_diameter", 0.0)),
+        fit_spec=p.get("fit_spec"),
+        explicit_transform=p.get("explicit_transform"),
+        original_extracted_glb_path=p.get("original_extracted_glb_path", ""),
+        fitted_preview_glb_path=p.get("fitted_preview_glb_path", ""),
+        export_normals=bool(p.get("export_normals", False)),
+    ),
+    "assemble_rigid_sockets": lambda p: assembly_ops_bl.assemble_rigid_sockets(
+        p["root_glb_path"],
+        p.get("root_name", "Asset"),
+        p.get("attachments") or [],
+        collection_name=p.get("collection_name", "Forge3D_Assembly"),
+        output_glb_path=p.get("output_glb_path", ""),
+        export_normals=bool(p.get("export_normals", False)),
+    ),
+    "integrate_component_seam": lambda p: assembly_ops_bl.integrate_component_seam(
+        p["host_glb_path"],
+        p["candidate_glb_path"],
+        fit_transform=p.get("fit_transform"),
+        collar_width_frac=float(p.get("collar_width_frac", 0.04)),
+        taubin_iterations=int(p.get("taubin_iterations", 3)),
+        protected_aabbs=p.get("protected_aabbs"),
+        expected_scale_range=tuple(p.get("expected_scale_range") or (0.05, 6.0)),
+        output_glb_path=p.get("output_glb_path", ""),
+        export_normals=bool(p.get("export_normals", False)),
+        component_label=p.get("component_label", "component"),
+    ),
+    "export_assembly_glb": lambda p: assembly_ops_bl.export_assembly_glb(
+        p["path"],
+        collection_name=p.get("collection_name", "Forge3D_Assembly"),
+        export_normals=bool(p.get("export_normals", False)),
     ),
     "analyze_component_interface": lambda p: component_ops.analyze_component_interface(
         p.get("object_name", ""),

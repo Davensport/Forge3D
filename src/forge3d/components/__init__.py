@@ -1,6 +1,9 @@
 """Universal asset-agnostic component architecture for Forge3D Phase 4.5A."""
 
 from forge3d.components.assembly_graph import ComponentWorkspaceManager, resolve_project_path
+from forge3d.components.assembly_ops import AssemblyService, evaluate_proportion_sanity
+from forge3d.components.assembly_sync import AssemblyBlenderSyncManager
+from forge3d.components.exporter import parse_glb_json_chunk, verify_modular_glb_export
 from forge3d.components.coords import (
     basis_from_normal,
     blender_aabb_to_gltf,
@@ -39,32 +42,44 @@ from forge3d.components.regional_refs import (
 )
 from forge3d.components.schemas import (
     AssemblyGraph,
+    AssemblySafetyReport,
     AttachmentSocket,
     BoundaryMetrics,
+    CandidatePrepSpec,
     ComponentCandidateRecord,
     ComponentNode,
     ComponentReferenceItem,
     ComponentVersionRecord,
+    FitPreviewRecord,
+    FitTransformSpec,
     FloatingComponentAudit,
     RegionCutSpec,
+    SafetyCheckResult,
     SeamIntegrationSpec,
     TextureSetRecord,
     Transform3D,
 )
 
 __all__ = [
+    "AssemblyBlenderSyncManager",
     "AssemblyGraph",
+    "AssemblySafetyReport",
+    "AssemblyService",
     "AttachmentSocket",
     "BoundaryMetrics",
+    "CandidatePrepSpec",
     "ComponentCandidateRecord",
     "ComponentGenerationParams",
     "ComponentNode",
     "ComponentReferenceItem",
     "ComponentVersionRecord",
     "ComponentWorkspaceManager",
+    "FitPreviewRecord",
+    "FitTransformSpec",
     "FloatingComponentAudit",
     "RegionCutSpec",
     "RegionalGenerationWorker",
+    "SafetyCheckResult",
     "SeamIntegrationSpec",
     "TextureSetRecord",
     "Transform3D",
@@ -95,4 +110,7 @@ __all__ = [
     "replace_component_reference",
     "resolve_effective_component_references",
     "resolve_project_path",
+    "evaluate_proportion_sanity",
+    "parse_glb_json_chunk",
+    "verify_modular_glb_export",
 ]

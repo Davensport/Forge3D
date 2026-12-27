@@ -871,6 +871,7 @@ def extract_component_region(
     extracted_glb_path: str = "",
     trimmed_base_glb_path: str = "",
     export_normals: bool = False,
+    repair_mount_surface: bool = False,
 ) -> dict[str, Any]:
     """Non-destructively split a working mesh into extracted component & trimmed base GLBs."""
     if not extracted_glb_path or not trimmed_base_glb_path:
@@ -895,6 +896,31 @@ def extract_component_region(
     try:
         ext_obj, ext_bm = _build_submesh_object_from_faces(obj, bm, sel_faces, f"{obj.name}_Extracted")
         base_obj, base_bm = _build_submesh_object_from_faces(obj, bm, base_faces, f"{obj.name}_TrimmedBase")
+
+        mount_repaired = False
+        if repair_mount_surface:
+            bd_edges = [e for e in base_bm.edges if len(e.link_faces) == 1]
+            bd_metrics_pre = _measure_boundary_loops_bm(base_bm, obj.matrix_world)
+            # Only fill small bounded mount cutouts — never cap large intentional openings!
+            total_area = sum(f.calc_area() for f in base_bm.faces) or 1e-9
+            rad = float(bd_metrics_pre["interface_radius"])
+            est_hole_area = math.pi * rad * rad
+            if 0 < len(bd_edges) <= 2500 and bd_metrics_pre["boundary_loop_count"] <= 4 and (est_hole_area / total_area) < 0.12:
+                try:
+                    res_fill = bmesh.ops.holes_fill(base_bm, edges=bd_edges, sides=0)
+                    new_faces = list(res_fill.get("faces") or [])
+                    if not new_faces:
+                        # Fallback contextual create on individual loops
+                        res_cc = bmesh.ops.contextual_create(base_bm, geom=bd_edges)
+                        new_faces = list(res_cc.get("faces") or [])
+                    if new_faces:
+                        bmesh.ops.triangulate(base_bm, faces=new_faces, quad_method="BEAUTY", ngon_method="BEAUTY")
+                        bmesh.ops.recalc_face_normals(base_bm, faces=list(base_bm.faces))
+                        base_bm.normal_update()
+                        base_bm.to_mesh(base_obj.data)
+                        mount_repaired = True
+                except Exception:
+                    mount_repaired = False
 
         ext_boundary = _measure_boundary_loops_bm(ext_bm, obj.matrix_world)
         base_boundary = _measure_boundary_loops_bm(base_bm, obj.matrix_world)
@@ -929,6 +955,7 @@ def extract_component_region(
             **info,
             "object_name": obj.name,
             "scene_diagonal": round(float(scene_diag), 5),
+            "mount_surface_repaired": mount_repaired,
             "extracted_glb_path": str(Path(extracted_glb_path).resolve()),
             "trimmed_base_glb_path": str(Path(trimmed_base_glb_path).resolve()),
             "extracted_aabb_blender": [[round(float(x), 5) for x in ext_min], [round(float(x), 5) for x in ext_max]],

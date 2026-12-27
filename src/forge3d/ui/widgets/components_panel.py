@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QTreeWidget,
     QTreeWidgetItem,
@@ -40,12 +41,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from forge3d.components.coords import normal_from_pitch_yaw_deg
+from forge3d.components.coords import normal_from_pitch_yaw_deg, pitch_yaw_deg_from_normal
 from forge3d.components.regional_refs import resolve_effective_component_references
 from forge3d.components.schemas import (
     AssemblyGraph,
+    AssemblySafetyReport,
     ComponentCandidateRecord,
     ComponentNode,
+    FitTransformSpec,
     RegionCutSpec,
 )
 from forge3d.config.settings import AppSettings
@@ -149,6 +152,23 @@ class ComponentsPanel(QWidget):
     compare_candidate_requested = Signal(str, str)       # component_id, candidate_id
     analyze_candidate_requested = Signal(str, str)       # component_id, candidate_id
     activate_candidate_requested = Signal(str, str)      # component_id, candidate_id
+
+    # Phase 4.5B: Fitting, Rigid Socket Assembly, Localized Seam Integration & Sync/Export
+    auto_fit_requested = Signal(str, str)                # component_id, candidate_id
+    fit_override_changed = Signal(str, str, object)      # component_id, candidate_id, FitTransformSpec
+    undo_fit_requested = Signal(str)                     # component_id
+    reset_fit_requested = Signal(str)                    # component_id
+    ghost_original_toggled = Signal(bool)
+    prepare_candidate_requested = Signal(str, str)       # component_id, candidate_id
+    attach_socket_requested = Signal(str, str)           # component_id, candidate_id
+    swap_socket_requested = Signal(str, str)             # component_id, candidate_id
+    detach_socket_requested = Signal(str)                # component_id
+    pivot_angle_changed = Signal(str, float)             # component_id, angle_deg
+    preview_seam_requested = Signal(str, str)            # component_id, candidate_id
+    accept_assembly_requested = Signal(str)              # component_id
+    reject_assembly_requested = Signal(str)              # component_id
+    sync_assembly_blender_requested = Signal()
+    export_modular_glb_requested = Signal()
 
     def __init__(self, settings: AppSettings | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -471,7 +491,8 @@ class ComponentsPanel(QWidget):
         self.cand_load_btn = QPushButton("Load")
         self.cand_cmp_btn = QPushButton("Compare")
         self.cand_audit_btn = QPushButton("Audit")
-        self.cand_use_btn = QPushButton("Set Active")
+        self.cand_use_btn = QPushButton("Active")
+        self.cand_use_btn.setToolTip("Set selected candidate as active")
         for b in (self.cand_load_btn, self.cand_cmp_btn, self.cand_audit_btn, self.cand_use_btn):
             b.setStyleSheet("padding:2px 5px; font-size:7.6pt;")
             cbtn_row.addWidget(b)
@@ -487,10 +508,176 @@ class ComponentsPanel(QWidget):
         gv.addWidget(self.cand_info_lbl)
         v.addWidget(ggrp)
 
+        # --- Section 5: Fit & Assemble (Milestone 4.5B) ---
+        agrp = QGroupBox("Fit && Assemble")
+        av = QVBoxLayout(agrp)
+        av.setSpacing(5)
+
+        state_row = QHBoxLayout()
+        state_row.addWidget(QLabel("State:"))
+        self.assembly_state_pill = QLabel("Original")
+        self.assembly_state_pill.setStyleSheet(
+            f"background:#23272D; border:1px solid {TEXT_MUTED}; border-radius:8px; "
+            f"padding:1px 7px; font-size:7.4pt; color:{TEXT_MUTED};"
+        )
+        state_row.addWidget(self.assembly_state_pill)
+        state_row.addStretch(1)
+        self.ghost_orig_chk = QCheckBox("Ghost")
+        self.ghost_orig_chk.setToolTip("Show ghosted original extracted component for comparison")
+        self.ghost_orig_chk.toggled.connect(self.ghost_original_toggled.emit)
+        state_row.addWidget(self.ghost_orig_chk)
+        av.addLayout(state_row)
+
+        fit_btn_row = QHBoxLayout()
+        fit_btn_row.setSpacing(3)
+        self.auto_fit_btn = QPushButton("Auto-Fit")
+        self.undo_fit_btn = QPushButton("Undo")
+        self.reset_fit_btn = QPushButton("Reset")
+        for b in (self.auto_fit_btn, self.undo_fit_btn, self.reset_fit_btn):
+            b.setStyleSheet("padding:2px 6px; font-size:7.7pt;")
+            fit_btn_row.addWidget(b)
+        self.auto_fit_btn.clicked.connect(lambda: self._emit_cand_action(self.auto_fit_requested))
+        self.undo_fit_btn.clicked.connect(self._on_undo_fit_clicked)
+        self.reset_fit_btn.clicked.connect(self._on_reset_fit_clicked)
+        av.addLayout(fit_btn_row)
+
+        foff_row = QHBoxLayout()
+        foff_row.setSpacing(3)
+        foff_row.addWidget(QLabel("Offset:"))
+        self.fit_off_x = self._make_spin(-5.0, 5.0, 0.0, 0.01)
+        self.fit_off_y = self._make_spin(-5.0, 5.0, 0.0, 0.01)
+        self.fit_off_z = self._make_spin(-5.0, 5.0, 0.0, 0.01)
+        for sp in (self.fit_off_x, self.fit_off_y, self.fit_off_z):
+            foff_row.addWidget(sp, 1)
+        av.addLayout(foff_row)
+
+        frot_row = QHBoxLayout()
+        frot_row.setSpacing(3)
+        frot_row.addWidget(QLabel("Rot:"))
+        self.fit_rot_x = self._make_spin(-180.0, 180.0, 0.0, 2.0, decimals=1)
+        self.fit_rot_y = self._make_spin(-180.0, 180.0, 0.0, 2.0, decimals=1)
+        self.fit_rot_z = self._make_spin(-180.0, 180.0, 0.0, 2.0, decimals=1)
+        for sp in (self.fit_rot_x, self.fit_rot_y, self.fit_rot_z):
+            frot_row.addWidget(sp, 1)
+        av.addLayout(frot_row)
+
+        fscl_row = QHBoxLayout()
+        fscl_row.setSpacing(4)
+        fscl_row.addWidget(QLabel("Scale:"))
+        self.fit_scale_spin = self._make_spin(0.05, 10.0, 1.0, 0.02, decimals=3)
+        self.fit_align_normal_chk = QCheckBox("Align")
+        self.fit_align_normal_chk.setToolTip("Align component interface axis to socket normal")
+        self.fit_align_normal_chk.setChecked(True)
+        self.fit_match_diam_chk = QCheckBox("Diam")
+        self.fit_match_diam_chk.setToolTip("Scale uniformly to match socket interface diameter")
+        fscl_row.addWidget(self.fit_scale_spin, 1)
+        fscl_row.addWidget(self.fit_align_normal_chk)
+        fscl_row.addWidget(self.fit_match_diam_chk)
+        av.addLayout(fscl_row)
+
+        self.apply_fit_btn = QPushButton("Update Fit Preview")
+        self.apply_fit_btn.setStyleSheet("padding:2px 6px; font-size:7.8pt;")
+        self.apply_fit_btn.clicked.connect(self._on_apply_fit_override)
+        av.addWidget(self.apply_fit_btn)
+
+        # Mode 1: Rigid Socket Assembly controls
+        self.rigid_mode_group = QGroupBox("Rigid Socket (No Welding)")
+        rmv = QVBoxLayout(self.rigid_mode_group)
+        rmv.setSpacing(4)
+        rbtn = QHBoxLayout()
+        rbtn.setSpacing(3)
+        self.attach_socket_btn = QPushButton("Attach")
+        self.swap_socket_btn = QPushButton("Swap")
+        self.detach_socket_btn = QPushButton("Detach")
+        for b in (self.attach_socket_btn, self.swap_socket_btn, self.detach_socket_btn):
+            b.setStyleSheet("padding:2px 6px; font-size:7.7pt;")
+            rbtn.addWidget(b)
+        self.attach_socket_btn.clicked.connect(lambda: self._emit_cand_or_active_action(self.attach_socket_requested))
+        self.swap_socket_btn.clicked.connect(lambda: self._emit_cand_or_active_action(self.swap_socket_requested))
+        self.detach_socket_btn.clicked.connect(self._on_detach_socket_clicked)
+        rmv.addLayout(rbtn)
+
+        piv_row = QHBoxLayout()
+        piv_row.setSpacing(4)
+        piv_row.addWidget(QLabel("Pivot °:"))
+        self.pivot_slider = QSlider(Qt.Orientation.Horizontal)
+        self.pivot_slider.setRange(-120, 120)
+        self.pivot_slider.setValue(0)
+        self.pivot_spin = self._make_spin(-120.0, 120.0, 0.0, 5.0, decimals=1)
+        self.pivot_spin.setMaximumWidth(62)
+        self.pivot_slider.valueChanged.connect(self._on_pivot_slider_changed)
+        self.pivot_spin.valueChanged.connect(self._on_pivot_spin_changed)
+        piv_row.addWidget(self.pivot_slider, 1)
+        piv_row.addWidget(self.pivot_spin)
+        rmv.addLayout(piv_row)
+
+        self.clearance_lbl = QLabel("Clearance: —")
+        self.clearance_lbl.setObjectName("muted")
+        self.clearance_lbl.setWordWrap(True)
+        rmv.addWidget(self.clearance_lbl)
+        av.addWidget(self.rigid_mode_group)
+
+        # Mode 2: Localized Seam Integration controls
+        self.seam_mode_group = QGroupBox("Seam Integration (Collar Band)")
+        smv = QVBoxLayout(self.seam_mode_group)
+        smv.setSpacing(4)
+        sbtn1 = QHBoxLayout()
+        sbtn1.setSpacing(3)
+        self.prepare_cand_btn = QPushButton("Prepare")
+        self.preview_seam_btn = QPushButton("Preview Seam")
+        self.preview_seam_btn.setObjectName("primaryBtn")
+        self.prepare_cand_btn.setStyleSheet("padding:2px 6px; font-size:7.7pt;")
+        self.preview_seam_btn.setStyleSheet("padding:2px 6px; font-size:7.7pt;")
+        self.prepare_cand_btn.clicked.connect(lambda: self._emit_cand_or_active_action(self.prepare_candidate_requested))
+        self.preview_seam_btn.clicked.connect(lambda: self._emit_cand_or_active_action(self.preview_seam_requested))
+        sbtn1.addWidget(self.prepare_cand_btn)
+        sbtn1.addWidget(self.preview_seam_btn, 1)
+        smv.addLayout(sbtn1)
+
+        self.safety_badge_lbl = QLabel("Safety Gate: Not Run")
+        self.safety_badge_lbl.setWordWrap(True)
+        self.safety_badge_lbl.setStyleSheet(
+            f"background:#23272D; border:1px solid {TEXT_MUTED}; border-radius:6px; "
+            f"padding:2px 6px; font-size:7.3pt; color:{TEXT_MUTED};"
+        )
+        smv.addWidget(self.safety_badge_lbl)
+
+        sbtn2 = QHBoxLayout()
+        sbtn2.setSpacing(3)
+        self.accept_asm_btn = QPushButton("Accept")
+        self.reject_asm_btn = QPushButton("Reject && Restore")
+        self.accept_asm_btn.setStyleSheet("padding:2px 6px; font-size:7.7pt;")
+        self.reject_asm_btn.setStyleSheet("padding:2px 6px; font-size:7.7pt;")
+        self.accept_asm_btn.clicked.connect(self._on_accept_assembly_clicked)
+        self.reject_asm_btn.clicked.connect(self._on_reject_assembly_clicked)
+        sbtn2.addWidget(self.accept_asm_btn)
+        sbtn2.addWidget(self.reject_asm_btn)
+        smv.addLayout(sbtn2)
+        av.addWidget(self.seam_mode_group)
+
+        # Live Blender Sync & Modular GLB Export
+        exp_row = QHBoxLayout()
+        exp_row.setSpacing(3)
+        self.sync_asm_btn = QPushButton("Sync Forge3D_Assembly")
+        self.export_glb_btn = QPushButton("Export GLB…")
+        for b in (self.sync_asm_btn, self.export_glb_btn):
+            b.setStyleSheet("padding:2px 6px; font-size:7.6pt;")
+            exp_row.addWidget(b, 1)
+        self.sync_asm_btn.clicked.connect(self.sync_assembly_blender_requested.emit)
+        self.export_glb_btn.clicked.connect(self.export_modular_glb_requested.emit)
+        av.addLayout(exp_row)
+
+        self.assembly_info_lbl = QLabel("")
+        self.assembly_info_lbl.setObjectName("muted")
+        self.assembly_info_lbl.setWordWrap(True)
+        av.addWidget(self.assembly_info_lbl)
+        v.addWidget(agrp)
+
         v.addStretch(1)
         self.scroll.setWidget(host)
         outer.addWidget(self.scroll)
         self._on_selection_mode_changed()
+        self._update_mode_group_visibility("rigid_socket", is_root=True)
 
     @staticmethod
     def _make_spin(lo: float, hi: float, val: float, step: float, decimals: int = 3) -> QDoubleSpinBox:
@@ -574,7 +761,71 @@ class ComponentsPanel(QWidget):
         self.version_combo.clear()
         if node is None:
             self._update_ref_tiles(None)
+            self._update_mode_group_visibility("rigid_socket", is_root=True)
+            self.set_assembly_state_badge("original")
+            self.update_safety_report(None)
             return
+
+        prev_guard = self._updating_controls
+        self._updating_controls = True
+        try:
+            # Sync component metadata & creation controls (fixes 4.5A UI mode mismatch bug)
+            self.comp_name_edit.setText(node.name)
+            self.role_tag_edit.setText(node.role_tag)
+            idx_mode = self.assembly_mode_combo.findData(node.assembly_mode)
+            if idx_mode >= 0:
+                self.assembly_mode_combo.setCurrentIndex(idx_mode)
+
+            # Sync cut_spec controls when present
+            if node.cut_spec is not None:
+                cs = node.cut_spec
+                idx_sel = self.selection_mode_combo.findData(cs.selection_mode)
+                if idx_sel >= 0:
+                    self.selection_mode_combo.setCurrentIndex(idx_sel)
+                pos = cs.box_center if cs.selection_mode == "oriented_box" else (
+                    cs.seed_points[0] if (cs.selection_mode in ("geodesic_seed_radius", "connected_component") and cs.seed_points) else cs.plane_origin
+                )
+                if len(pos) == 3:
+                    self.pos_x.setValue(float(pos[0]))
+                    self.pos_y.setValue(float(pos[1]))
+                    self.pos_z.setValue(float(pos[2]))
+                if cs.selection_mode == "oriented_box":
+                    self.rot_pitch.setValue(float(cs.box_rotation_euler_deg[0]))
+                    self.rot_roll.setValue(float(cs.box_rotation_euler_deg[1]))
+                    self.rot_yaw.setValue(float(cs.box_rotation_euler_deg[2]))
+                    self.size_x.setValue(float(cs.box_extents[0]))
+                    self.size_y.setValue(float(cs.box_extents[1]))
+                    self.size_z.setValue(float(cs.box_extents[2]))
+                else:
+                    pitch, yaw = pitch_yaw_deg_from_normal(cs.plane_normal)
+                    self.rot_pitch.setValue(float(pitch))
+                    self.rot_yaw.setValue(float(yaw))
+                    self.rot_roll.setValue(0.0)
+                self.radius_spin.setValue(float(cs.geodesic_radius_ratio))
+                self.flip_side_chk.setChecked(bool(cs.flip_side))
+                self.primary_only_chk.setChecked(bool(cs.keep_primary_island_only))
+                self._protected_aabbs = [dict(b) for b in cs.protected_aabbs]
+                self.prot_list.clear()
+                for b in self._protected_aabbs:
+                    self.prot_list.addItem(str(b.get("label") or "Protected Region"))
+                mode_str = str(cs.selection_mode)
+                self.rot_widget.setVisible(mode_str in ("oriented_plane", "oriented_box"))
+                self.rot_roll.setVisible(mode_str == "oriented_box")
+                self.size_widget.setVisible(mode_str == "oriented_box")
+                self.radius_widget.setVisible(mode_str == "geodesic_seed_radius")
+
+            # Sync pivot angle
+            self.pivot_spin.setValue(float(node.pivot_angle_deg))
+            self.pivot_slider.setValue(int(round(node.pivot_angle_deg)))
+
+            # Sync visual state pill & mode groups
+            is_root = self._graph is not None and node.component_id == self._graph.root_component_id
+            state = "original" if is_root else node.assembly_state
+            self.set_assembly_state_badge(state)
+            self._update_mode_group_visibility(node.assembly_mode, is_root=is_root)
+            self.update_safety_report(node.last_safety_report)
+        finally:
+            self._updating_controls = prev_guard
 
         for cand in node.candidates:
             active_tag = " ★" if cand.candidate_id == node.active_candidate_id else ""
@@ -588,6 +839,75 @@ class ComponentsPanel(QWidget):
             self.version_combo.setCurrentIndex(self.version_combo.count() - 1)
 
         self._update_ref_tiles(node)
+
+    def _update_mode_group_visibility(self, assembly_mode: str, *, is_root: bool = False) -> None:
+        self.rigid_mode_group.setVisible((not is_root) and assembly_mode == "rigid_socket")
+        self.seam_mode_group.setVisible((not is_root) and assembly_mode == "seam_merge")
+        for w in (self.auto_fit_btn, self.undo_fit_btn, self.reset_fit_btn, self.apply_fit_btn):
+            w.setEnabled(not is_root)
+
+    def set_assembly_state_badge(self, state: str) -> None:
+        labels = {
+            "original": ("Original", TEXT_MUTED, "#23272D"),
+            "extracted": ("Extracted", ACCENT_TEAL, "#18282B"),
+            "candidate": ("Candidate", "#5DA9E9", "#172533"),
+            "fitted_preview": ("Fitted Preview", WARN_AMBER, "#2D2514"),
+            "assembled": ("Assembled", ACCENT_EMERALD, "#1A2D24"),
+        }
+        txt, col, bg = labels.get(state, (state.replace("_", " ").title(), TEXT_MUTED, "#23272D"))
+        self.assembly_state_pill.setText(txt)
+        self.assembly_state_pill.setStyleSheet(
+            f"background:{bg}; border:1px solid {col}; border-radius:8px; "
+            f"padding:1px 7px; font-size:7.4pt; color:{col};"
+        )
+
+    def update_safety_report(self, report: AssemblySafetyReport | None) -> None:
+        if report is None:
+            self.safety_badge_lbl.setText("Safety Gate: Not Run")
+            self.safety_badge_lbl.setStyleSheet(
+                f"background:#23272D; border:1px solid {TEXT_MUTED}; border-radius:6px; "
+                f"padding:2px 6px; font-size:7.3pt; color:{TEXT_MUTED};"
+            )
+            return
+        n_pass = sum(1 for c in report.checks if c.status == "passed")
+        n_fail = sum(1 for c in report.checks if c.status == "failed")
+        n_unv = sum(1 for c in report.checks if c.status == "unverified")
+        if report.overall_passed and n_unv == 0 and n_fail == 0:
+            col, bg, head = ACCENT_EMERALD, "#1A2D24", "PASSED"
+        elif n_fail > 0:
+            col, bg, head = "#E05252", "#3A1D1D", "FAILED"
+        else:
+            col, bg, head = WARN_AMBER, "#2D2514", "UNVERIFIED"
+        self.safety_badge_lbl.setText(
+            f"Safety Gate: {head} ({n_pass} pass, {n_fail} fail, {n_unv} unverified)"
+        )
+        self.safety_badge_lbl.setStyleSheet(
+            f"background:{bg}; border:1px solid {col}; border-radius:6px; "
+            f"padding:2px 6px; font-size:7.3pt; color:{col};"
+        )
+
+    def set_clearance_info(self, text: str) -> None:
+        self.clearance_lbl.setText(text)
+
+    def set_assembly_info(self, text: str) -> None:
+        self.assembly_info_lbl.setText(text)
+
+    def build_fit_spec(self) -> FitTransformSpec:
+        return FitTransformSpec(
+            offset_blender=[
+                float(self.fit_off_x.value()),
+                float(self.fit_off_y.value()),
+                float(self.fit_off_z.value()),
+            ],
+            rotation_euler_deg=[
+                float(self.fit_rot_x.value()),
+                float(self.fit_rot_y.value()),
+                float(self.fit_rot_z.value()),
+            ],
+            uniform_scale=float(self.fit_scale_spin.value()),
+            align_normal=self.fit_align_normal_chk.isChecked(),
+            match_interface_diameter=self.fit_match_diam_chk.isChecked(),
+        )
 
     def _update_ref_tiles(self, node: ComponentNode | None) -> None:
         if node is None or self._project is None:
@@ -800,3 +1120,69 @@ class ComponentsPanel(QWidget):
         cand_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if cand_id:
             sig.emit(self._selected_component_id, cand_id)
+
+    def _emit_cand_or_active_action(self, sig) -> None:
+        if not self._selected_component_id:
+            return
+        item = self.cand_list.currentItem()
+        cand_id = str(item.data(Qt.ItemDataRole.UserRole) or "") if item is not None else ""
+        if not cand_id:
+            node = self._selected_node()
+            if node is not None:
+                cand_id = node.active_candidate_id or ""
+        if cand_id:
+            sig.emit(self._selected_component_id, cand_id)
+
+    def _on_apply_fit_override(self) -> None:
+        if not self._selected_component_id:
+            return
+        item = self.cand_list.currentItem()
+        cand_id = str(item.data(Qt.ItemDataRole.UserRole) or "") if item is not None else ""
+        if not cand_id:
+            node = self._selected_node()
+            if node is not None:
+                cand_id = node.active_candidate_id or ""
+        if cand_id:
+            self.fit_override_changed.emit(self._selected_component_id, cand_id, self.build_fit_spec())
+
+    def _on_undo_fit_clicked(self) -> None:
+        if self._selected_component_id:
+            self.undo_fit_requested.emit(self._selected_component_id)
+
+    def _on_reset_fit_clicked(self) -> None:
+        if self._selected_component_id:
+            self.reset_fit_requested.emit(self._selected_component_id)
+
+    def _on_detach_socket_clicked(self) -> None:
+        if self._selected_component_id:
+            self.detach_socket_requested.emit(self._selected_component_id)
+
+    def _on_pivot_slider_changed(self, value: int) -> None:
+        if self._updating_controls:
+            return
+        self._updating_controls = True
+        try:
+            self.pivot_spin.setValue(float(value))
+        finally:
+            self._updating_controls = False
+        if self._selected_component_id:
+            self.pivot_angle_changed.emit(self._selected_component_id, float(value))
+
+    def _on_pivot_spin_changed(self, value: float) -> None:
+        if self._updating_controls:
+            return
+        self._updating_controls = True
+        try:
+            self.pivot_slider.setValue(int(round(value)))
+        finally:
+            self._updating_controls = False
+        if self._selected_component_id:
+            self.pivot_angle_changed.emit(self._selected_component_id, float(value))
+
+    def _on_accept_assembly_clicked(self) -> None:
+        if self._selected_component_id:
+            self.accept_assembly_requested.emit(self._selected_component_id)
+
+    def _on_reject_assembly_clicked(self) -> None:
+        if self._selected_component_id:
+            self.reject_assembly_requested.emit(self._selected_component_id)

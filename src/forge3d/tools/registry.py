@@ -69,6 +69,55 @@ class ExtractComponentRegionParams(BaseModel):
     extracted_glb_path: str = Field(min_length=1)
     trimmed_base_glb_path: str = Field(min_length=1)
     export_normals: bool = False
+    repair_mount_surface: bool = False
+
+
+class PrepareComponentCandidateParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    prep_spec: dict[str, Any] = Field(default_factory=dict)
+    export_normals: bool = False
+
+
+class FitComponentToSocketParams(BaseModel):
+    host_glb_path: str = Field(min_length=1)
+    candidate_glb_path: str = Field(min_length=1)
+    socket_origin_blender: list[float] = Field(min_length=3, max_length=3)
+    socket_normal_blender: list[float] = Field(min_length=3, max_length=3)
+    host_interface_diameter: float = 0.0
+    fit_spec: dict[str, Any] | None = None
+    explicit_transform: dict[str, Any] | None = None
+    original_extracted_glb_path: str = ""
+    fitted_preview_glb_path: str = ""
+    export_normals: bool = False
+
+
+class AssembleRigidSocketsParams(BaseModel):
+    root_glb_path: str = Field(min_length=1)
+    root_name: str = "Asset"
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    collection_name: str = "Forge3D_Assembly"
+    output_glb_path: str = ""
+    export_normals: bool = False
+
+
+class IntegrateComponentSeamParams(BaseModel):
+    host_glb_path: str = Field(min_length=1)
+    candidate_glb_path: str = Field(min_length=1)
+    fit_transform: dict[str, Any] | None = None
+    collar_width_frac: float = Field(default=0.04, ge=0.01, le=0.10)
+    taubin_iterations: int = Field(default=3, ge=0, le=8)
+    protected_aabbs: list[Any] | None = None
+    expected_scale_range: list[float] = Field(default_factory=lambda: [0.05, 6.0], min_length=2, max_length=2)
+    output_glb_path: str = ""
+    export_normals: bool = False
+    component_label: str = "component"
+
+
+class ExportAssemblyGlbParams(BaseModel):
+    path: str = Field(min_length=1)
+    collection_name: str = "Forge3D_Assembly"
+    export_normals: bool = False
 
 
 class AnalyzeComponentInterfaceParams(BaseModel):
@@ -591,6 +640,41 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Analyze a component mesh Z-profile (pedestal vs neck), connected islands, and exact boundary loop edge density.",
             phase_target="Phase 4.5A",
             params_model=AnalyzeComponentInterfaceParams,
+        ),
+        ToolDefinition(
+            name="prepare_component_candidate",
+            category=ToolCategory.GEOMETRY,
+            description="Prepare a component candidate (pedestal clip, band trim, conservative micro-speck cleanup, degenerate dissolve).",
+            phase_target="Phase 4.5B",
+            params_model=PrepareComponentCandidateParams,
+        ),
+        ToolDefinition(
+            name="fit_component_to_socket",
+            category=ToolCategory.GEOMETRY,
+            description="Fit a component candidate to a host socket with common-coord boundary metrics and BVHTree clearance diagnostics.",
+            phase_target="Phase 4.5B",
+            params_model=FitComponentToSocketParams,
+        ),
+        ToolDefinition(
+            name="assemble_rigid_sockets",
+            category=ToolCategory.PROJECT,
+            description="Build non-destructive Mode 1 rigid socket hierarchy inside Forge3D_Assembly with pivot articulation & clearance checks.",
+            phase_target="Phase 4.5B",
+            params_model=AssembleRigidSocketsParams,
+        ),
+        ToolDefinition(
+            name="integrate_component_seam",
+            category=ToolCategory.GEOMETRY,
+            description="Mode 2 localized collar-band seam integration (zero global remesh) with 13 mandatory safety checks.",
+            phase_target="Phase 4.5B",
+            params_model=IntegrateComponentSeamParams,
+        ),
+        ToolDefinition(
+            name="export_assembly_glb",
+            category=ToolCategory.PROJECT,
+            description="Export only Forge3D_Assembly collection preserving hierarchy, Socket_* empties, and extras metadata.",
+            phase_target="Phase 4.5B",
+            params_model=ExportAssemblyGlbParams,
         ),
         ToolDefinition(
             name="shutdown",

@@ -430,3 +430,23 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 | Originals SHA-256 intact | PASS | `Scout Human` (20), `Scout Head` (20), `Drake` (118), `Chest` (21), `Drake Head Refs` (4) |
 
 - **Standalone Embedded Report**: `milestone45a_proof/milestone45a_report.html` (`3.42 MB`, all screenshots & multi-view grids base64-embedded).
+
+## 12. Milestone 4.5B Universal Component Fitting, Rigid Socket Assembly & Localized Seam Integration Verification (2026-12-26)
+
+- **Tier 1 (`tests/test_phase45b_unit.py` + `test_phase45a_unit.py` + `test_tool_registry.py`)**: **`18 passed in 2.59s`** (offscreen; incl. `ComponentsPanel` mode-sync fix, monotonic `C1/C2` candidate numbering fix, `"unverified"` safety gate blocking, transactional reject/undo/reset/detach, `ToolRegistry`, `AssemblyBlenderSyncManager` conflict block, and `verify_modular_glb_export`).
+- **Tier 2 (`tests/test_phase45b_blender_integration.py`)**: **`3 passed in 9.72s`** (real Blender 5.2: `prepare_component_candidate`, Mode 1 rigid socket + mount repair + lid hinge + GLB round-trip, Mode 2 `4×` denser collar-band seam merge + 13 safety checks + oversized safety rejection).
+- **Tier 4 Offscreen Full Regression Suite**: **`147 passed, 1 skipped in 149.89s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.64s`**.
+- **Tier 3 Real-World PoC Validation (`scripts/run_phase45b_validation.py`, zero AI regeneration — reused preserved 4.5A candidates read-only; `all_originals_sha256_intact=True` across `214` watched files, `orphaned_processes=[]`)**:
+
+| PoC / Check | Status | Measured Detail |
+| --- | :---: | --- |
+| `Scout Human + Scout Head` (Mode 2) | PASS | `48.92s`, peak RSS `97.3 MB`; cut `z=0.732, pitch=+8°`, `14` micro-specks removed, `336,352v / 672,720f` assembled, `common_coord_boundary_ratio=5.104`, adaptive collar `8.0%`, `overall_passed=True` (honest sub-chin macro-angle note recorded) |
+| `Drake Creature` + 4.5A `C1` (`618,520v`) & `C2` (`581,033v`) (Mode 2) | PASS | `199.43s` total, peak RSS `97.2 MB`; tilted cut `origin=[0,-0.46,0.565], pitch=+16°` preserving shoulders/pauldrons/armor/torso; **C1**: `584,513v` prep (`21` specks), `1,248,931v / 2,497,834f` (`20.71s`, `ratio=1.373`, `1,044` vs `1,433` bv, `0.000000` protected disp); **C2** *(selected visually)*: `545,738v` prep (`8` specks), `1,210,229v / 2,420,430f` (`17.85s`, `ratio=1.443`, `1,044` vs `1,506` bv, `0.000000` disp across `619,127` protected & `490,162` outside-band verts); adaptive collar `8.0%` w/ honest sliver/normal/dihedral warnings |
+| `Treasure Chest` lock + repaired mount + lid hinge (Mode 1) | PASS | `82.73s`, peak RSS `97.3 MB`; `mount_surface_repaired=True` (diamond hole closed), lock variant `74,762v → 61,052v` (horizontal band strips removed), repeated attach/swap/restore/re-swap cycle verified, lid articulated upward `0°/35°/70°` around rear `Socket_lid_hinge` |
+| `Forge3D_Assembly` live sync & conflict protection | PASS | `generated_collection_preserved=True`, `conflict_blocked=True`, `pull_manual_edits` recovery verified |
+| Modular Godot GLB export & round-trip | PASS | `structural_godot_compatible=True`, `2` `Socket_*` empties w/ parent & `extras`, Blender re-import `312,817v / 620,740f`; **`godot_engine_import_tested=False`** (Godot binary not installed) |
+| Deliberate safety rejection & rollback | PASS | Oversized `scale=4.5` merge blocked (`attachment_scale_and_alignment:failed`); prior accepted master SHA-256 byte-identical (`e7b55497…`) |
+| Real-GPU desktop UI capture (RTX 4070 Ti SUPER) | PASS | `gl_ready=True, last_gl_error=0, mode_sync_verified=True`; live `2.42M`-tri Drake + `-70°` Chest lid pivot displayed in OpenGL 3.3 Core |
+
+- **Standalone Embedded Report**: `milestone45b_proof/milestone45b_report.html` (`9.25 MB`, all studio clay renders, wireframe diagnostics, contact sheets, and real-GPU desktop UI screenshots base64-embedded).
