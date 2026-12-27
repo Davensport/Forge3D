@@ -119,7 +119,70 @@ def generate_species_eye_textures(
     Image.fromarray(bc_u8).save(str(bc_p))
     Image.fromarray(orm_u8).save(str(orm_p))
     Image.fromarray(nrm_u8).save(str(nrm_p))
-    return {"base_color": str(bc_p), "orm": str(orm_p), "normal_tangent": str(nrm_p)}
+
+    # Also generate glTF/Godot-exportable scaled/pored eyelid textures matching the asset's skin
+    lid_sz = 256
+    lid_base = np.asarray(spec.eyelid_base_rgb, dtype=np.float32) / 255.0
+    rng = np.random.default_rng(42)
+    if spec.species_preset == "reptilian_slit":
+        # Seamless cellular Voronoi-like reptilian micro-scales
+        n_pts = 160
+        pts_x = rng.uniform(0.0, 1.0, n_pts).astype(np.float32)
+        pts_y = rng.uniform(0.0, 1.0, n_pts).astype(np.float32)
+        gx, gy = np.meshgrid(
+            (np.arange(lid_sz, dtype=np.float32) + 0.5) / float(lid_sz),
+            (np.arange(lid_sz, dtype=np.float32) + 0.5) / float(lid_sz),
+        )
+        d_min = np.full((lid_sz, lid_sz), 10.0, dtype=np.float32)
+        for px, py in zip(pts_x, pts_y):
+            ddx = np.abs(gx - px)
+            ddy = np.abs(gy - py)
+            ddx = np.minimum(ddx, 1.0 - ddx)
+            ddy = np.minimum(ddy, 1.0 - ddy)
+            d_min = np.minimum(d_min, np.sqrt(ddx * ddx + ddy * ddy))
+        height = np.clip(1.0 - d_min / max(1e-4, float(np.percentile(d_min, 96))), 0.0, 1.0)
+        height = height ** 0.72
+        shade = 0.62 + 0.44 * height
+        rough_base = 0.56
+        nrm_strength = 3.2
+    else:
+        # Subtle human skin pore micro-relief
+        noise = rng.normal(0.5, 0.14, (lid_sz, lid_sz)).astype(np.float32)
+        height = cv2.GaussianBlur(np.clip(noise, 0.0, 1.0), (5, 5), 1.2)
+        shade = 0.90 + 0.16 * height
+        rough_base = 0.48
+        nrm_strength = 0.8
+
+    lid_bc = np.clip(lid_base[None, None, :] * shade[:, :, None] * 255.0, 0, 255).astype(np.uint8)
+    lid_orm = np.empty((lid_sz, lid_sz, 3), dtype=np.uint8)
+    lid_orm[:, :, 0] = np.clip(np.round((0.76 + 0.24 * height) * 255.0), 0, 255).astype(np.uint8)
+    lid_orm[:, :, 1] = np.clip(np.round((rough_base + 0.12 * (1.0 - height)) * 255.0), 0, 255).astype(np.uint8)
+    lid_orm[:, :, 2] = 0
+    # OpenGL tangent normal (+Y up)
+    dx_h = cv2.Sobel(height, cv2.CV_32F, 1, 0, ksize=3) * nrm_strength
+    dy_h = -cv2.Sobel(height, cv2.CV_32F, 0, 1, ksize=3) * nrm_strength
+    dz_h = np.ones_like(height)
+    n_len = np.maximum(np.sqrt(dx_h * dx_h + dy_h * dy_h + dz_h * dz_h), 1e-6)
+    lid_nrm = np.stack([
+        np.clip(np.round((dx_h / n_len * 0.5 + 0.5) * 255.0), 0, 255),
+        np.clip(np.round((dy_h / n_len * 0.5 + 0.5) * 255.0), 0, 255),
+        np.clip(np.round((dz_h / n_len * 0.5 + 0.5) * 255.0), 0, 255),
+    ], axis=2).astype(np.uint8)
+    lbc_p = od / "eyelid_base_color.png"
+    lorm_p = od / "eyelid_orm.png"
+    lnrm_p = od / "eyelid_normal.png"
+    Image.fromarray(lid_bc).save(str(lbc_p))
+    Image.fromarray(lid_orm).save(str(lorm_p))
+    Image.fromarray(lid_nrm).save(str(lnrm_p))
+
+    return {
+        "base_color": str(bc_p),
+        "orm": str(orm_p),
+        "normal_tangent": str(nrm_p),
+        "eyelid_base_color": str(lbc_p),
+        "eyelid_orm": str(lorm_p),
+        "eyelid_normal_tangent": str(lnrm_p),
+    }
 
 
 def erase_painted_eyes_from_albedo(
@@ -129,8 +192,8 @@ def erase_painted_eyes_from_albedo(
     eye_spec: EyeAnatomySpec,
     output_png_path: str | Path,
     *,
-    erase_radius_ratio: float = 1.65,
-    vivid_orange_boost_ratio: float = 2.95,
+    erase_radius_ratio: float = 1.95,
+    vivid_orange_boost_ratio: float = 3.65,
 ) -> dict[str, int | float | str]:
     """Erase old projected painted eyes around 3D orbital cavities using Telea inpainting.
 
@@ -154,36 +217,35 @@ def erase_painted_eyes_from_albedo(
     dr = np.linalg.norm(pos_ws_bl - rc[None, None, :], axis=2)
     d_min = np.minimum(dl, dr)
 
-    # Catch saturated iris pixels spilling past the socket rim (e.g. old amber/gold projection)
+    # Catch saturated iris pixels AND stray dark pupil specks spilling past the socket rim
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    # Detect warm/orange/amber saturated pixels near the eye socket only (never touches armor/buckles)
-    is_warm_vivid = (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 65) & (hsv[:, :, 0] < 40)
-    mask = valid & ((d_min <= r_base) | ((d_min <= r_vivid) & is_warm_vivid))
+    is_warm_vivid = (hsv[:, :, 1] > 52) & (hsv[:, :, 2] > 42) & ((hsv[:, :, 0] < 44) | (hsv[:, :, 0] > 168))
+    is_dark_pupil_speck = (hsv[:, :, 2] < 38) & (d_min <= r_base * 1.15)
+    mask = valid & ((d_min <= r_base) | ((d_min <= r_vivid) & is_warm_vivid) | is_dark_pupil_speck)
     erased_px = int(np.sum(mask))
 
     if erased_px > 0:
-        # Sample median neutral facial scale color from tight surrounding ring outside mask
-        ring = valid & (~mask) & (d_min > r_base) & (d_min <= r_base * 1.65)
+        # Sample median neutral facial scale color from clean surrounding ring outside mask
+        ring = valid & (~mask) & (d_min > r_base) & (d_min <= r_base * 1.75) & (~is_warm_vivid)
         if int(np.sum(ring)) >= 12:
             fill_rgb = np.median(rgb[ring], axis=0).astype(np.uint8)
         else:
             fill_rgb = np.asarray(eye_spec.eyelid_base_rgb, dtype=np.uint8)
 
-        # Dilate mask slightly to wipe soft iris bleed edges
+        # Dilate mask slightly to wipe soft iris/eyeliner bleed edges
         m_u8 = (mask.astype(np.uint8)) * 255
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         m_u8 = cv2.dilate(m_u8, kernel, iterations=1) & (valid.astype(np.uint8) * 255)
         erased_px = int(np.sum(m_u8 > 0))
 
-        # Seed interior with ring median before Telea smoothing so colors stay crisp & neutral
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        inpainted = cv2.inpaint(bgr, m_u8, inpaintRadius=9, flags=cv2.INPAINT_TELEA)
+        inpainted = cv2.inpaint(bgr, m_u8, inpaintRadius=11, flags=cv2.INPAINT_TELEA)
         rgb_out = cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
-        # Blend subtly toward median dark scale inside deepest socket core (no bright halos)
-        deep = valid & (d_min <= r_base * 0.85)
+        # Blend subtly toward median neutral scale inside socket core (eliminates orange/black specks)
+        deep = valid & (d_min <= r_base * 0.92)
         if deep.any():
             rgb_out[deep] = np.clip(
-                0.55 * rgb_out[deep].astype(np.float32) + 0.45 * fill_rgb[None, :].astype(np.float32),
+                0.45 * rgb_out[deep].astype(np.float32) + 0.55 * fill_rgb[None, :].astype(np.float32),
                 0,
                 255,
             ).astype(np.uint8)

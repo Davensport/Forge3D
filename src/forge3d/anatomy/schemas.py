@@ -187,6 +187,8 @@ class EyeAnatomySpec(BaseModel):
     cornea_roughness: float = Field(default=0.06, ge=0.02, le=0.35)
     eyelid_base_rgb: list[int] = Field(default_factory=lambda: [68, 82, 98], min_length=3, max_length=3)
     socket_interior_rgb: list[int] = Field(default_factory=lambda: [20, 22, 26], min_length=3, max_length=3)
+    eyelid_uv_transfer_enabled: bool = True
+    eyelid_recess_inset_ratio: float = Field(default=0.08, ge=0.0, le=0.35)
     source: AnatomyValueSource = "inferred"
 
 
@@ -201,7 +203,11 @@ class JawMouthAnatomySpec(BaseModel):
     mouth_corner_y: float = 0.0
     mouth_corner_x_ratio: float = Field(default=0.52, ge=0.15, le=0.95)
     mouth_width_profile: list[list[float]] = Field(default_factory=list)  # optional [[y, half_x], ...]
-    slit_half_height_m: float = Field(default=0.0020, ge=0.0005, le=0.02)
+    upper_mouth_width_profile: list[list[float]] = Field(default_factory=list)
+    lower_mouth_width_profile: list[list[float]] = Field(default_factory=list)
+    inner_cheek_membrane_enabled: bool = True
+    lip_roll_inset_m: float = Field(default=0.0032, ge=0.0, le=0.02)
+    slit_half_height_m: float = Field(default=0.0004, ge=0.0002, le=0.02)
     lip_wall_thickness_m: float = Field(default=0.014, ge=0.003, le=0.08)
     oral_cavity_depth_m: float = Field(default=0.18, ge=0.02, le=1.0)
     oral_cavity_height_m: float = Field(default=0.068, ge=0.01, le=0.5)

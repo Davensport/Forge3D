@@ -353,6 +353,41 @@ def _make_landmark(
     )
 
 
+def _measure_upper_lower_width_profiles(
+    hv: np.ndarray,
+    frame: LocalHeadFrame,
+    seam_pts: list[list[float]],
+    *,
+    band_half_h: float = 0.032,
+) -> tuple[list[list[float]], list[list[float]]]:
+    """Measure actual exterior half-width profiles above and below the mouth seam.
+
+    Ensures the oral cavity, inner cheeks, and lower gums strictly fit inside the real
+    mandible width instead of protruding behind the mouth corners.
+    """
+    ox = frame.origin_bl[0]
+    upper_prof: list[list[float]] = []
+    lower_prof: list[list[float]] = []
+    pts_sorted = sorted(seam_pts, key=lambda p: p[0])
+    for yv, zv in pts_sorted:
+        ym = np.abs(hv[:, 1] - float(yv)) < max(0.014, 0.035 * frame.head_depth)
+        up_m = ym & (hv[:, 2] >= float(zv) + 0.002) & (hv[:, 2] <= float(zv) + band_half_h)
+        lo_m = ym & (hv[:, 2] <= float(zv) - 0.002) & (hv[:, 2] >= float(zv) - band_half_h)
+        # Use 88th percentile abs(x - ox) so isolated cheek spikes don't inflate jaw width
+        up_hw = float(np.percentile(np.abs(hv[up_m, 0] - ox), 88)) if int(up_m.sum()) >= 8 else 0.08 * frame.head_width
+        lo_hw = float(np.percentile(np.abs(hv[lo_m, 0] - ox), 85)) if int(lo_m.sum()) >= 8 else 0.07 * frame.head_width
+        # Clamp strictly to reasonable head fraction
+        up_hw = max(0.012, min(0.32 * frame.head_width, up_hw))
+        lo_hw = max(0.010, min(0.28 * frame.head_width, lo_hw))
+        upper_prof.append([round(float(yv), 5), round(up_hw, 5)])
+        lower_prof.append([round(float(yv), 5), round(lo_hw, 5)])
+    # Enforce monotonic widening front-to-back with gentle cap
+    for prof in (upper_prof, lower_prof):
+        for i in range(1, len(prof)):
+            prof[i][1] = round(max(prof[i][1], prof[i - 1][1] * 0.92), 5)
+    return upper_prof, lower_prof
+
+
 def detect_facial_landmarks_auto(
     mesh_path: str | Path,
     head_frame: LocalHeadFrame,
@@ -362,6 +397,8 @@ def detect_facial_landmarks_auto(
     asset_category: AssetCategory = AssetCategory.CREATURE,
     art_style: str = "stylized_realistic",
     front_ref_path: str | Path | None = None,
+    functional_refs: list[Any] | None = None,
+    project_root: str | Path | None = None,
     manual_overrides: dict[str, Any] | None = None,
 ) -> FacialAnatomyPlan:
     """Detect facial landmarks from geometry, build species specs, and record explicit provenance.
@@ -434,8 +471,34 @@ def detect_facial_landmarks_auto(
         "tongue_root": _make_landmark("tongue_root", tongue_root_auto, head_frame, 0.35, "inferred", "Hidden posterior tongue attachment"),
     }
 
-    # Iris color sampling from front ref if available
+    # Measure actual upper/lower exterior jaw width profiles so gums & oral cavity stay contained
+    upper_w_prof, lower_w_prof = _measure_upper_lower_width_profiles(
+        hv,
+        head_frame,
+        seam_auto,
+        band_half_h=max(0.022, 0.065 * head_frame.head_height),
+    )
+
+    # Optional dedicated regional/functional reference lookup (strictly optional fallback to inferred)
+    eye_closeup_ref_path: Path | None = None
+    has_open_mouth_ref = False
+    has_mouth_interior_ref = False
+    has_teeth_tongue_ref = False
+    if functional_refs:
+        from forge3d.references.functional_refs import find_functional_references
+
+        ec = find_functional_references(functional_refs, state_tags={"eye_closeup"})
+        if ec and project_root is not None:
+            cand_p = Path(project_root) / ec[0].image_rel_path
+            if cand_p.exists():
+                eye_closeup_ref_path = cand_p
+        has_open_mouth_ref = bool(find_functional_references(functional_refs, state_tags={"mouth_open"}))
+        has_mouth_interior_ref = bool(find_functional_references(functional_refs, state_tags={"mouth_interior"}))
+        has_teeth_tongue_ref = bool(find_functional_references(functional_refs, state_tags={"teeth_tongue"}))
+
+    # Iris color sampling from dedicated eye_closeup ref first, then front ref
     iris_source: AnatomyValueSource = "inferred"
+    effective_iris_ref = eye_closeup_ref_path or (Path(front_ref_path) if front_ref_path is not None else None)
     if strategy_kind == "human_facial":
         default_iris = [92, 118, 134]
         iris_outer = [48, 62, 74]
@@ -448,14 +511,14 @@ def detect_facial_landmarks_auto(
             right_center_bl=right_eye_auto,
             eyeball_radius=est_r,
             socket_clearance_ratio=1.14,
-            socket_recess_depth_ratio=0.82,
+            socket_recess_depth_ratio=0.92,
             socket_rim_radius_ratio=1.28,
             orbital_yaw_outward_deg=default_yaw,
             gaze_yaw_outward_deg=4.0,
             gaze_pitch_deg=0.0,
             upper_eyelid_coverage=0.22,
             lower_eyelid_coverage=0.18,
-            eyelid_thickness_ratio=0.12,
+            eyelid_thickness_ratio=0.085,
             lid_arch_skew_deg=2.0,
             blink_upper_deg=42.0,
             blink_lower_deg=16.0,
@@ -468,6 +531,8 @@ def detect_facial_landmarks_auto(
             cornea_roughness=0.05,
             eyelid_base_rgb=eyelid_rgb,
             socket_interior_rgb=socket_rgb,
+            eyelid_uv_transfer_enabled=True,
+            eyelid_recess_inset_ratio=0.08,
             source="inferred",
         )
         jaw_spec = JawMouthAnatomySpec(
@@ -476,7 +541,9 @@ def detect_facial_landmarks_auto(
             mouth_seam_points_yz=seam_auto,
             mouth_corner_y=corner_l_auto[1],
             mouth_corner_x_ratio=0.35,
-            slit_half_height_m=0.0012,
+            upper_mouth_width_profile=upper_w_prof,
+            lower_mouth_width_profile=lower_w_prof,
+            slit_half_height_m=0.0004,
             lip_wall_thickness_m=max(0.006, 0.04 * head_frame.head_depth),
             oral_cavity_depth_m=max(0.03, 0.25 * head_frame.head_depth),
             oral_cavity_height_m=max(0.015, 0.10 * head_frame.head_height),
@@ -493,8 +560,8 @@ def detect_facial_landmarks_auto(
         )
     else:
         default_iris = [238, 128, 22]
-        if front_ref_path is not None and Path(front_ref_path).exists():
-            sampled = sample_iris_color_from_ref(front_ref_path, default_iris)
+        if effective_iris_ref is not None and effective_iris_ref.exists():
+            sampled = sample_iris_color_from_ref(effective_iris_ref, default_iris)
             if sampled != default_iris:
                 default_iris = sampled
                 iris_source = "auto_detected"
@@ -504,27 +571,29 @@ def detect_facial_landmarks_auto(
             left_center_bl=left_eye_auto,
             right_center_bl=right_eye_auto,
             eyeball_radius=est_r,
-            socket_clearance_ratio=1.18,
-            socket_recess_depth_ratio=0.95,
+            socket_clearance_ratio=1.16,
+            socket_recess_depth_ratio=1.08,
             socket_rim_radius_ratio=1.34,
             orbital_yaw_outward_deg=default_yaw,
-            gaze_yaw_outward_deg=26.0,
+            gaze_yaw_outward_deg=24.0,
             gaze_pitch_deg=-2.0,
-            upper_eyelid_coverage=0.22,
-            lower_eyelid_coverage=0.18,
-            eyelid_thickness_ratio=0.16,
-            lid_arch_skew_deg=16.0,
+            upper_eyelid_coverage=0.26,
+            lower_eyelid_coverage=0.20,
+            eyelid_thickness_ratio=0.085,
+            lid_arch_skew_deg=18.0,
             blink_upper_deg=48.0,
             blink_lower_deg=20.0,
             iris_rgb=default_iris,
             iris_outer_rgb=iris_outer,
-            sclera_rgb=[34, 22, 18],
+            sclera_rgb=[26, 17, 14],
             pupil_shape="vertical_slit",
             iris_radius_frac=0.72,
             pupil_radius_frac=0.22,
             cornea_roughness=0.05,
             eyelid_base_rgb=[64, 78, 94],
-            socket_interior_rgb=[16, 18, 22],
+            socket_interior_rgb=[14, 15, 18],
+            eyelid_uv_transfer_enabled=True,
+            eyelid_recess_inset_ratio=0.09,
             source="inferred",
         )
         jaw_spec = JawMouthAnatomySpec(
@@ -533,35 +602,39 @@ def detect_facial_landmarks_auto(
             mouth_seam_points_yz=seam_auto,
             mouth_corner_y=corner_l_auto[1],
             mouth_corner_x_ratio=0.52,
-            slit_half_height_m=0.0020,
-            lip_wall_thickness_m=max(0.010, 0.020 * head_frame.head_depth),
+            upper_mouth_width_profile=upper_w_prof,
+            lower_mouth_width_profile=lower_w_prof,
+            inner_cheek_membrane_enabled=True,
+            lip_roll_inset_m=0.0032,
+            slit_half_height_m=0.0004,
+            lip_wall_thickness_m=max(0.014, 0.024 * head_frame.head_depth),
             oral_cavity_depth_m=max(0.06, 0.34 * head_frame.head_depth),
-            oral_cavity_height_m=max(0.025, 0.11 * head_frame.head_height),
-            oral_cavity_width_m=max(0.06, 0.22 * head_frame.head_width),
+            oral_cavity_height_m=max(0.028, 0.115 * head_frame.head_height),
+            oral_cavity_width_m=max(0.06, 0.21 * head_frame.head_width),
             throat_depth_m=max(0.04, 0.14 * head_frame.head_depth),
             jaw_open_partial_deg=18.0,
             jaw_open_roar_deg=36.0,
-            jaw_corner_blend_radius=max(0.03, 0.08 * head_frame.head_depth),
+            jaw_corner_blend_radius=max(0.032, 0.08 * head_frame.head_depth),
             throat_blend_z_min=head_frame.bounds_min_bl[2] + 0.06 * head_frame.head_height,
-            mouth_interior_rgb=[88, 30, 34],
+            mouth_interior_rgb=[82, 26, 30],
             source="inferred",
         )
         internal_spec = InternalAnatomySpec(
             enabled=True,
-            inferred_from_closed_reference=True,
+            inferred_from_closed_reference=not (has_mouth_interior_ref and has_teeth_tongue_ref),
             source="inferred",
             dental_style="reptilian_conical",
-            upper_tooth_count=14,
-            lower_tooth_count=12,
-            tooth_length_m=max(0.008, 0.034 * head_frame.head_height),
-            tooth_radius_m=max(0.0025, 0.0085 * head_frame.head_height),
-            tooth_inward_curve=0.22,
-            gum_thickness_m=max(0.006, 0.020 * head_frame.head_height),
+            upper_tooth_count=16,
+            lower_tooth_count=14,
+            tooth_length_m=max(0.008, 0.038 * head_frame.head_height),
+            tooth_radius_m=max(0.0028, 0.0092 * head_frame.head_height),
+            tooth_inward_curve=0.26,
+            gum_thickness_m=max(0.007, 0.017 * head_frame.head_height),
             tongue_enabled=True,
             tongue_style="reptilian_tapered",
-            tongue_length_m=max(0.06, 0.24 * head_frame.head_depth),
-            tongue_width_m=max(0.02, 0.08 * head_frame.head_width),
-            tongue_thickness_m=max(0.01, 0.032 * head_frame.head_height),
+            tongue_length_m=max(0.08, 0.28 * head_frame.head_depth),
+            tongue_width_m=max(0.032, 0.115 * head_frame.head_width),
+            tongue_thickness_m=max(0.016, 0.045 * head_frame.head_height),
             throat_enabled=True,
         )
 
@@ -569,12 +642,13 @@ def detect_facial_landmarks_auto(
         "strategy": "auto_detected",
         "head_frame": head_frame.source,
         "eye_centers": "auto_detected",
-        "iris_color": iris_source,
+        "iris_color": f"{iris_source} (dedicated eye_closeup ref)" if eye_closeup_ref_path else iris_source,
         "snout_and_chin": "auto_detected",
         "mouth_seam": "auto_detected" if mouth_conf >= 0.45 else "inferred",
-        "jaw_hinge": "inferred",
-        "oral_cavity_and_throat": "inferred",
-        "teeth_gums_tongue": "inferred (hidden in closed references)",
+        "jaw_width_profiles": "auto_detected (upper & lower exterior geometry)",
+        "jaw_hinge": "inferred" + (" (guided by mouth_open ref)" if has_open_mouth_ref else ""),
+        "oral_cavity_and_throat": "user_supplied_guided" if has_mouth_interior_ref else "inferred",
+        "teeth_gums_tongue": "user_supplied_guided" if has_teeth_tongue_ref else "inferred (hidden in closed references)",
     }
 
     protected_regions: list[ProtectedRegionBox] = []

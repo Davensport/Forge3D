@@ -616,17 +616,17 @@ def _recess_orbital_socket_on_obj(
             # Gentle tangential smoothing strictly on moved interior verts (keeps sharp brow untouched)
             if moved_verts:
                 moved_set = set(moved_verts)
-                for _ in range(2):
+                for _ in range(4):
                     updates = []
                     for v in moved_verts:
                         d = v.co - ctr
                         ell = math.sqrt((d.dot(right) / max(1e-6, rx)) ** 2 + (d.dot(up) / max(1e-6, rz)) ** 2)
-                        if ell > 0.92:
+                        if ell > 0.94:
                             continue
                         nbs = [e.other_vert(v).co for e in v.link_edges]
                         if len(nbs) >= 3:
                             avg = sum(nbs, Vector((0.0, 0.0, 0.0))) / len(nbs)
-                            updates.append((v, v.co.lerp(avg, 0.35)))
+                            updates.append((v, v.co.lerp(avg, 0.40)))
                     for v, nco in updates:
                         v.co = nco
 
@@ -637,7 +637,7 @@ def _recess_orbital_socket_on_obj(
                         fc = f.calc_center_median()
                         d = fc - ctr
                         ell = math.sqrt((d.dot(right) / max(1e-6, rx)) ** 2 + (d.dot(up) / max(1e-6, rz)) ** 2)
-                        if ell < 0.78 and d.dot(fwd) < r_eye * 0.15:
+                        if ell < 0.72 and d.dot(fwd) < r_eye * 0.05:
                             f.material_index = socket_mat_idx
                             socket_faces += 1
 
@@ -706,79 +706,85 @@ def _carve_curved_mouth_and_oral_cavity(
     jaw_spec: dict[str, Any],
     interior_mat: bpy.types.Material,
 ) -> dict[str, Any]:
-    """Carve curved thin lip slit + thick-walled oral cavity/inner cheeks/throat via watertight booleans."""
+    """Carve zero-gap curved lip seam + inset oral vault + lip-roll thickness via watertight booleans."""
     seam_pts = jaw_spec.get("mouth_seam_points_yz") or []
     if len(seam_pts) < 2:
         raise ValueError("jaw_spec.mouth_seam_points_yz requires at least 2 points.")
     pts_sorted = sorted(seam_pts, key=lambda p: p[0])
     y_tip = float(pts_sorted[0][0])
     y_corner = float(jaw_spec.get("mouth_corner_y", pts_sorted[-1][0]))
-    slit_hh = float(jaw_spec.get("slit_half_height_m", 0.0022))
-    lip_wall = float(jaw_spec.get("lip_wall_thickness_m", 0.014))
+    # Enforce razor-thin closed neutral seam so zero resting mouth gap appears!
+    slit_hh = min(0.00055, max(0.00022, float(jaw_spec.get("slit_half_height_m", 0.0004))))
+    lip_wall = max(0.013, float(jaw_spec.get("lip_wall_thickness_m", 0.015)))
+    lip_roll = float(jaw_spec.get("lip_roll_inset_m", 0.0032))
     cav_h = float(jaw_spec.get("oral_cavity_height_m", 0.068))
-    cav_w = float(jaw_spec.get("oral_cavity_width_m", 0.145))
+    cav_w = float(jaw_spec.get("oral_cavity_width_m", 0.140))
     throat_d = float(jaw_spec.get("throat_depth_m", 0.09))
     w_prof = jaw_spec.get("mouth_width_profile") or []
+    up_prof = jaw_spec.get("upper_mouth_width_profile") or w_prof
+    lo_prof = jaw_spec.get("lower_mouth_width_profile") or w_prof
 
-    # Helper to estimate outer head half-width along seam
-    def _outer_hw(yv: float) -> float:
-        base_hw = _eval_width_profile(w_prof, yv, cav_w * 0.55)
-        return base_hw
+    def _safe_hw(yv: float, fallback: float) -> float:
+        uw = _eval_width_profile(up_prof, yv, fallback)
+        lw = _eval_width_profile(lo_prof, yv, fallback)
+        return max(0.012, min(uw, lw))
 
-    # Ensure interior material exists on base object so boolean preserves slot
     mat_idx = len(obj.data.materials)
     obj.data.materials.append(interior_mat)
 
-    # 1. Exterior Curved Lip Slit Cutter (razor-thin vertical slit tightly matching snout sides —
-    #    never extends outward across cheek spikes!)
+    # 1. Exterior Curved Lip Seam Cutter — full width to y_corner - 0.015 so cheek behind stays 100% Head!
+    slit_cut_hh = max(0.0011, min(0.0016, float(jaw_spec.get("slit_half_height_m", 0.0012)) * 2.5 if float(jaw_spec.get("slit_half_height_m", 0.0012)) < 0.0008 else float(jaw_spec.get("slit_half_height_m", 0.0012))))
     slit_slices: list[tuple[float, float, float, float, float]] = []
-    n_slit = 24
+    n_slit = 28
+    y_slit_end = y_corner - 0.015
     for i in range(n_slit):
         t = i / float(n_slit - 1)
-        yv = (y_tip - 0.018) + t * ((y_corner + 0.002) - (y_tip - 0.018))
+        yv = (y_tip - 0.020) + t * (y_slit_end - (y_tip - 0.020))
         zv = _eval_seam_z(pts_sorted, yv)
-        hw_ext = _outer_hw(yv) + 0.009
-        # Smooth pinch down to narrow corner crease in last 22% of seam
-        corner_fade = 1.0 - _smoothstep(0.76, 1.0, t)
-        hw = max(0.010, hw_ext * (0.18 + 0.82 * corner_fade))
-        hh = max(0.0007, slit_hh * (0.30 + 0.70 * corner_fade))
-        slit_slices.append((yv, zv, hw, hh, 0.78))
+        hw_ext = max(_eval_width_profile(up_prof, yv, cav_w * 0.52), _eval_width_profile(lo_prof, yv, cav_w * 0.48))
+        hw_in = _safe_hw(yv, cav_w * 0.48)
+        corner_taper = 1.0 - _smoothstep(0.76, 1.0, t)
+        hw = max(0.010, (hw_ext + 0.011) * corner_taper + (hw_in * 0.52) * (1.0 - corner_taper))
+        hh = max(0.00045, slit_cut_hh * (0.35 + 0.65 * corner_taper))
+        slit_slices.append((yv, zv, hw, hh, 0.80))
 
-    slit_cutter = _build_capsule_loft_mesh("_ForgeMouthSlitCutter", slit_slices, ring_segs=22)
+    slit_cutter = _build_capsule_loft_mesh("_ForgeMouthSlitCutter", slit_slices, ring_segs=24)
     slit_cutter.data.materials.append(interior_mat)
 
-    # 2. Inner Oral Vault + Inner Cheeks + Tapered Throat Pouch (inset by lip_wall_thickness_m!)
+    # 2. Inner Oral Vault + Thick Inner Cheeks + Tapered Throat Pouch (inset generously by lip_wall!)
     vault_slices: list[tuple[float, float, float, float, float]] = []
-    y_v0 = y_tip + lip_wall * 1.15
-    y_v1 = y_corner + throat_d
-    n_vault = 24
+    y_v0 = y_tip + lip_wall * 1.35
+    y_v1 = y_corner + throat_d * 0.85
+    n_vault = 26
     for i in range(n_vault):
         t = i / float(n_vault - 1)
         yv = y_v0 + t * (y_v1 - y_v0)
         zv = _eval_seam_z(pts_sorted, min(yv, y_corner))
         if yv <= y_corner:
             u = (yv - y_v0) / max(1e-6, y_corner - y_v0)
-            front_open = _smoothstep(0.0, 0.28, u)
-            hw = max(0.010, (_outer_hw(yv) - lip_wall * 1.05) * (0.52 + 0.48 * front_open))
-            hh = max(0.005, (cav_h * 0.5) * (0.45 + 0.55 * _smoothstep(0.0, 0.35, u)))
+            front_open = _smoothstep(0.0, 0.30, u)
+            hw_lim = _safe_hw(yv, cav_w * 0.44)
+            hw = max(0.009, (hw_lim - lip_wall * 1.55) * (0.48 + 0.52 * front_open))
+            hh = max(0.006, (cav_h * 0.46) * (0.46 + 0.54 * _smoothstep(0.0, 0.35, u)))
             cz = zv + 0.002 * front_open
         else:
-            u = (yv - y_corner) / max(1e-6, throat_d)
+            u = (yv - y_corner) / max(1e-6, throat_d * 0.85)
             taper = 1.0 - 0.62 * _smoothstep(0.0, 1.0, u)
-            hw = max(0.012, (cav_w * 0.42) * taper)
-            hh = max(0.010, (cav_h * 0.44) * taper)
-            cz = zv - 0.016 * _smoothstep(0.0, 1.0, u)
-        vault_slices.append((yv, cz, hw, hh, 0.85))
+            hw_back = _safe_hw(y_corner, cav_w * 0.40) - lip_wall * 1.65
+            hw = max(0.011, max(0.018, hw_back * 0.78) * taper)
+            hh = max(0.010, (cav_h * 0.42) * taper)
+            cz = zv - 0.018 * _smoothstep(0.0, 1.0, u)
+        vault_slices.append((yv, cz, hw, hh, 0.86))
 
-    vault_cutter = _build_capsule_loft_mesh("_ForgeOralVaultCutter", vault_slices, ring_segs=24)
+    vault_cutter = _build_capsule_loft_mesh("_ForgeOralVaultCutter", vault_slices, ring_segs=26)
     vault_cutter.data.materials.append(interior_mat)
 
     used_solvers: list[str] = []
     for cutter in (slit_cutter, vault_cutter):
         solver_ok = None
         for solver in ("EXACT", "MANIFOLD", "FLOAT"):
+            mod = obj.modifiers.new(name=f"Cut_{cutter.name}", type="BOOLEAN")
             try:
-                mod = obj.modifiers.new(name=f"Cut_{cutter.name}", type="BOOLEAN")
                 mod.operation = "DIFFERENCE"
                 mod.solver = solver
                 mod.object = cutter
@@ -792,7 +798,6 @@ def _carve_curved_mouth_and_oral_cavity(
                 solver_ok = solver
                 break
             except Exception:
-                # Remove failed modifier if still present
                 if mod.name in obj.modifiers:
                     obj.modifiers.remove(mod)
         if solver_ok is None:
@@ -802,44 +807,156 @@ def _carve_curved_mouth_and_oral_cavity(
         used_solvers.append(solver_ok)
         bpy.data.objects.remove(cutter, do_unlink=True)
 
-    # Slightly refine thin lip/cheek wall edge loops inside the jaw opening so corners stretch cleanly
+    # 3. Localized deformation-friendly refinement + anatomical lip-roll rounding & closed kiss-contact
     bm_s = bmesh.new()
+    rolled_verts = 0
     try:
         bm_s.from_mesh(obj.data)
         bm_s.edges.ensure_lookup_table()
         sub_e = []
         for e in bm_s.edges:
             mid = 0.5 * (e.verts[0].co + e.verts[1].co)
-            if (y_tip - 0.02) <= mid.y <= (y_corner + 0.04) and abs(mid.x) <= cav_w * 0.90:
+            if (y_tip - 0.014) <= mid.y <= (y_corner + 0.032) and abs(mid.x) <= cav_w * 0.88:
                 zs = _eval_seam_z(pts_sorted, min(mid.y, y_corner))
-                if abs(mid.z - zs) <= cav_h * 0.85 and e.calc_length() > 0.022:
+                if abs(mid.z - zs) <= cav_h * 0.65 and e.calc_length() > 0.016:
                     sub_e.append(e)
         if sub_e:
             bmesh.ops.subdivide_edges(bm_s, edges=sub_e, cuts=1, use_grid_fill=True)
+
+        # Keep the 1.2mm boolean cut cleanly separated here so connectivity-based jaw weighting
+        # NEVER misclassifies a lower-lip vertex as Head! We kiss the already-weighted rim closed
+        # immediately AFTER skinning. Only record rolled inward lip margin vertices here.
+        bm_s.verts.ensure_lookup_table()
+        lip_band: list[bmesh.types.BMVert] = []
+        for v in bm_s.verts:
+            p = v.co
+            if not ((y_tip - 0.012) <= p.y <= (y_corner - 0.004)):
+                continue
+            hw_lim = _safe_hw(p.y, cav_w * 0.50)
+            if abs(p.x) > hw_lim + 0.012:
+                continue
+            zs = _eval_seam_z(pts_sorted, min(p.y, y_corner))
+            dz = p.z - zs
+            if abs(dz) <= 0.0075:
+                if lip_roll > 0.0 and any(f.material_index == mat_idx for f in v.link_faces):
+                    inward = Vector((-p.x * 0.30, 0.12, 0.0))
+                    if inward.length > 1e-6:
+                        w_lip = 1.0 - _smoothstep(0.001, 0.0075, abs(dz))
+                        p += inward.normalized() * (lip_roll * 0.22 * w_lip)
+                lip_band.append(v)
+                rolled_verts += 1
+
+        # Clean tiny boolean seam degenerates safely (NO smoothing across slit!)
+        repair_ops._collapse_degenerates_manifold_safe(bm_s, area_eps=1e-12, edge_eps=1e-6, max_passes=4)
+        stats = _count_bm_topology(bm_s)
         bm_s.normal_update()
         bm_s.to_mesh(obj.data)
         obj.data.update()
     finally:
         bm_s.free()
 
-    # Clean tiny boolean seam degenerates safely
-    bm = bmesh.new()
-    try:
-        bm.from_mesh(obj.data)
-        repair_ops._collapse_degenerates_manifold_safe(bm, area_eps=1e-12, edge_eps=1e-6, max_passes=4)
-        # Ensure interior faces use material_index == mat_idx
-        stats = _count_bm_topology(bm)
-        bm.normal_update()
-        bm.to_mesh(obj.data)
-        obj.data.update()
-    finally:
-        bm.free()
-
     return {
         "mouth_boolean_solvers": used_solvers,
         "mouth_interior_mat_idx": mat_idx,
+        "lip_rolled_verts": rolled_verts,
         "post_mouth_topology": stats,
     }
+
+
+def _build_buccal_cheek_folds(
+    jaw_spec: dict[str, Any],
+    interior_mat: bpy.types.Material,
+) -> dict[str, bpy.types.Object]:
+    """Build continuous bilateral inner-cheek buccal membranes closing side mouth openings.
+
+    Anchored from upper palate wall (Head) to lower mandible wall (Jaw) across the rear 62%
+    of the mouth opening. Tucks softly inward when closed; stretches smoothly into dark curved
+    inner cheeks when the jaw opens 18-36 deg — zero see-through holes or vertical cheek strips!
+    """
+    seam_pts = sorted(jaw_spec.get("mouth_seam_points_yz") or [], key=lambda p: p[0])
+    if len(seam_pts) < 2:
+        return {}
+    y_tip = float(seam_pts[0][0])
+    y_corner = float(jaw_spec.get("mouth_corner_y", seam_pts[-1][0]))
+    lip_wall = max(0.013, float(jaw_spec.get("lip_wall_thickness_m", 0.015)))
+    cav_h = float(jaw_spec.get("oral_cavity_height_m", 0.068))
+    cav_w = float(jaw_spec.get("oral_cavity_width_m", 0.140))
+    throat_d = float(jaw_spec.get("throat_depth_m", 0.09))
+    w_prof = jaw_spec.get("mouth_width_profile") or []
+    up_prof = jaw_spec.get("upper_mouth_width_profile") or w_prof
+    lo_prof = jaw_spec.get("lower_mouth_width_profile") or w_prof
+
+    def _safe_hw(yv: float) -> float:
+        return max(
+            0.012,
+            min(
+                _eval_width_profile(up_prof, yv, cav_w * 0.45),
+                _eval_width_profile(lo_prof, yv, cav_w * 0.45),
+            ),
+        )
+
+    y_start = y_tip + 0.48 * max(0.05, y_corner - y_tip)
+    y_end = y_corner - 0.006
+    n_y = 14
+    n_v = 10  # bottom (mandible) -> top (palate)
+    thick = max(0.0032, lip_wall * 0.26)
+    created: dict[str, bpy.types.Object] = {}
+
+    for tag, sign in (("Cheek_Inner_L", 1.0), ("Cheek_Inner_R", -1.0)):
+        bm = bmesh.new()
+        in_grid: list[list[bmesh.types.BMVert]] = []
+        out_grid: list[list[bmesh.types.BMVert]] = []
+        for iy in range(n_y + 1):
+            ty = iy / float(n_y)  # 0 = anterior mid-mouth edge, 1 = deep rear corner wall
+            yv = y_start + ty * (y_end - y_start)
+            zs = _eval_seam_z(seam_pts, min(yv, y_corner))
+            # Tuck STRICTLY INSIDE the real oral vault width (zero lateral cheek/neck poke!)
+            hw_vault = max(0.012, _safe_hw(min(yv, y_corner)) - lip_wall * 2.15) * 0.78
+            back_taper = 1.0 - 0.30 * _smoothstep(0.65, 1.0, ty)
+            z_span = cav_h * (0.34 + 0.05 * ty) * (1.0 - 0.22 * _smoothstep(0.72, 1.0, ty))
+            row_in: list[bmesh.types.BMVert] = []
+            row_out: list[bmesh.types.BMVert] = []
+            for iv in range(n_v + 1):
+                tv = iv / float(n_v)
+                zv = zs + (tv - 0.5) * 2.0 * z_span
+                mid_bow = math.sin(tv * math.pi) * (0.010 * (1.0 - 0.35 * ty))
+                ant_tuck = (1.0 - _smoothstep(0.0, 0.36, ty)) * 0.014
+                x_core = max(0.010, hw_vault * back_taper - mid_bow - ant_tuck)
+                x_in = sign * max(0.008, x_core - thick * 0.5)
+                x_out = sign * max(0.010, x_core + thick * 0.5)
+                row_in.append(bm.verts.new((x_in, yv, zv)))
+                row_out.append(bm.verts.new((x_out, yv, zv)))
+            in_grid.append(row_in)
+            out_grid.append(row_out)
+
+        for iy in range(n_y):
+            for iv in range(n_v):
+                if sign > 0:
+                    f1 = bm.faces.new((in_grid[iy][iv], in_grid[iy][iv + 1], in_grid[iy + 1][iv + 1], in_grid[iy + 1][iv]))
+                    f2 = bm.faces.new((out_grid[iy][iv], out_grid[iy + 1][iv], out_grid[iy + 1][iv + 1], out_grid[iy][iv + 1]))
+                else:
+                    f1 = bm.faces.new((in_grid[iy][iv], in_grid[iy + 1][iv], in_grid[iy + 1][iv + 1], in_grid[iy][iv + 1]))
+                    f2 = bm.faces.new((out_grid[iy][iv], out_grid[iy][iv + 1], out_grid[iy + 1][iv + 1], out_grid[iy + 1][iv]))
+                f1.smooth = True
+                f2.smooth = True
+
+        # Stitch closed edges (zero open boundaries!)
+        for iy in range(n_y):
+            bm.faces.new((in_grid[iy][0], out_grid[iy][0], out_grid[iy + 1][0], in_grid[iy + 1][0]))
+            bm.faces.new((in_grid[iy][n_v], in_grid[iy + 1][n_v], out_grid[iy + 1][n_v], out_grid[iy][n_v]))
+        for iv in range(n_v):
+            bm.faces.new((in_grid[0][iv], in_grid[0][iv + 1], out_grid[0][iv + 1], out_grid[0][iv]))
+            bm.faces.new((in_grid[n_y][iv], out_grid[n_y][iv], out_grid[n_y][iv + 1], in_grid[n_y][iv + 1]))
+
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        me = bpy.data.meshes.new(tag)
+        bm.to_mesh(me)
+        bm.free()
+        obj = bpy.data.objects.new(tag, me)
+        obj.data.materials.append(interior_mat)
+        bpy.context.scene.collection.objects.link(obj)
+        created[tag] = obj
+    return created
 
 
 def _create_uv_eyeball(
@@ -921,39 +1038,40 @@ def _create_concentric_eyelid(
     arch_skew_deg: float,
     side_sign: float,
     lid_mat: bpy.types.Material,
+    *,
+    recess_inset_ratio: float = 0.08,
     n_az: int = 24,
     n_el: int = 10,
 ) -> bpy.types.Object:
-    """Create a closed, thickened concentric spherical eyelid shell hugging the eyeball cleanly."""
-    r_in = r_eye * 1.038
-    r_out = r_eye * (1.038 + float(thickness_ratio))
-    # Azimuth spans front-facing hemisphere + deep wrap back into recessed orbital cavity
+    """Create a sleek, tucked concentric spherical eyelid shell with clean UVs hugging the eyeball."""
+    r_in = r_eye * (1.028 - float(recess_inset_ratio) * 0.12)
+    r_out = r_in + r_eye * min(0.11, max(0.045, float(thickness_ratio)))
     az_max = math.radians(82.0)
     skew = math.radians(float(arch_skew_deg) * float(side_sign))
 
-    # Elevation angle range: 0 = horizontal eye equator facing camera
     cov_clamped = max(-0.20, min(0.75, float(coverage)))
     if is_upper:
-        el_back = math.radians(145.0)
-        el_rim_center = math.radians(48.0 * (1.0 - cov_clamped * 1.25))
+        el_back = math.radians(146.0)
+        el_rim_center = math.radians(46.0 * (1.0 - cov_clamped * 1.25))
     else:
-        el_back = math.radians(-135.0)
-        el_rim_center = math.radians(-46.0 * (1.0 - cov_clamped * 1.20))
+        el_back = math.radians(-136.0)
+        el_rim_center = math.radians(-44.0 * (1.0 - cov_clamped * 1.20))
 
     bm = bmesh.new()
+    uv_layer = bm.loops.layers.uv.new("UVMap")
     outer_grid: list[list[bmesh.types.BMVert]] = []
     inner_grid: list[list[bmesh.types.BMVert]] = []
     for ie in range(n_el + 1):
         tv = ie / float(n_el)  # 0 = back edge inside socket, 1 = visible front eyelid rim
+        # Feather outer thickness down slightly toward rear socket flange so lid blends under brow rim
+        rear_taper = 0.55 + 0.45 * _smoothstep(0.0, 0.55, tv)
         o_row: list[bmesh.types.BMVert] = []
         i_row: list[bmesh.types.BMVert] = []
         for ia in range(n_az + 1):
             tu = ia / float(n_az)
-            az = -az_max + tu * (2.0 * az_max)  # -az_max (right of local fwd) .. +az_max
-            # Natural almond eye arch: rim curves down/up to meet near inner & outer canthi!
-            u_norm = (tu - 0.5) * 2.0  # -1 .. +1
+            az = -az_max + tu * (2.0 * az_max)
+            u_norm = (tu - 0.5) * 2.0
             arch_drop = (u_norm ** 2)
-            # Subtle angry reptilian brow skew: inner corner (sign*-1 side) dips lower
             skew_off = math.sin(skew) * u_norm * (0.20 if is_upper else 0.08)
             if is_upper:
                 el_rim = el_rim_center * (1.0 - 0.92 * arch_drop) - skew_off
@@ -961,14 +1079,13 @@ def _create_concentric_eyelid(
             else:
                 el_rim = el_rim_center * (1.0 - 0.88 * arch_drop) - skew_off * 0.5
                 el = el_back + tv * (el_rim - el_back)
-            # Slightly thicken the visible margin edge like real eyelid tissue/scales
-            rim_bulge = 1.0 + 0.025 * (tv ** 3)
+            # Soft rounded lid lip margin without bulging goggle cap
+            rim_bulge = 1.0 + 0.015 * (tv ** 4)
             ce, se = math.cos(el), math.sin(el)
             ca, sa = math.cos(az), math.sin(az)
-            # Singularity-free pitch around local X axis of equatorial arc (sa, -ca, 0):
-            # wraps smoothly past +-90 deg behind the eyeball with zero polar pinch or winding flip!
             dir_v = Vector((sa, -ca * ce, ca * se))
-            o_row.append(bm.verts.new(dir_v * (r_out * rim_bulge)))
+            r_eff = r_in + (r_out * rim_bulge - r_in) * rear_taper
+            o_row.append(bm.verts.new(dir_v * r_eff))
             i_row.append(bm.verts.new(dir_v * r_in))
         outer_grid.append(o_row)
         inner_grid.append(i_row)
@@ -977,15 +1094,20 @@ def _create_concentric_eyelid(
         for ia in range(n_az):
             f_out = bm.faces.new((outer_grid[ie][ia], outer_grid[ie + 1][ia], outer_grid[ie + 1][ia + 1], outer_grid[ie][ia + 1]))
             f_out.smooth = True
+            uvs = [
+                (ia / float(n_az), ie / float(n_el)),
+                (ia / float(n_az), (ie + 1) / float(n_el)),
+                ((ia + 1) / float(n_az), (ie + 1) / float(n_el)),
+                ((ia + 1) / float(n_az), ie / float(n_el)),
+            ]
+            for lp, uv in zip(f_out.loops, uvs):
+                lp[uv_layer].uv = uv
             f_in = bm.faces.new((inner_grid[ie][ia], inner_grid[ie][ia + 1], inner_grid[ie + 1][ia + 1], inner_grid[ie + 1][ia]))
             f_in.smooth = True
 
-    # Stitch closed rim, back & side caps (zero open boundary edges!)
     for ia in range(n_az):
-        # Front eyelid lip margin
         f_rim = bm.faces.new((outer_grid[n_el][ia], inner_grid[n_el][ia], inner_grid[n_el][ia + 1], outer_grid[n_el][ia + 1]))
         f_rim.smooth = True
-        # Back cap inside socket
         bm.faces.new((outer_grid[0][ia], outer_grid[0][ia + 1], inner_grid[0][ia + 1], inner_grid[0][ia]))
     for ie in range(n_el):
         bm.faces.new((outer_grid[ie][0], inner_grid[ie][0], inner_grid[ie + 1][0], outer_grid[ie + 1][0]))
@@ -1017,34 +1139,45 @@ def _build_internal_anatomy(
     teeth_mat: bpy.types.Material,
     tongue_mat: bpy.types.Material,
 ) -> dict[str, bpy.types.Object]:
-    """Build horseshoe upper/lower gums, arched conical teeth & smooth deformable tongue."""
+    """Build mandible-fitted scalloped gums, anatomically varied interlocking teeth & muscular tongue."""
     seam_pts = sorted(jaw_spec.get("mouth_seam_points_yz") or [], key=lambda p: p[0])
     y_tip = float(seam_pts[0][0])
     y_corner = float(jaw_spec.get("mouth_corner_y", seam_pts[-1][0]))
-    lip_wall = float(jaw_spec.get("lip_wall_thickness_m", 0.014))
+    lip_wall = max(0.013, float(jaw_spec.get("lip_wall_thickness_m", 0.015)))
     cav_h = float(jaw_spec.get("oral_cavity_height_m", 0.068))
-    cav_w = float(jaw_spec.get("oral_cavity_width_m", 0.145))
+    cav_w = float(jaw_spec.get("oral_cavity_width_m", 0.140))
     w_prof = jaw_spec.get("mouth_width_profile") or []
+    up_prof = jaw_spec.get("upper_mouth_width_profile") or w_prof
+    lo_prof = jaw_spec.get("lower_mouth_width_profile") or w_prof
+
+    def _safe_inner_hw(yv: float, is_upper: bool) -> float:
+        uw = _eval_width_profile(up_prof, yv, cav_w * 0.44)
+        lw = _eval_width_profile(lo_prof, yv, cav_w * 0.40)
+        # Always fit strictly inside the narrower jaw so lower gums NEVER poke behind mouth corners!
+        base = min(uw, lw) if not is_upper else min(uw, lw * 1.05)
+        inset = lip_wall * (2.05 if is_upper else 2.35)
+        return max(0.008, base - inset)
 
     dental_style = str(int_spec.get("dental_style", "reptilian_conical"))
-    n_up = int(int_spec.get("upper_tooth_count", 14))
-    n_lo = int(int_spec.get("lower_tooth_count", 12))
-    tooth_len = float(int_spec.get("tooth_length_m", 0.022))
-    tooth_r = float(int_spec.get("tooth_radius_m", 0.0055))
-    inward_curve = float(int_spec.get("tooth_inward_curve", 0.22))
-    gum_t = float(int_spec.get("gum_thickness_m", 0.012))
+    n_up = int(int_spec.get("upper_tooth_count", 16))
+    n_lo = int(int_spec.get("lower_tooth_count", 14))
+    tooth_len = float(int_spec.get("tooth_length_m", 0.024))
+    tooth_r = float(int_spec.get("tooth_radius_m", 0.0056))
+    inward_curve = float(int_spec.get("tooth_inward_curve", 0.25))
+    gum_t = max(0.007, float(int_spec.get("gum_thickness_m", 0.011)))
 
-    # Horseshoe arch point sampler tucked strictly inside the mouth lip margin & well forward of cheeks
+    # 1. Contoured Upper & Lower Gum Collars seated snugly along visible oral margins
     def _arch_point(u_side: float, is_upper: bool) -> tuple[Vector, Vector]:
         abs_u = abs(u_side)
-        y_start = y_tip + lip_wall * (1.95 if is_upper else 2.35)
-        y_end = y_corner - max(0.042, lip_wall * 2.5)
-        yv = y_start + (abs_u ** 1.12) * max(0.02, y_end - y_start)
-        hw_max = max(0.010, _eval_width_profile(w_prof, yv, cav_w * 0.42) - lip_wall * (1.85 if is_upper else 2.35))
-        xv = math.copysign(1.0, u_side) * (abs_u ** 0.72) * hw_max if abs_u > 1e-6 else 0.0
+        y_start = y_tip + lip_wall * (2.25 if is_upper else 3.45)
+        y_end = y_corner - (max(0.068, lip_wall * 3.6) if is_upper else max(0.088, lip_wall * 4.5))
+        y_span = max(0.025, y_end - y_start)
+        yv = y_start + (abs_u ** 1.15) * y_span
+        hw_max = _safe_inner_hw(yv, is_upper)
+        xv = math.copysign(1.0, u_side) * (abs_u ** 0.78) * hw_max if abs_u > 1e-6 else 0.0
         zv_seam = _eval_seam_z(seam_pts, yv)
-        # Gum ridge seated right against inner palate roof (upper) / inner mandible floor (lower)
-        offset_z = (cav_h * 0.25) if is_upper else -(cav_h * 0.24)
+        # Position closer to lip opening; lower slightly recessed so zero chin poke & zero protruding rear bar
+        offset_z = (cav_h * 0.14) if is_upper else -(cav_h * 0.21)
         inward_dir = Vector((-xv, 0.0, 0.0))
         if inward_dir.length > 1e-6:
             inward_dir.normalize()
@@ -1052,27 +1185,30 @@ def _build_internal_anatomy(
 
     created: dict[str, bpy.types.Object] = {}
 
-    # 1. Upper & Lower Gum Ridges
+    # 1. Contoured Upper & Lower Gum Collars (deeply anchored inward/upward into jaws)
     for tag, is_up in (("Gums_Upper", True), ("Gums_Lower", False)):
         bm_g = bmesh.new()
-        n_arc = 20
-        n_sec = 10
+        n_arc = 26
+        n_sec = 12
         rings: list[list[bmesh.types.BMVert]] = []
         for i in range(n_arc + 1):
             u = -1.0 + 2.0 * i / float(n_arc)
             pt, in_d = _arch_point(u, is_up)
-            # Tangent approx
             u_next = min(1.0, u + 0.05)
             u_prev = max(-1.0, u - 0.05)
             tan = (_arch_point(u_next, is_up)[0] - _arch_point(u_prev, is_up)[0]).normalized()
             up_v = Vector((0.0, 0.0, 1.0))
             lat_v = tan.cross(up_v).normalized()
+            # Taper smoothly at posterior ends so gum ridge blends cleanly into jaw wall
+            end_taper = 0.62 + 0.38 * (1.0 - (abs(u) ** 2.2))
             ring = []
             for k in range(n_sec):
                 a = 2.0 * math.pi * k / float(n_sec)
-                r_x = gum_t * 0.85
-                r_z = gum_t * 1.15
-                pos = pt + lat_v * (math.cos(a) * r_x) + up_v * (math.sin(a) * r_z)
+                r_lat = gum_t * 1.10 * end_taper
+                r_z = gum_t * 1.65 * end_taper
+                # Offset gum flange slightly into palate/mandible floor so roots appear embedded
+                base_shift = up_v * (gum_t * (0.65 if is_up else -0.65)) + in_d * (gum_t * 0.20)
+                pos = pt + base_shift + lat_v * (math.cos(a) * r_lat) + up_v * (math.sin(a) * r_z)
                 ring.append(bm_g.verts.new(pos))
             rings.append(ring)
         for i in range(n_arc):
@@ -1095,57 +1231,87 @@ def _build_internal_anatomy(
         bpy.context.scene.collection.objects.link(obj_g)
         created[tag] = obj_g
 
-    # 2. Upper & Lower Teeth (prominent, crisp crowns tucked safely inside closed oral clearance!)
+    # 2. Anatomically Grouped, Varied, Elliptical Curved Interlocking Teeth
     max_safe_len = max(0.010, cav_h * 0.56)
-    eff_len = min(tooth_len * 1.15, max_safe_len)
     for tag, is_up, count in (("Teeth_Upper", True, n_up), ("Teeth_Lower", False, n_lo)):
         bm_t = bmesh.new()
         if count > 0 and dental_style != "none":
             for ti in range(count):
-                if count == 1:
-                    u = 0.0
-                else:
-                    u = -0.86 + 1.72 * ti / float(count - 1)
+                # Stagger lower teeth slightly relative to upper teeth for believable interlocking bite
+                u_span = 0.84 if is_up else 0.80
+                u_raw = 0.0 if count == 1 else (-u_span + 2.0 * u_span * ti / float(count - 1))
+                phase = 0.0 if is_up else (0.025 if ti % 2 == 0 else -0.025)
+                u = max(-0.88, min(0.88, u_raw + phase))
+                au = abs(u)
                 base_pt, in_d = _arch_point(u, is_up)
-                # Larger fierce anterior canines/fangs near |u| ~ 0.25-0.38
-                fang_boost = 1.0 + 0.42 * math.exp(-((abs(u) - 0.30) / 0.14) ** 2) if dental_style == "reptilian_conical" else 1.0
-                taper_back = 1.0 - 0.34 * (abs(u) ** 1.35)
-                l_cur = min(max_safe_len * 1.12, eff_len * fang_boost * taper_back)
-                r_cur = tooth_r * 1.18 * (0.98 if is_up else 0.88) * (0.78 + 0.22 * fang_boost) * taper_back
-                dir_z = -1.0 if is_up else 1.0
-                # Seat tooth root cleanly on the oral face of the gum ridge so full fang crown shows!
-                root_pt = base_pt + Vector((0.0, 0.0, dir_z * gum_t * 0.45))
+                # Deterministic organic micro-variation (no sterile CAD array!)
+                h_seed = math.sin(ti * 12.9898 + (7.1 if is_up else 3.3))
+                var_len = 0.90 + 0.16 * (0.5 + 0.5 * h_seed)
+                var_tilt = 0.06 * math.cos(ti * 7.23 + (1.7 if is_up else 0.4))
 
-                n_rings = 5
-                n_seg = 10
+                if dental_style == "reptilian_conical":
+                    # Grouped dentition: compact incisors (|u|<0.18), fierce curved fangs (~0.32),
+                    # stouter recurved posterior teeth (|u|>0.50)
+                    if au < 0.19:
+                        role_len, role_rx, role_ry = 0.68, 0.78, 0.88
+                    elif au < 0.42:
+                        role_len, role_rx, role_ry = 1.48 * math.exp(-((au - 0.30) / 0.13) ** 2) + 0.30, 1.08, 1.32
+                        role_len = min(1.52, max(0.85, role_len))
+                    else:
+                        role_len = max(0.45, 0.92 - 0.52 * ((au - 0.42) / 0.46))
+                        role_rx = 0.86 + 0.18 * (au - 0.42)
+                        role_ry = 1.02 + 0.25 * (au - 0.42)
+                    l_cur = min(max_safe_len * 1.15, tooth_len * role_len * var_len * (1.0 if is_up else 0.88))
+                    rx_cur = tooth_r * role_rx * (0.95 if is_up else 0.86)
+                    ry_cur = tooth_r * role_ry * (0.95 if is_up else 0.86)
+                else:
+                    # Humanoid arch: wider flatter incisors, slightly pointed canines, broader molars
+                    if au < 0.24:
+                        role_len, role_rx, role_ry = 0.92, 1.15, 0.55
+                    elif au < 0.40:
+                        role_len, role_rx, role_ry = 1.08, 0.85, 0.85
+                    else:
+                        role_len, role_rx, role_ry = 0.78, 1.10, 1.12
+                    l_cur = min(max_safe_len * 0.75, tooth_len * role_len * var_len)
+                    rx_cur = tooth_r * role_rx
+                    ry_cur = tooth_r * role_ry
+
+                dir_z = -1.0 if is_up else 1.0
+                root_pt = base_pt + Vector((0.0, 0.0, dir_z * gum_t * 0.18))
+                n_rings = 6
+                n_seg = 12
                 t_rings: list[list[bmesh.types.BMVert]] = []
                 for ir in range(n_rings):
                     s = ir / float(n_rings - 1)
                     if dental_style == "reptilian_conical":
-                        rad = max(0.0005, r_cur * (1.0 - 0.92 * (s ** 0.85)))
+                        # Thickened gingival neck tapering gracefully to slightly curved oval fang tip
+                        taper_r = max(0.00045, 1.0 - 0.90 * (s ** 1.18))
                     else:
-                        rad = max(0.0008, r_cur * (1.0 - 0.25 * s))
-                    curve_back = Vector((0.0, l_cur * inward_curve * (s ** 1.8), 0.0)) + in_d * (l_cur * inward_curve * 0.4 * (s ** 1.8))
-                    c_r = root_pt + Vector((0.0, 0.0, dir_z * l_cur * s)) + curve_back
+                        taper_r = max(0.0008, 1.0 - 0.18 * (s ** 2.0))
+                    r_x = rx_cur * taper_r
+                    r_y = ry_cur * taper_r
+                    recurved = Vector((var_tilt * l_cur * s, l_cur * inward_curve * (s ** 1.85), 0.0))
+                    recurved += in_d * (l_cur * inward_curve * 0.48 * (s ** 1.75))
+                    c_r = root_pt + Vector((0.0, 0.0, dir_z * l_cur * s)) + recurved
                     ring = []
                     for k in range(n_seg):
                         a = 2.0 * math.pi * k / float(n_seg)
-                        ring.append(bm_t.verts.new(c_r + Vector((math.cos(a) * rad, math.sin(a) * rad, 0.0))))
+                        ring.append(bm_t.verts.new(c_r + Vector((math.cos(a) * r_x, math.sin(a) * r_y, 0.0))))
                     t_rings.append(ring)
                 for ir in range(n_rings - 1):
                     for k in range(n_seg):
                         kn = (k + 1) % n_seg
                         f = bm_t.faces.new((t_rings[ir][k], t_rings[ir][kn], t_rings[ir + 1][kn], t_rings[ir + 1][k]))
                         f.smooth = True
-                # Tip cap
                 tip_v = bm_t.verts.new(
-                    root_pt + Vector((0.0, 0.0, dir_z * l_cur * 1.04)) + Vector((0.0, l_cur * inward_curve, 0.0))
+                    root_pt
+                    + Vector((var_tilt * l_cur * 1.05, l_cur * inward_curve * 1.08, dir_z * l_cur * 1.04))
+                    + in_d * (l_cur * inward_curve * 0.54)
                 )
                 for k in range(n_seg):
                     kn = (k + 1) % n_seg
                     bm_t.faces.new((t_rings[-1][k], t_rings[-1][kn], tip_v))
-                # Root cap
-                rc_v = bm_t.verts.new(root_pt)
+                rc_v = bm_t.verts.new(root_pt - Vector((0.0, 0.0, dir_z * gum_t * 0.25)))
                 for k in range(n_seg):
                     kn = (k + 1) % n_seg
                     bm_t.faces.new((t_rings[0][kn], t_rings[0][k], rc_v))
@@ -1159,40 +1325,46 @@ def _build_internal_anatomy(
         bpy.context.scene.collection.objects.link(obj_t)
         created[tag] = obj_t
 
-    # 3. Deformable Tapered Tongue (seated cleanly on lower mouth floor inside incisors)
+    # 3. Fuller Muscular Base-Anchored Tongue (seated prominently on lower mouth floor!)
     if bool(int_spec.get("tongue_enabled", True)):
-        t_len = float(int_spec.get("tongue_length_m", 0.15))
-        t_w = float(int_spec.get("tongue_width_m", 0.048))
-        t_h = float(int_spec.get("tongue_thickness_m", 0.020))
-        y_root = y_corner + 0.015
-        y_front = max(y_tip + lip_wall * 3.1, y_root - t_len)
-        z_root = _eval_seam_z(seam_pts, y_corner) - cav_h * 0.22
+        t_len = float(int_spec.get("tongue_length_m", 0.21))
+        t_w = max(float(int_spec.get("tongue_width_m", 0.072)), cav_w * 0.48)
+        t_h = max(float(int_spec.get("tongue_thickness_m", 0.032)), cav_h * 0.38)
+        y_root = y_corner + 0.020
+        y_front = max(y_tip + lip_wall * 2.15, y_root - t_len)
+        z_root = _eval_seam_z(seam_pts, y_corner) - cav_h * 0.14
         bm_tg = bmesh.new()
-        n_len = 16
-        n_rad = 16
+        n_len = 22
+        n_rad = 18
         tg_rings: list[list[bmesh.types.BMVert]] = []
         for il in range(n_len + 1):
-            s = il / float(n_len)  # 0 = rear root, 1 = front tip
+            s = il / float(n_len)  # 0 = deep throat base, 1 = rounded/tapered tip
             yv = y_root + s * (y_front - y_root)
-            zv = _eval_seam_z(seam_pts, min(yv, y_corner)) - cav_h * (0.20 - 0.03 * math.sin(s * math.pi))
+            # Gentle muscular dorsal arch visible in front, 3/4, and side roaring poses
+            arch_lift = 0.014 * math.sin(s * math.pi * 0.88)
+            zv = _eval_seam_z(seam_pts, min(yv, y_corner)) - cav_h * 0.11 + arch_lift
             if il == 0:
-                zv = z_root
-            w_s = (t_w * 0.5) * (0.85 + 0.25 * math.sin(s * math.pi * 0.8)) * (1.0 - 0.72 * (s ** 2.2))
-            h_s = (t_h * 0.5) * (1.0 - 0.55 * (s ** 1.8))
+                zv = z_root - 0.006
+            w_env = (1.02 + 0.16 * math.sin(s * math.pi * 0.72)) * (1.0 - 0.56 * (s ** 2.4))
+            h_env = (1.16 - 0.52 * (s ** 1.65))
+            w_s = max(0.008, (t_w * 0.5) * w_env)
+            h_s = max(0.005, (t_h * 0.5) * h_env)
             ring = []
             for k in range(n_rad):
                 a = 2.0 * math.pi * k / float(n_rad)
                 ca, sa = math.cos(a), math.sin(a)
-                # Subtle dorsal central groove along top of tongue
-                groove = -0.0022 * (sa ** 2) * math.exp(-((ca / 0.35) ** 2)) * (1.0 - s * 0.5) if sa > 0 else 0.0
-                ring.append(bm_tg.verts.new((ca * w_s, yv, zv + sa * h_s + groove)))
+                # Pronounced anatomical dorsal midline sulcus on upper tongue surface
+                groove = -0.0042 * (sa ** 2) * math.exp(-((ca / 0.34) ** 2)) * (1.0 - s * 0.45) if sa > 0 else 0.0
+                # Slightly flatter underside resting on mouth floor
+                z_local = sa * h_s * (1.0 if sa >= 0 else 0.72) + groove
+                ring.append(bm_tg.verts.new((ca * w_s, yv, zv + z_local)))
             tg_rings.append(ring)
         for il in range(n_len):
             for k in range(n_rad):
                 kn = (k + 1) % n_rad
                 f = bm_tg.faces.new((tg_rings[il][k], tg_rings[il][kn], tg_rings[il + 1][kn], tg_rings[il + 1][k]))
                 f.smooth = True
-        for r_end, rev, off in ((tg_rings[0], True, 0.006), (tg_rings[-1], False, -0.004)):
+        for r_end, rev, off in ((tg_rings[0], True, 0.010), (tg_rings[-1], False, -0.005)):
             c_pt = sum((v.co for v in r_end), Vector((0, 0, 0))) / len(r_end) + Vector((0, off, 0))
             vc = bm_tg.verts.new(c_pt)
             for k in range(n_rad):
@@ -1377,42 +1549,82 @@ def _create_facial_armature_and_skin(
         y_corner = float(jaw_spec.get("mouth_corner_y", 0.0))
         r_blend = float(jaw_spec.get("jaw_corner_blend_radius", 0.055))
         z_throat_min = float(jaw_spec.get("throat_blend_z_min", neck_z))
-        cav_w = float(jaw_spec.get("oral_cavity_width_m", 0.145))
-        max_x_jaw = max(0.05, cav_w * 0.92)
+        cav_w = float(jaw_spec.get("oral_cavity_width_m", 0.140))
+        max_x_jaw = max(0.05, cav_w * 0.90)
         y_max_jaw = y_corner + r_blend * 1.15
-        # Only verts inside mandible/chin envelope can move with Jaw!
-        head_only_idx: list[int] = []
+
+        # Connectivity-aware BFS jaw weighting: seed from anterior lower chin/mandible strictly
+        # below the curved mouth seam, never crossing above the lip seam into upper snout/cheeks!
         mw = base_obj.matrix_world
-        for v in base_obj.data.vertices:
-            wp = mw @ v.co
+        me_v = base_obj.data.vertices
+        n_verts = len(me_v)
+        world_pts = [mw @ v.co for v in me_v]
+        adj: list[list[int]] = [[] for _ in range(n_verts)]
+        for e in base_obj.data.edges:
+            a, b = e.vertices[0], e.vertices[1]
+            adj[a].append(b)
+            adj[b].append(a)
+
+        eligible = [False] * n_verts
+        seeds: list[int] = []
+        for vi, wp in enumerate(world_pts):
             if wp.y > y_max_jaw or wp.z < z_throat_min or abs(wp.x) > max_x_jaw:
-                head_only_idx.append(v.index)
                 continue
             z_seam = _eval_seam_z(seam_pts, min(wp.y, y_corner))
-            # Exact slit-center split: upper lip (z >= z_seam) stays 100% Head; lower lip (z < z_seam) moves with Jaw!
-            # Prevents the rubber-curtain bug where a +2mm tolerance glued the upper lip onto the lower jaw.
             if wp.z >= z_seam:
-                head_only_idx.append(v.index)
                 continue
-            # Smooth lateral falloff well outside cheeks (zero effect on cheek spikes / horns)
-            w_lat = 1.0 - _smoothstep(max_x_jaw * 0.68, max_x_jaw, abs(wp.x))
-            # Smooth mouth corner wrap blend behind y_corner
-            w_back = 1.0 - _smoothstep(y_corner - r_blend * 0.35, y_max_jaw, wp.y)
-            # Smooth fade toward lower throat/neck so neck armor & chest never tear
+            eligible[vi] = True
+            if wp.y < y_corner - r_blend * 0.28 and abs(wp.x) < max_x_jaw * 0.72 and wp.z > z_throat_min + 0.04:
+                seeds.append(vi)
+
+        reachable = [False] * n_verts
+        q: deque[int] = deque()
+        for sv in seeds:
+            if not reachable[sv]:
+                reachable[sv] = True
+                q.append(sv)
+        while q:
+            cur = q.popleft()
+            for nb in adj[cur]:
+                if eligible[nb] and not reachable[nb]:
+                    reachable[nb] = True
+                    q.append(nb)
+
+        head_only_idx: list[int] = []
+        for vi, wp in enumerate(world_pts):
+            if not reachable[vi]:
+                head_only_idx.append(vi)
+                continue
+            w_lat = 1.0 - _smoothstep(max_x_jaw * 0.66, max_x_jaw, abs(wp.x))
+            w_back = 1.0 - _smoothstep(y_corner - r_blend * 0.42, y_max_jaw, wp.y)
             w_throat = _smoothstep(z_throat_min, z_throat_min + max(0.06, float(head_frame["head_height"]) * 0.16), wp.z)
-            # Hard full-jaw weight right along anterior mandible in front of mouth corner
-            if wp.y < y_corner - r_blend * 0.35 and abs(wp.x) < max_x_jaw * 0.72 and wp.z > z_throat_min + 0.05:
+            if wp.y < y_corner - r_blend * 0.42 and abs(wp.x) < max_x_jaw * 0.70 and wp.z > z_throat_min + 0.05:
                 w_jaw = 1.0
             else:
                 w_jaw = max(0.0, min(1.0, w_lat * w_back * w_throat))
             if w_jaw <= 1e-4:
-                head_only_idx.append(v.index)
+                head_only_idx.append(vi)
             else:
-                vg_jaw.add([v.index], w_jaw, "REPLACE")
+                vg_jaw.add([vi], w_jaw, "REPLACE")
                 if w_jaw < 0.9999:
-                    vg_head.add([v.index], 1.0 - w_jaw, "REPLACE")
+                    vg_head.add([vi], 1.0 - w_jaw, "REPLACE")
         if head_only_idx:
             vg_head.add(head_only_idx, 1.0, "REPLACE")
+
+        # Post-skinning lip kiss-contact: NOW that upper lip (Head=1.0) and lower lip (Jaw=1.0)
+        # are cleanly separated in vertex groups, tuck the tiny 1.2mm neutral cut gap shut visually!
+        y_tip_kiss = float(seam_pts[0][0]) if seam_pts else -1.0
+        for v in base_obj.data.vertices:
+            wp = world_pts[v.index]
+            if not ((y_tip_kiss - 0.014) <= wp.y <= (y_corner - 0.004)):
+                continue
+            if abs(wp.x) > max_x_jaw:
+                continue
+            zs = _eval_seam_z(seam_pts, min(wp.y, y_corner))
+            dz = wp.z - zs
+            if 0.00015 < abs(dz) <= 0.0022:
+                v.co.z = zs + math.copysign(0.00012, dz)
+        base_obj.data.update()
     else:
         vg_head.add(list(range(len(base_obj.data.vertices))), 1.0, "REPLACE")
 
@@ -1435,6 +1647,25 @@ def _create_facial_armature_and_skin(
     for sname, sobj in sub_objs.items():
         if sname in rigid_map:
             _bind_rigid_obj(sobj, rigid_map[sname])
+        elif sname.startswith("Cheek_Inner_") and jaw_enabled:
+            # Smoothly stretch inner cheek from upper palate (Head=1.0) to lower mandible (Jaw=1.0)
+            sobj.parent = arm_obj
+            sobj.vertex_groups.clear()
+            vh = sobj.vertex_groups.new(name="Head")
+            vj = sobj.vertex_groups.new(name="Jaw")
+            zs = [v.co.z for v in sobj.data.vertices]
+            z_lo, z_hi = min(zs), max(zs)
+            z_span = max(1e-5, z_hi - z_lo)
+            for v in sobj.data.vertices:
+                tv = (v.co.z - z_lo) / z_span  # 0 = lower mandible, 1 = upper palate
+                w_h = _smoothstep(0.12, 0.88, tv)
+                w_j = 1.0 - w_h
+                if w_h > 1e-4:
+                    vh.add([v.index], w_h, "REPLACE")
+                if w_j > 1e-4:
+                    vj.add([v.index], w_j, "REPLACE")
+            mod_ck = sobj.modifiers.new(name="Armature", type="ARMATURE")
+            mod_ck.object = arm_obj
         elif sname == "Tongue" and "Tongue_Base" in arm_obj.pose.bones:
             sobj.parent = arm_obj
             sobj.vertex_groups.clear()
@@ -1776,28 +2007,37 @@ def reconstruct_facial_anatomy(
             f"Eyelid_Upper_{suffix}",
             ctr,
             r_eye,
-            float(eye_spec.get("eyelid_thickness_ratio", 0.14)),
+            float(eye_spec.get("eyelid_thickness_ratio", 0.085)),
             True,
-            float(eye_spec.get("upper_eyelid_coverage", 0.22)),
+            float(eye_spec.get("upper_eyelid_coverage", 0.24)),
             float(eye_spec.get("orbital_yaw_outward_deg", 28.0)),
             float(eye_spec.get("gaze_pitch_deg", 0.0)),
             float(eye_spec.get("lid_arch_skew_deg", 12.0)),
             sign,
             mat_lid,
+            recess_inset_ratio=float(eye_spec.get("eyelid_recess_inset_ratio", 0.08)),
         )
         sub_objs[f"Eyelid_Lower_{suffix}"] = _create_concentric_eyelid(
             f"Eyelid_Lower_{suffix}",
             ctr,
             r_eye,
-            float(eye_spec.get("eyelid_thickness_ratio", 0.14)),
+            float(eye_spec.get("eyelid_thickness_ratio", 0.085)),
             False,
-            float(eye_spec.get("lower_eyelid_coverage", 0.18)),
+            float(eye_spec.get("lower_eyelid_coverage", 0.20)),
             float(eye_spec.get("orbital_yaw_outward_deg", 28.0)),
             float(eye_spec.get("gaze_pitch_deg", 0.0)),
             float(eye_spec.get("lid_arch_skew_deg", 12.0)),
             sign,
             mat_lid,
+            recess_inset_ratio=float(eye_spec.get("eyelid_recess_inset_ratio", 0.08)),
         )
+
+    # Phase D2: Continuous inner-cheek buccal membranes closing side openings during jaw opening
+    if bool(jaw_spec.get("enabled", False)) and bool(jaw_spec.get("inner_cheek_membrane_enabled", True)):
+        mat_cheek = _make_pbr_solid_material("Mat_Buccal_Cheek", [42, 16, 18], roughness=0.58)
+        cheek_objs = _build_buccal_cheek_folds(jaw_spec, mat_cheek)
+        sub_objs.update(cheek_objs)
+        mouth_stats["buccal_cheeks"] = list(cheek_objs.keys())
 
     # Phase E: Optional inferred internal anatomy
     if bool(jaw_spec.get("enabled", False)) and bool(int_spec.get("enabled", False)):
@@ -1885,8 +2125,64 @@ def apply_transferred_textures_to_blend(
     else:
         base_obj.data.materials.append(mat_skin)
 
-    if eyelid_rgb_override is not None:
-        _make_pbr_solid_material("Mat_Eyelid_Skin", eyelid_rgb_override, roughness=0.62)
+    # Use image-based procedural scaled eyelid texture when supplied (glTF/Godot exportable!),
+    # otherwise fall back cleanly to procedural Voronoi node material for Blender renders.
+    eyelid_bc = ""
+    eyelid_orm = ""
+    eyelid_nrm = ""
+    if skin_albedo_path:
+        cand_dir = Path(skin_albedo_path).resolve().parent.parent / "eye_textures"
+        if (cand_dir / "eyelid_base_color.png").exists():
+            eyelid_bc = str(cand_dir / "eyelid_base_color.png")
+            eyelid_orm = str(cand_dir / "eyelid_orm.png")
+            eyelid_nrm = str(cand_dir / "eyelid_normal.png")
+
+    if eyelid_bc:
+        mat_lid_final = _make_textured_pbr_material(
+            "Mat_Eyelid_Skin",
+            eyelid_bc,
+            orm_path=eyelid_orm,
+            normal_path=eyelid_nrm,
+            normal_strength=0.9,
+            roughness_fallback=0.58,
+            specular_ior=0.42,
+        )
+    else:
+        mat_lid_final = bpy.data.materials.get("Mat_Eyelid_Skin") or bpy.data.materials.new("Mat_Eyelid_Skin")
+        nt_l = _ensure_node_tree(mat_lid_final)
+        nt_l.nodes.clear()
+        out_l = nt_l.nodes.new("ShaderNodeOutputMaterial")
+        bsdf_l = nt_l.nodes.new("ShaderNodeBsdfPrincipled")
+        nt_l.links.new(bsdf_l.outputs["BSDF"], out_l.inputs["Surface"])
+        l_rgb = eyelid_rgb_override if eyelid_rgb_override is not None else [64, 78, 94]
+        lin_base = tuple(_srgb_to_linear(max(0.0, min(1.0, float(c) / 255.0))) for c in l_rgb[:3])
+        lin_dark = tuple(c * 0.58 for c in lin_base)
+        tc = nt_l.nodes.new("ShaderNodeTexCoord")
+        vor = nt_l.nodes.new("ShaderNodeTexVoronoi")
+        vor.feature = "F1"
+        vor.inputs["Scale"].default_value = 34.0
+        vor.inputs["Randomness"].default_value = 0.72
+        nt_l.links.new(tc.outputs["UV"], vor.inputs["Vector"])
+        mix_c = nt_l.nodes.new("ShaderNodeMix")
+        mix_c.data_type = "RGBA"
+        mix_c.inputs[6].default_value = (lin_dark[0], lin_dark[1], lin_dark[2], 1.0)
+        mix_c.inputs[7].default_value = (lin_base[0], lin_base[1], lin_base[2], 1.0)
+        nt_l.links.new(vor.outputs["Distance"], mix_c.inputs[0])
+        nt_l.links.new(mix_c.outputs[2], bsdf_l.inputs["Base Color"])
+        bsdf_l.inputs["Roughness"].default_value = 0.58
+        if "Specular IOR Level" in bsdf_l.inputs:
+            bsdf_l.inputs["Specular IOR Level"].default_value = 0.42
+        bump = nt_l.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.28
+        bump.inputs["Distance"].default_value = 0.0025
+        nt_l.links.new(vor.outputs["Distance"], bump.inputs["Height"])
+        nt_l.links.new(bump.outputs["Normal"], bsdf_l.inputs["Normal"])
+
+    for lid_name in ("Eyelid_Upper_L", "Eyelid_Lower_L", "Eyelid_Upper_R", "Eyelid_Lower_R"):
+        lid_obj = bpy.data.objects.get(lid_name)
+        if lid_obj is not None and lid_obj.type == "MESH":
+            lid_obj.data.materials.clear()
+            lid_obj.data.materials.append(mat_lid_final)
 
     out_b = Path(output_blend_path).resolve()
     out_b.parent.mkdir(parents=True, exist_ok=True)
