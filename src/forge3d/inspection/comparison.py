@@ -375,6 +375,61 @@ def _tag_anatomical_side(bbox_norm: list[float], view: str, ref_bbox: tuple[int,
     return "_".join(parts) if parts else "center"
 
 
+def detect_paired_contour_shift(
+    ref_mask: np.ndarray,
+    aligned_ren: np.ndarray,
+    bbox_norm: list[float],
+    *,
+    primary_kind: str = "excess",
+    expand_norm: float = 0.05,
+) -> dict[str, Any]:
+    """Detect whether a silhouette discrepancy is paired with opposite-side error (bend/shift vs pure excess).
+
+    For example, a tail drooping downward produces ventral Blue (excess) paired with dorsal Red (missing).
+    Trimming such a region would thin the geometry instead of shifting/bending it back to the reference.
+    """
+    h, w = ref_mask.shape[:2]
+    if len(bbox_norm) != 4 or h < 4 or w < 4:
+        return {"is_paired_shift": False, "paired_opposite_ratio": 0.0, "shift_direction_2d": []}
+
+    x0 = max(0, int(np.floor((float(bbox_norm[0]) - expand_norm) * w)))
+    y0 = max(0, int(np.floor((float(bbox_norm[1]) - expand_norm) * h)))
+    x1 = min(w, int(np.ceil((float(bbox_norm[2]) + expand_norm) * w)))
+    y1 = min(h, int(np.ceil((float(bbox_norm[3]) + expand_norm) * h)))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return {"is_paired_shift": False, "paired_opposite_ratio": 0.0, "shift_direction_2d": []}
+
+    m_roi = ref_mask[y0:y1, x0:x1] & (~aligned_ren[y0:y1, x0:x1])
+    e_roi = aligned_ren[y0:y1, x0:x1] & (~ref_mask[y0:y1, x0:x1])
+    m_px = int(np.sum(m_roi))
+    e_px = int(np.sum(e_roi))
+    if m_px < 20 or e_px < 20:
+        return {"is_paired_shift": False, "paired_opposite_ratio": 0.0, "shift_direction_2d": []}
+
+    primary_px = e_px if primary_kind == "excess" else m_px
+    opposite_px = m_px if primary_kind == "excess" else e_px
+    paired_ratio = float(opposite_px) / float(max(1, primary_px))
+
+    my, mx = np.where(m_roi)
+    ey, ex = np.where(e_roi)
+    dx = float(mx.mean()) - float(ex.mean())
+    dy = float(my.mean()) - float(ey.mean())
+    diag = max(1.0, float(np.hypot(x1 - x0, y1 - y0)))
+    shift_dist_norm = float(np.hypot(dx, dy)) / diag
+    mag = max(1e-6, float(np.hypot(dx, dy)))
+    dir_2d = [round(dx / mag, 4), round(dy / mag, 4)]
+
+    is_shift = (paired_ratio >= 0.22) and (shift_dist_norm >= 0.08)
+    return {
+        "is_paired_shift": bool(is_shift),
+        "paired_opposite_ratio": round(paired_ratio, 4),
+        "shift_dist_norm": round(shift_dist_norm, 4),
+        "missing_px": m_px,
+        "excess_px": e_px,
+        "shift_direction_2d": dir_2d if is_shift else [],
+    }
+
+
 def _extract_discrepancy_regions(
     diff_mask: np.ndarray,
     ref_area: int,
@@ -419,6 +474,14 @@ def _extract_discrepancy_regions(
         local_iou: float | None = None
         if ref_mask is not None and aligned_ren is not None:
             local_iou = round(_iou(ref_mask[y : y + bh, x : x + bw], aligned_ren[y : y + bh, x : x + bw]), 3)
+        paired_info: dict[str, Any] = {}
+        if ref_mask is not None and aligned_ren is not None and kind in ("missing", "excess"):
+            paired_info = detect_paired_contour_shift(
+                ref_mask,
+                aligned_ren,
+                bbox_norm,
+                primary_kind=kind,
+            )
         regions.append(
             DiscrepancyRegion(
                 kind=kind,  # type: ignore[arg-type]
@@ -428,6 +491,9 @@ def _extract_discrepancy_regions(
                 thickness_norm=round((2.0 * peak_radius) / obj_diag, 4),
                 anatomical_side=_tag_anatomical_side(bbox_norm, view, ref_bbox, w, h),
                 local_iou=local_iou,
+                paired_opposite_ratio=float(paired_info.get("paired_opposite_ratio", 0.0)),
+                is_positional_or_curvature_shift=bool(paired_info.get("is_paired_shift", False)),
+                shift_direction_2d=list(paired_info.get("shift_direction_2d", [])),
             )
         )
     regions.sort(key=lambda r: r.area_ratio, reverse=True)
@@ -1014,6 +1080,45 @@ def comparison_to_findings(summary: ReferenceComparisonSummary) -> list[Inspecti
         for er in vr.excess_regions[:3]:
             if er.area_ratio >= 0.025 and (er.thickness_norm == 0.0 or er.thickness_norm >= 0.022):
                 side_lbl = f" ({er.anatomical_side.replace('_', ' ')})" if er.anatomical_side else ""
+                if er.is_positional_or_curvature_shift:
+                    ev = [
+                        f"area_ratio={er.area_ratio:.4f}",
+                        f"thickness_norm={er.thickness_norm:.4f}",
+                        f"side={er.anatomical_side}",
+                        f"bbox_norm={er.bbox_norm}",
+                        "paired_contour_shift=true",
+                        f"paired_opposite_ratio={er.paired_opposite_ratio:.3f}",
+                        f"shift_direction_2d={er.shift_direction_2d}",
+                    ]
+                    findings.append(
+                        InspectionFinding(
+                            category="contour_deviation",
+                            region_label=f"{vr.view.title()} View{side_lbl}",
+                            description=(
+                                f"Paired contour shift / curvature offset in '{vr.view}' view{side_lbl} "
+                                f"(Blue excess + Red missing opposite edge, ratio={er.paired_opposite_ratio:.2f}, "
+                                f"{er.area_ratio * 100:.1f}% of reference area). "
+                                "Likely positional or bend discrepancy — do NOT trim as pure excess volume."
+                            ),
+                            severity=FindingSeverity.MEDIUM if er.area_ratio < 0.08 else FindingSeverity.HIGH,
+                            confidence=round(min(0.95, vr.alignment_confidence * 0.88), 3),
+                            source_type=FindingSourceType.QUANTITATIVE_REFERENCE,
+                            detection_method="paired_contour_shift_cv",
+                            supporting_evidence=ev,
+                            relevant_reference_image=vr.reference_path,
+                            relevant_rendered_view=vr.render_path,
+                            overlay_image=vr.overlay_path,
+                            view_name=vr.view,
+                            bbox_2d_norm=er.bbox_norm,
+                            evidence_provenance=["channel:deterministic_visual_cv", "paired_contour_shift_cv"],
+                            recommended_correction=(
+                                "Inspect paired Red (missing) and Blue (excess) edges. "
+                                "Use localized bend/deformation rather than trimming or boolean carving."
+                            ),
+                            suggested_blender_tool="deform_localized_region",
+                        )
+                    )
+                    continue
                 findings.append(
                     InspectionFinding(
                         category="excess_silhouette",

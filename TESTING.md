@@ -34,6 +34,19 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase4c_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: `tube_slice_correct` scaling target tube while locking adjacent neighbor, and `relax_and_smooth_region` preserving locked & sharp boxes |
 | `tests/test_phase4c1_unit.py` | unit | 6 tests: canonical Red=Missing/Blue=Excess color parity across overlay & remaining-diff, inverse-registration ROI mapping, unclipped proposal card w/ footer, per-defect completion blocking unresolved 2nd defect, concave crater/spike diagnostics, and `StageProfiler`/cached-mask immutability |
 | `tests/test_phase4c1_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: persistent `render_bridge` matching subprocess cameras & silhouettes, and tangential Taubin `relax_and_smooth_region` preserving locked region & sharp box |
+| `tests/test_phase4d_unit.py` | unit + `ui` | 7 tests: paired contour-shift detection (`contour_deviation`, never blind trim), 4 approval modes & AI-only hard block, non-bypassable `can_accept` & stale invalidation, branching timeline/return-to-original preserving history & restart persistence, conflict detection & disconnect recovery, `RefineWorkspacePanel` offscreen UI interactions |
+| `tests/test_phase4d_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: `Forge3D_Refined` sync/conflict block/pull preserving `UserKeepCube`, and `ManagedRenderWorker` safe boundary-only recycling |
+
+## 2. Permanent 4-Tier Testing Efficiency Workflow
+
+Use the lowest tier that covers the code you changed. Never weaken final acceptance or safety gates, and avoid re-running hour-scale geometry suites during routine UI development:
+
+| Tier | Target Runtime | Purpose | Commands |
+| --- | --- | --- | --- |
+| **Tier 1 — Rapid checks** | `< 30 s` | Unit checks, authority/schema guards, offscreen UI smoke tests | `pytest -v tests/test_phase4d_unit.py` (`1.81s`) · `pytest -v -m "not blender and not ui"` |
+| **Tier 2 — Targeted validation** | `1–5 min` | Selected fixtures (`--only`, `--stage`) and affected Blender integration paths | `pytest -v tests/test_phase4d_blender_integration.py` · `run_phase4c1_validation.py --stage dev --only <case>` |
+| **Tier 3 — Feature validation** | `5–15 min` | Representative workflows, safety scenarios, real-GPU visual acceptance | `python scripts/run_phase4d_validation.py` (`166.61s`) |
+| **Tier 4 — Comprehensive validation** | Closure / overnight | Milestone closure, significant shared architecture changes, release readiness | Full `pytest -v` + `tests/test_gl_desktop_validation.py` + `run_phase4c1_validation.py --stage all` |
 
 ## 4. Phase 3 Verification Results (2026-12-26, RTX 4070 Ti SUPER)
 
@@ -371,3 +384,29 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
     - `Drake Creature Test`: **`PASS`** (`27,776,952→27,738,456 B`, `rv: 771,564→770,501`, `deg: 1,022→5`, `bd: 0→0`, `nrm_ok=True`)
     - All 4 source assets (`Treasure Chest Test`, `Drake Creature Test`, `Scout Human Test`, `Scout Head Test`) SHA-256 byte-identical.
 - **Standalone Embedded Report**: `milestone4c1_proof/milestone4c1_report.html` (`19.40 MB`, all PNGs base64-embedded).
+
+## 10. Milestone 4D Interactive Refine Studio, Live Blender Sync & Resource Management Verification (2026-12-26)
+
+- **Tier 1 (`tests/test_phase4d_unit.py`)**: **`7 passed in 1.81s`** (offscreen).
+- **Tier 2 (`tests/test_phase4d_blender_integration.py`)**: **`2 passed`** (real headless Blender 5.2 `Forge3D_Refined` sync/conflict block/pull preserving `UserKeepCube`, and `ManagedRenderWorker` safe boundary-only recycling).
+- **Tier 4 Offscreen Full Regression Suite**: **`124 passed, 1 skipped in 155.91s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.78s`**, `0` orphan `blender`/`llama-server` processes.
+- **Tier 3 Real-GPU Visual Acceptance (`scripts/run_phase4d_validation.py`, `PASS`, `166.61s`, `max_stall_ms=995.2 ms`, `stalls_over_250ms=0`, `gl_errors=0`, `orphans=[]`)**:
+
+| Check | Status | Measured Detail |
+| --- | :---: | --- |
+| `drake_tail_shift_classification` | PASS | `class=contour_deviation, op=deform_localized_region, tier=T2` (paired Red+Blue shift, NOT trimming) |
+| `drake_t0_hygiene_preview_accept` | PASS | Accepted `T0` checkpoint `ckpt_076982be85ef` (`deg 1022→5 · dup 95→0`) |
+| `stale_approval_rejected` | PASS | `can_accept=False`, `proposal_stale:active_mesh_changed_reinspect_required` |
+| `blender_disconnect_recovery` | PASS | `state=disconnected, connected=False, checkpoints_intact=3` |
+| `blender_refined_sync_conflict_pull` | PASS | `synced=True, conflict_blocked=True, pulled=blender_manual_20261226_185132.glb` |
+| `managed_render_worker_recycle` | PASS | `peak_rss=870.84MB, recycles=1, last_reason=validation_recycle_proof` |
+| `return_to_original_preserves_history` | PASS | `timeline_entries=3`, returned to `20261226_021211_hunyuan3d-2mv_c1_s42_b7a4dc.glb` |
+| `chest_t0_hygiene_accept` | PASS | `accepted=True` (`deg 52→0`) |
+| `procedural_t2_approval_reject_safety_gate` | PASS | `fixture=t3_missing_arch_opening`, rejected preview left SHA unchanged (`rejections=1`), retry honestly blocked by non-bypassable `no_residual_slivers_regression:excessive new high-aspect sliver triangles in target region` |
+| `app_restart_persistence` | PASS | Reloaded 3 timeline checkpoints + Drake 771k/1.54M mesh + aligned protected box |
+| `originals_sha256_intact` | PASS | `drake_intact=True (42 files), chest_intact=True (21 files)` |
+| `opengl_zero_errors` | PASS | `gl_errors=[]` |
+| `zero_orphan_processes` | PASS | `orphans=[]` |
+
+- **Standalone Embedded Report**: `milestone4d_proof/milestone4d_report.html` (`4.53 MB`, 14 real application screenshots base64-embedded).
