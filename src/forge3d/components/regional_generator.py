@@ -45,6 +45,7 @@ class ComponentGenerationParams(BaseModel):
     candidate_count: int = Field(default=1, ge=1, le=4)
     background_mode: BackgroundIsolationMode = BackgroundIsolationMode.AUTO
     border_ratio: float = Field(default=0.14, ge=0.04, le=0.35)
+    use_flashvdm_decoder: bool = False
     low_vram_offload: bool = False
     auto_unload_model: bool = True
     num_chunks: int = Field(default=8000, ge=1000, le=32000)
@@ -128,6 +129,7 @@ def generate_component_candidates(
         guidance_scale=params.guidance_scale,
         octree_resolution=params.octree_resolution,
         num_chunks=params.num_chunks,
+        use_flashvdm_decoder=params.use_flashvdm_decoder,
         low_vram_offload=params.low_vram_offload,
         auto_unload_model=params.auto_unload_model,
         blender_target="viewport_only",
@@ -211,6 +213,9 @@ def generate_component_candidates(
                 "octree_resolution": params.octree_resolution,
                 "num_inference_steps": params.num_inference_steps,
                 "guidance_scale": params.guidance_scale,
+                "border_ratio": params.border_ratio,
+                "use_flashvdm_decoder": params.use_flashvdm_decoder,
+                "volume_decoder_used": res.get("volume_decoder_used", "vanilla"),
                 "input_mode": params.input_mode,
                 "reference_provenance_summary": prov_summary,
                 "views_used": list(bundle.used_views.keys()),

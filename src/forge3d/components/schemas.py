@@ -27,6 +27,68 @@ CandidateSourceType = Literal["generated_regional", "imported_external", "extrac
 ComponentStatus = Literal["draft", "cleaned", "fitted", "integrated", "textured", "archived"]
 FloatingAction = Literal["keep_primary", "inspect_detail", "candidate_micro_speck"]
 SafetyOverallStatus = Literal["passed", "passed_with_warnings", "failed", "unverified"]
+RegionStrategyKind = Literal[
+    "universal_generic",
+    "organic_anatomy",
+    "hard_surface_mechanical",
+    "architectural",
+    "clothing_accessory",
+    "vegetation",
+    "weapon_prop",
+]
+RegionMetadataProvenance = Literal[
+    "automatic_geometry",
+    "project_metadata",
+    "user_configured",
+    "future_ai_segmentation",
+]
+
+
+class RegionalGeometryBudget(BaseModel):
+    """Per-region optimization budget enabling higher detail density on focal regions."""
+
+    target_triangles: int | None = Field(default=None, ge=100)
+    min_triangles: int = Field(default=250, ge=50)
+    priority_weight: float = Field(default=1.0, ge=0.2, le=8.0)
+    preserve_silhouette_weight: float = Field(default=1.0, ge=0.0, le=4.0)
+    preserve_boundary_edges: bool = True
+
+
+class AnatomicalRiggingReadiness(BaseModel):
+    """Optional future rigging, articulation & facial-anatomy metadata (not required on props)."""
+
+    socket_cavity_required: bool = False
+    articulation_type: Literal["none", "hinge", "ball_socket", "eyeball", "jaw", "digit_chain"] = "none"
+    blendshape_capable_topology_required: bool = False
+    rig_bone_hint: str | None = None
+    planned_subcomponents: list[str] = Field(default_factory=list)
+    current_readiness_status: Literal["not_ready", "socket_ready", "topology_ready", "rig_ready"] = "not_ready"
+    notes: str = ""
+
+
+class RegionalGeometryQualityReport(BaseModel):
+    """Untextured geometric & topological quality report (independent of textures/materials)."""
+
+    mesh_path: str
+    mesh_sha256: str = ""
+    vertex_count: int = 0
+    triangle_count: int = 0
+    connected_components: int = 0
+    floating_fragments: int = 0
+    non_manifold_edges: int = 0
+    boundary_edges: int = 0
+    degenerate_triangles: int = 0
+    self_intersections_confirmed: int | None = None
+    inverted_normals: int = 0
+    watertight: bool = False
+    bbox_extents: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    surface_detail_laplacian_p90: float = 0.0
+    surface_normal_variation_p90: float = 0.0
+    detail_retention_vs_source_ratio: float | None = None
+    silhouette_iou_by_view: dict[str, float] = Field(default_factory=dict)
+    silhouette_iou_mean: float | None = None
+    assembly_boundary_compatible: bool | None = None
+    notes: str = ""
 
 
 class Transform3D(BaseModel):
@@ -212,6 +274,12 @@ class ComponentNode(BaseModel):
     material_slot_ids: list[str] = Field(default_factory=list)
     texture_set_ids: list[str] = Field(default_factory=list)
     bake_source_sha256: str = ""
+    # R3-A universal regional strategy, optimization budget, readiness & cache invalidation
+    region_strategy: RegionStrategyKind = "universal_generic"
+    region_provenance: RegionMetadataProvenance = "project_metadata"
+    geometry_budget: RegionalGeometryBudget | None = None
+    rigging_readiness: AnatomicalRiggingReadiness | None = None
+    downstream_cache_version: str = ""
     variant_group: str | None = None
     active_variant_id: str | None = None
     visible: bool = True

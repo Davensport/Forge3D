@@ -46,6 +46,8 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_r2_worker_and_godot_showcase.py` | `blender` + `.venv-tex` | 2 real integration tests: `.venv-tex` worker loopback auth + strict offline socket block (`huggingface.co:443`), and clean-project Godot 4.7.2 R2 showcase import (`0` errors, all 5 PBR channels, blind filename/manifest isolation) |
 | `tests/test_r2b_regional_fusion_unit.py` | unit | 6 tests: UV correspondence check, `AssemblyGraph` spec derivation, 3D plane mask + exclusions, Lab cluster match w/ vivid accent exemption, bit-exact base preservation + boundary/area-filtered metal lock (drops deep-interior specks), and split-CFG `ref_hidden_states` bias guard |
 | `tests/test_r2b_godot_showcase_integration.py` | `blender` | 1 real integration test: clean-project Godot 4.7.2 R2-B showcase import verifying V1/V3/V5 `.scn`, all 5 PBR channels, auto-import launchers, and `0` errors |
+| `tests/test_r3a_regional_geometry_unit.py` | unit | 5 tests: Windows commit/RSS telemetry, MV-Adapter Stage 7 per-view decode guard, universal regional schemas/strategy separation, `O(F log F)` untextured detail metrics, and selective cache invalidation (`rigid_socket` vs `seam_merge`) |
+| `tests/test_r3a_cross_asset_and_showcase_integration.py` | `blender` | 2 real integration tests: Scout Human + Treasure Chest cross-asset extraction/selective cache invalidation (zero AI gen) and clean-project Godot 4.7.2 R3-A neutral-clay showcase import (`0` errors) |
 
 ### Unified Visual Evaluation Harness (`scripts/forge3d_eval.py`)
 ```powershell
@@ -55,6 +57,8 @@ Run the entire suite from `d:\Forge3D`:
 .\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r2_drake --tag r2_v01
 # R2-B Drake V1/V3/V5 AI-first regional fusion evaluation + interactive GodotShowcase_R2B
 .\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r2b_drake --tag r2b_v01
+# R3-A untextured regional geometry sheets + interactive neutral-clay GodotShowcase_R3A
+.\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r3a_geometry --tag r3a_v01
 ```
 
 ## 2. Permanent 4-Tier Testing Efficiency Workflow
@@ -551,3 +555,12 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 - **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 6.28s`**, `0` orphan processes.
 - **MV-Adapter Opt Benchmark (`opt_benchmark_report.json`)**: `mean_ssim=0.9998`, `mean_psnr=52.84 dB`, `mean_mae=0.134/255`; Load `156.60s → 62.49s` (`2.51×`), Inference `268.65s → 249.05s`, Denoise VRAM `7,616.1 MiB`, Peak PyTorch VRAM `13,663.5 MiB` (vs `19,412.4 MiB` WDDM spill).
 - **R2-B Evaluation (`H:\Forge3D\Evaluation\r2b_v01\eval_metrics_r2b_v01.json`)**: `190.38s`, **`11/11` immutable hashes intact**, Godot AgX parity V1 `80.9/80.2 (Δ0.7)`, V3 `81.8/81.3 (Δ0.5)`, V5 `81.6/81.1 (Δ0.5)`.
+
+## 19. Milestone R3-A Regional Geometry Foundation & Stage 7 Optimization Verification (2026-12-27)
+
+- **Tier 1 (`tests/test_r3a_regional_geometry_unit.py`)**: **`5 passed in 0.93s`** (Windows commit/RSS telemetry, Stage 7 per-view VAE guard, universal regional schemas/strategy separation, `O(F log F)` untextured metrics, selective cache invalidation).
+- **Tier 2 (`tests/test_r3a_cross_asset_and_showcase_integration.py`)**: **`2 passed in 21.48s`** (Scout Human + Treasure Chest real Blender 5.2 extraction & cache invalidation, clean-project Godot 4.7.2 `GodotShowcase_R3A` import `0` errors). Standalone headless launch: `GODOT_EXIT=0`.
+- **Tier 4 Offscreen Full Regression Suite**: **`207 passed, 1 skipped in 275.10s`** (`PYTEST_OFFSCREEN_RC=0`).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 6.24s`** (`GL_RC=0`), `0` orphan processes.
+- **MV-Adapter Stage 7 Benchmark (`stage7_benchmark_report.json`)**: `keep_per_view_vae` load `42.26s` (`14.68s` warm), infer `43.15s`, peak PyTorch `8,157.5 MiB`, `pdh_shared=289.6 MiB`, `post_gpu_delta=0.0 MiB`, `SSIM=0.9998`, `PSNR=52.84 dB`.
+- **R3-A Evaluation (`H:\Forge3D\Evaluation\r3a_v01\eval_summary_r3a_v01.json`)**: `145.68s`, **`immutable_hashes_intact=True`**, `showcase_ok=True`.

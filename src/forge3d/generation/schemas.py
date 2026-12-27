@@ -51,6 +51,7 @@ class GenerationParams(BaseModel):
     num_chunks: int = Field(default=10000, ge=2000, le=50000)
     background_mode: BackgroundIsolationMode = BackgroundIsolationMode.AUTO
     border_ratio: float = Field(default=0.15, ge=0.05, le=0.35)
+    use_flashvdm_decoder: bool = False
     low_vram_offload: bool = False
     auto_unload_model: bool = False
     blender_target: Literal["viewport_only", "current_blender", "live_blender"] = "viewport_only"

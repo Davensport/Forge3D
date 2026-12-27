@@ -277,6 +277,8 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
                 "guidance_scale": params.guidance_scale,
                 "octree_resolution": params.octree_resolution,
                 "num_chunks": params.num_chunks,
+                "border_ratio": params.border_ratio,
+                "use_flashvdm_decoder": params.use_flashvdm_decoder,
                 "seed": seed,
                 "single_mode": params.input_mode == "single",
                 "supports_guidance_scale": entry.supports_guidance_scale,

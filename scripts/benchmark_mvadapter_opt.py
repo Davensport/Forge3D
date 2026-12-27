@@ -1,34 +1,38 @@
-"""Bounded R2-B MV-Adapter GPU optimization benchmark vs cached R2-A baseline.
+"""Bounded MV-Adapter Stage 7 memory & parity benchmark (R3-A).
 
-Saves strictly to `textures\\r2b_v01\\_opt_bench` (never overwrites `r2_v01\\mvadapter_run1`).
-Reports measured load breakdown, inference time, peak PyTorch VRAM (allocated & reserved),
-peak nvidia-smi dedicated VRAM, peak RSS, PSNR, SSIM, mean abs RGB diff, and parity strip.
+Compares `keep_per_view_vae` vs `release_before_vae` against the cached R2-A baseline,
+measuring dedicated GPU VRAM, Windows PDH shared GPU memory, PyTorch allocated/reserved,
+worker RSS, Windows commit charge/limit, post-shutdown cleanup, and 6-view SSIM/PSNR/MAE.
+
+Writes strictly to `textures\\r3a_v01\\_mvadapter_stage7_bench\\` (never overwrites prior runs).
 """
 
 from __future__ import annotations
 
+import argparse
+import gc
 import json
 import math
 import os
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
-os.environ.setdefault("FORGE3D_CONFIG_DIR", tempfile.mkdtemp(prefix="forge3d_r2b_bench_"))
+os.environ.setdefault("FORGE3D_CONFIG_DIR", tempfile.mkdtemp(prefix="forge3d_r3a_mvbench_"))
 
 import cv2
 import numpy as np
-import psutil
 from PIL import Image, ImageDraw
 
-from forge3d.hardware.gpu_manager import GpuResourceManager
+from forge3d.hardware.memory_telemetry import MemoryPeakTracker, capture_system_memory_snapshot
 from forge3d.texturing.ai_adapters import DEFAULT_TEX_PYTHON, TextureWorkerClient
 
 DRAKE_PROJ = Path(r"H:\Forge3D\Projects\Drake_C2_Master")
 MODELS_DIR = Path(r"H:\Forge3D\Models")
 BASELINE_DIR = DRAKE_PROJ / r"textures\r2_v01\_ai_cache\mvadapter_run1"
 COND_DIR = DRAKE_PROJ / r"textures\r2_v01\_ai_cache\mvadapter_cond"
-OUT_DIR = DRAKE_PROJ / r"textures\r2b_v01\_opt_bench"
+OUT_ROOT = DRAKE_PROJ / r"textures\r3a_v01\_mvadapter_stage7_bench"
 MV_VIEWS = ["front", "left", "back", "right", "mvadapter_top", "mvadapter_bottom"]
 
 
@@ -46,19 +50,22 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
     mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
     if mse < 1e-9:
         return 99.0
-    return float(10.0 * math.log10((255.0 ** 2) / mse))
+    return float(10.0 * math.log10((255.0**2) / mse))
 
 
-def main() -> int:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    base_meta = json.loads((BASELINE_DIR / "mvadapter_meta.json").read_text(encoding="utf-8"))
-    cams = json.loads((COND_DIR / "cameras.json").read_text(encoding="utf-8"))["cameras"]
-    primary_ref = str(sorted((DRAKE_PROJ / "references/originals").glob("*_Drake_Front.png"))[0])
-
+def run_one_policy(policy: str, base_meta: dict[str, Any], cams: dict[str, Any], primary_ref: str) -> dict[str, Any]:
+    out_dir = OUT_ROOT / policy
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pre_snap = capture_system_memory_snapshot(include_pdh=True)
     client = TextureWorkerClient(python_exe=DEFAULT_TEX_PYTHON, strict_offline=True)
-    t_total0 = time.perf_counter()
+    tracker: MemoryPeakTracker | None = None
+    t0 = time.perf_counter()
     try:
-        client.start()
+        start_info = client.start()
+        worker_pid = int(start_info.get("pid") or 0) or None
+        tracker = MemoryPeakTracker(target_pid=worker_pid, poll_interval_s=0.4, pdh_every_n=4)
+        tracker.start()
+
         load_res = client.call(
             "load_model",
             {
@@ -71,13 +78,17 @@ def main() -> int:
             },
             timeout=300.0,
         )
-        print(f"[OptBench] load={load_res.get('load_seconds')}s breakdown={load_res.get('load_breakdown')} alloc={load_res.get('vram_allocated_mb')} MiB", flush=True)
+        print(
+            f"[Stage7Bench:{policy}] load={load_res.get('load_seconds')}s "
+            f"alloc={load_res.get('vram_allocated_mb')} MiB",
+            flush=True,
+        )
 
         synth_res = client.call(
             "mvadapter_synth",
             {
                 "master_reference_path": primary_ref,
-                "output_dir": str(OUT_DIR),
+                "output_dir": str(out_dir),
                 "position_condition_paths": {v: cams[v]["pos_png_path"] for v in MV_VIEWS},
                 "normal_condition_paths": {v: cams[v]["normal_png_path"] for v in MV_VIEWS},
                 "prompt": base_meta["prompt"],
@@ -89,33 +100,34 @@ def main() -> int:
                 "reference_conditioning_scale": float(base_meta["reference_conditioning_scale"]),
                 "seed": int(base_meta["seed"]),
                 "split_cfg": True,
+                "stage7_unet_policy": policy,
             },
             timeout=900.0,
         )
-        print(
-            f"[OptBench] infer={synth_res.get('elapsed_seconds')}s "
-            f"peak_alloc={synth_res.get('peak_vram_mb')} MiB "
-            f"stage_peaks={synth_res.get('stage_peak_vram_mb')} "
-            f"peak_reserved={synth_res.get('vram_reserved_mb')} MiB "
-            f"peak_smi={synth_res.get('peak_nvidia_smi_used_mb')} MiB "
-            f"rss={synth_res.get('rss_mb')} MiB",
-            flush=True,
-        )
+        mem_stats = tracker.stop()
+        tracker = None
     finally:
+        if tracker is not None:
+            tracker.stop()
         client.stop()
 
-    # Parity comparison vs cached R2-A baseline (6 views)
+    time.sleep(1.5)
+    gc.collect()
+    post_snap = capture_system_memory_snapshot(include_pdh=True)
+
+    # Parity vs R2-A baseline
     per_view: dict[str, dict[str, float]] = {}
     tile = 256
     strip = Image.new("RGB", (tile * 6 + 7 * 6, tile * 2 + 74), (20, 23, 29))
     draw = ImageDraw.Draw(strip)
-    draw.text((10, 8), "MV-Adapter IG2MV SDXL Parity — Top: R2-A Baseline (19,412 MiB peak)  |  Bottom: R2-B Staged Split-CFG", fill=(238, 243, 250))
-
+    draw.text(
+        (10, 8),
+        f"MV-Adapter Stage 7 ({policy}) — Top: R2-A Baseline  |  Bottom: R3-A Optimized",
+        fill=(238, 243, 250),
+    )
     for i, vn in enumerate(MV_VIEWS):
-        bp = Path(base_meta["view_image_paths"][vn])
-        op = Path(synth_res["view_image_paths"][vn])
-        ba = np.asarray(Image.open(bp).convert("RGB"))
-        oa = np.asarray(Image.open(op).convert("RGB"))
+        ba = np.asarray(Image.open(base_meta["view_image_paths"][vn]).convert("RGB"))
+        oa = np.asarray(Image.open(synth_res["view_image_paths"][vn]).convert("RGB"))
         per_view[vn] = {
             "ssim": round(_ssim_gray(ba, oa), 4),
             "psnr_db": round(_psnr(ba, oa), 2),
@@ -123,36 +135,33 @@ def main() -> int:
         }
         x = 6 + i * (tile + 6)
         strip.paste(Image.fromarray(ba).resize((tile, tile), Image.Resampling.LANCZOS), (x, 36))
-        strip.paste(Image.fromarray(oa).resize((tile, tile), Image.Resampling.LANCZOS), (x, 42 + tile + 14))
-        draw.text((x + 4, 42 + tile - 1), f"{vn} (SSIM={per_view[vn]['ssim']:.3f})", fill=(210, 222, 236))
+        strip.paste(Image.fromarray(oa).resize((tile, tile), Image.Resampling.LANCZOS), (x, 56 + tile))
+        draw.text((x + 4, 41 + tile), f"{vn} (SSIM={per_view[vn]['ssim']:.4f})", fill=(210, 222, 236))
 
-    strip_path = OUT_DIR / "opt_parity_strip.png"
+    strip_path = out_dir / "opt_parity_strip.png"
     strip.save(str(strip_path))
 
     mean_ssim = round(float(np.mean([v["ssim"] for v in per_view.values()])), 4)
     mean_psnr = round(float(np.mean([v["psnr_db"] for v in per_view.values()])), 2)
     mean_mae = round(float(np.mean([v["mean_abs_rgb_diff"] for v in per_view.values()])), 3)
 
-    report = {
-        "baseline": {
-            "load_seconds": base_meta["load_seconds"],
-            "inference_seconds": base_meta["inference_seconds"],
-            "peak_vram_mb": base_meta["peak_vram_mb"],
-            "rss_mb": base_meta["peak_rss_mb"],
-        },
-        "optimized": {
-            "load_seconds": load_res.get("load_seconds"),
-            "load_breakdown": load_res.get("load_breakdown"),
-            "vram_allocated_after_load_mb": load_res.get("vram_allocated_mb"),
-            "inference_seconds": synth_res.get("elapsed_seconds"),
-            "peak_torch_allocated_mb": synth_res.get("peak_vram_mb"),
-            "stage_peak_vram_mb": synth_res.get("stage_peak_vram_mb"),
-            "vram_reserved_mb": synth_res.get("vram_reserved_mb"),
-            "peak_nvidia_smi_used_mb": synth_res.get("peak_nvidia_smi_used_mb"),
-            "worker_rss_mb": synth_res.get("rss_mb"),
-            "fits_16gb_physical_vram": float(synth_res.get("peak_vram_mb", 99999)) < 16376.0,
-            "total_bench_seconds": round(time.perf_counter() - t_total0, 2),
-        },
+    peaks = mem_stats["peaks"]
+    result = {
+        "policy": policy,
+        "load_seconds": load_res.get("load_seconds"),
+        "load_breakdown": load_res.get("load_breakdown"),
+        "inference_seconds": synth_res.get("elapsed_seconds"),
+        "total_wall_seconds": round(time.perf_counter() - t0, 2),
+        "peak_torch_allocated_mb": synth_res.get("peak_vram_mb"),
+        "torch_reserved_end_mb": synth_res.get("vram_reserved_mb"),
+        "stage_peak_vram_mb": synth_res.get("stage_peak_vram_mb"),
+        "peak_nvidia_smi_used_mb": synth_res.get("peak_nvidia_smi_used_mb"),
+        "pre_snapshot": pre_snap,
+        "system_peaks": peaks,
+        "post_shutdown_snapshot": post_snap,
+        "delta_commit_peak_mb": round(peaks["peak_commit_used_mb"] - pre_snap["commit_used_mb"], 1),
+        "delta_gpu_post_shutdown_mb": round(post_snap["gpu_dedicated_used_mb"] - pre_snap["gpu_dedicated_used_mb"], 1),
+        "delta_commit_post_shutdown_mb": round(post_snap["commit_used_mb"] - pre_snap["commit_used_mb"], 1),
         "quality_parity": {
             "mean_ssim": mean_ssim,
             "mean_psnr_db": mean_psnr,
@@ -161,9 +170,55 @@ def main() -> int:
             "parity_strip": str(strip_path),
         },
     }
-    out_json = OUT_DIR / "opt_benchmark_report.json"
+    print(
+        f"[Stage7Bench:{policy}] DONE infer={result['inference_seconds']}s "
+        f"torch_peak={result['peak_torch_allocated_mb']} MiB "
+        f"stages={result['stage_peak_vram_mb']} "
+        f"pdh_ded={peaks['peak_pdh_dedicated_mb']} pdh_shared={peaks['peak_pdh_shared_mb']} "
+        f"commit_peak={peaks['peak_commit_used_mb']}/{peaks['commit_limit_mb']} MiB "
+        f"rss_peak={peaks['peak_process_rss_mb']} MiB "
+        f"post_gpu_delta={result['delta_gpu_post_shutdown_mb']} MiB "
+        f"SSIM={mean_ssim} PSNR={mean_psnr}dB",
+        flush=True,
+    )
+    return result
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--policy", choices=["keep_per_view_vae", "release_before_vae", "both"], default="both")
+    args = ap.parse_args()
+
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    base_meta = json.loads((BASELINE_DIR / "mvadapter_meta.json").read_text(encoding="utf-8"))
+    cams = json.loads((COND_DIR / "cameras.json").read_text(encoding="utf-8"))["cameras"]
+    primary_ref = str(sorted((DRAKE_PROJ / "references/originals").glob("*_Drake_Front.png"))[0])
+
+    policies = ["keep_per_view_vae", "release_before_vae"] if args.policy == "both" else [args.policy]
+    results = {}
+    for pol in policies:
+        results[pol] = run_one_policy(pol, base_meta, cams, primary_ref)
+
+    report = {
+        "r2a_baseline": {
+            "load_seconds": base_meta["load_seconds"],
+            "inference_seconds": base_meta["inference_seconds"],
+            "peak_vram_mb": base_meta["peak_vram_mb"],
+        },
+        "r2b_prior_opt": {
+            "load_seconds": 62.491,
+            "inference_seconds": 249.048,
+            "peak_torch_allocated_mb": 13663.5,
+            "stage6_denoise_mb": 7616.1,
+            "stage7_vae_decode_mb": 13663.5,
+            "peak_nvidia_smi_used_mb": 15986.0,
+            "mean_ssim": 0.9998,
+        },
+        "r3a_stage7_results": results,
+    }
+    out_json = OUT_ROOT / "stage7_benchmark_report.json"
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"[OptBench] DONE mean_ssim={mean_ssim} mean_psnr={mean_psnr}dB mean_mae={mean_mae} report={out_json}", flush=True)
+    print(f"[Stage7Bench] SAVED {out_json}", flush=True)
     return 0
 
 

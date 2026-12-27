@@ -354,6 +354,8 @@ class AIWorkerState:
         seed = int(params.get("seed", 42))
         single_mode = bool(params.get("single_mode", False))
         supports_cfg = bool(params.get("supports_guidance_scale", True))
+        req_border_ratio = float(params.get("border_ratio", 0.15))
+        use_flashvdm = bool(params.get("use_flashvdm_decoder", False))
 
         pil_images: dict[str, Image.Image] = {}
         for view_key, img_path in image_paths.items():
@@ -371,7 +373,34 @@ class AIWorkerState:
         self.cancel_event.clear()
         self.busy = True
         t_diff_done: list[float] = []
+        img_proc = getattr(self.pipeline, "image_processor", None)
+        orig_border_ratio = getattr(img_proc, "border_ratio", None) if img_proc is not None else None
+        volume_decoder_used = "vanilla"
+        flashvdm_error = ""
+        vae = getattr(self.pipeline, "vae", None)
         try:
+            # Forward tighter/looser framing directly to MVImageProcessorV2 so DINOv2-Giant sees the requested border ratio
+            if img_proc is not None and hasattr(img_proc, "border_ratio"):
+                img_proc.border_ratio = max(0.02, min(0.35, req_border_ratio))
+
+            # Optional local FlashVDM volume decoder (ZERO downloads; safe fallback to VanillaVolumeDecoder)
+            if use_flashvdm and vae is not None and hasattr(vae, "enable_flashvdm_decoder"):
+                try:
+                    vae.enable_flashvdm_decoder(
+                        enabled=True,
+                        adaptive_kv_selection=True,
+                        topk_mode="mean",
+                        mc_algo="mc",
+                    )
+                    volume_decoder_used = "flashvdm"
+                except Exception as exc:
+                    flashvdm_error = f"{type(exc).__name__}: {exc}"
+                    volume_decoder_used = "vanilla"
+                    try:
+                        vae.enable_flashvdm_decoder(enabled=False)
+                    except Exception:
+                        pass
+
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
@@ -384,7 +413,7 @@ class AIWorkerState:
                     "step": 0,
                     "total_steps": steps,
                     "indeterminate": False,
-                    "message": f"Running diffusion sampling ({steps} steps, views={list(input_arg.keys())})…",
+                    "message": f"Running diffusion sampling ({steps} steps, views={list(input_arg.keys())}, octree={octree_res}, border={req_border_ratio:.2f}, dec={volume_decoder_used})…",
                     **self._cuda_stats(),
                 }
             )
@@ -404,7 +433,7 @@ class AIWorkerState:
                             "step": steps,
                             "total_steps": steps,
                             "indeterminate": True,
-                            "message": f"Extracting mesh surface (marching cubes, octree={octree_res})…",
+                            "message": f"Extracting mesh surface (marching cubes, octree={octree_res}, dec={volume_decoder_used})…",
                             **self._cuda_stats(),
                         }
                     )
@@ -465,9 +494,26 @@ class AIWorkerState:
                 "vertex_count": int(len(mesh.vertices)),
                 "triangle_count": int(len(mesh.faces)),
                 "views_used": list(input_arg.keys()),
+                "octree_resolution": octree_res,
+                "border_ratio": req_border_ratio,
+                "volume_decoder_used": volume_decoder_used,
+                "flashvdm_error": flashvdm_error,
                 **cuda_stats,
             }
         finally:
+            if img_proc is not None and orig_border_ratio is not None:
+                img_proc.border_ratio = orig_border_ratio
+            if volume_decoder_used == "flashvdm" and vae is not None and hasattr(vae, "enable_flashvdm_decoder"):
+                try:
+                    vae.enable_flashvdm_decoder(enabled=False)
+                except Exception:
+                    pass
+            gc.collect()
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
             self.cancel_event.clear()
             self.busy = False
 

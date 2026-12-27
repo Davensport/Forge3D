@@ -607,6 +607,9 @@ class TextureWorkerState:
         gen = torch.Generator(device="cuda").manual_seed(seed)
         self.busy = True
         use_split_cfg = bool(params.get("split_cfg", True))
+        stage7_unet_policy = str(params.get("stage7_unet_policy") or "keep_per_view_vae").strip().lower()
+        if stage7_unet_policy not in ("keep_per_view_vae", "release_before_vae", "offload_cpu_before_vae"):
+            raise ValueError(f"Unsupported stage7_unet_policy: {stage7_unet_policy!r}")
         # Real nvidia-smi peak dedicated VRAM sampler (catches non-PyTorch allocations & WDDM spill)
         import subprocess
         peak_smi_mb = [0.0]
@@ -648,6 +651,7 @@ class TextureWorkerState:
                     guidance=guidance,
                     ref_scale=ref_scale,
                     gen=gen,
+                    stage7_unet_policy=stage7_unet_policy,
                 )
             else:
                 stage_peaks = {}
@@ -693,6 +697,7 @@ class TextureWorkerState:
                 "reference_conditioning_scale": ref_scale,
                 "seed": seed,
                 "split_cfg": use_split_cfg,
+                "stage7_unet_policy": stage7_unet_policy,
                 "cpu_offload": self.cpu_offload,
                 "peak_nvidia_smi_used_mb": round(peak_smi_mb[0], 1),
                 "stage_peak_vram_mb": stage_peaks,
@@ -718,7 +723,8 @@ class TextureWorkerState:
         guidance: float,
         ref_scale: float,
         gen: Any,
-    ) -> list[Image.Image]:
+        stage7_unet_policy: str = "keep_per_view_vae",
+    ) -> tuple[list[Image.Image], dict[str, float]]:
         """Mathematically equivalent MV-Adapter inference with staged residency + split-CFG.
 
         Eliminates WDDM shared-memory paging on 16 GB GPUs by:
@@ -886,15 +892,37 @@ class TextureWorkerState:
             # Release denoising buffers before VAE decode
             _snap_peak("stage6_denoise")
             del ref_hidden_states, cond_kwargs, uncond_kwargs, adapter_state
+            if stage7_unet_policy == "release_before_vae":
+                # Frees ~6.5 GiB VRAM with ZERO host RAM / Windows commit increase (one-shot run)
+                pipe.unet = None
+                self.loaded_config_key = ""
+                gc.collect()
+            elif stage7_unet_policy == "offload_cpu_before_vae":
+                if getattr(pipe, "unet", None) is not None:
+                    pipe.unet.to("cpu")
+                gc.collect()
             torch.cuda.empty_cache()
 
-            # Stage 7: Decode latents with VAE (fp16-fix safe, sliced + tiled) -> offload VAE back to CPU
+            # Stage 7: Decode latents 1 view at a time (avoids AutoencoderKL._decode bypassing
+            # slicing when use_tiling=True at 768x768!) -> offload VAE back to CPU.
             pipe.vae.to(device=device, dtype=dtype)
+            prev_tiling = bool(getattr(pipe.vae, "use_tiling", False))
+            if hasattr(pipe.vae, "disable_tiling"):
+                pipe.vae.disable_tiling()
             try:
                 latents_dec = latents / pipe.vae.config.scaling_factor
-                imgs_t = pipe.vae.decode(latents_dec, return_dict=False)[0]
+                decoded_cpu: list[Any] = []
+                for vi in range(int(latents_dec.shape[0])):
+                    dec_i = pipe.vae.decode(latents_dec[vi : vi + 1], return_dict=False)[0]
+                    decoded_cpu.append(dec_i.detach().to("cpu"))
+                    del dec_i
+                imgs_t = torch.cat(decoded_cpu, dim=0)
+                del decoded_cpu
                 out_imgs = pipe.image_processor.postprocess(imgs_t, output_type="pil")
+                del imgs_t
             finally:
+                if prev_tiling and hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
                 pipe.vae.to("cpu")
                 torch.cuda.empty_cache()
             _snap_peak("stage7_vae_decode")
