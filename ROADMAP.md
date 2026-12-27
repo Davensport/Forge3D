@@ -33,35 +33,33 @@
 - [x] **4A.1 — Geometry Integrity, Export Fidelity & Repair Quality Hardening**: Fixed GLB normal-attribute fabrication (`export_normals=has_vertex_normals_attr`, `merge_vertices=True`) & degenerate hole-punching (manifold-safe edge collapse); verified exact byte-identical `RT1=RT2=RT3` (`8,896,328 B`) & repaired re-export (`8,894,276 B`, `deg=0, bd=0, nm=0`) on `Treasure Chest Test` disposable copy; separated 13 render-vs-geometric topology metrics; added `residuals.py`, `clean_boolean_residual_fragments` (`T2`), bounded tight/conservative cutters, explicit `RepairOutcome` (`fully_repaired` / `improved_but_incomplete` / `rejected` / `rolled_back` / `requires_human_review` / `unchanged`), frozen-camera multi-view + wireframe close-up panels, standalone base64-embedded HTML report (`4.83 MB`), 3 fresh generalization fixtures, 6 actual post-edit rollback validations (all targeted checks PASS), **`88 passed, 1 skipped` + `3/3` real-GPU**, desktop **`max_stall_ms=224.9 ms`, `0` GL errors**
 - [x] **4B — Protected Deformation Masks & Silhouette Envelope Correction**: Persistent quantized geodesic vertex groups (`Forge3D_Target_*`, `Forge3D_Lock_*`) with zero air-gap leakage, 5 headless `bmesh` deformation modes + `blend_seam_and_cleanup_residual`, DT-gradient multi-view silhouette correction solver with conflict/radial detection, bounded 3-candidate + baseline search, index-safe pre/post deformation gates, **9/11** dev `fully_repaired`, **4/4** controls, **7/7** unsafe rollbacks, **2/3** residual seam cases upgraded to `fully_repaired` (`t3_duplicated_rear_exhaust` `0.991`, `duplicated_asymmetry` `0.993`), **2/4** fresh holdouts `fully_repaired` (reported separately), real-world audit + dense 771k-vert Drake mask benchmark (`17.03s`, all 4 source SHA-256 intact), standalone HTML report (`4.17 MB`), **`98 passed, 1 skipped` + `3/3` real-GPU**, desktop **`max_stall_ms=228.8 ms`, `0` GL errors**
 - [x] **4C.1 — Surface Quality, Evaluation Integrity, Performance Optimization & Real-World Readiness**: Canonical `Red=Missing, Blue=Excess` semantics unified across overlays/proofs/cards + inverse-registered clay ROIs + unclipped structured proposal footers + Clay Normal-Grad diagnostic tile; independent per-defect `DefectCompletionRecord` tracking + vectorized `O(F log F)` surface-quality/crater/cavity evaluation separating `reference_fidelity_ok` from `surface_quality_ok` (`h4c_multi_defect_twin_bulge_dent` honestly reclassified from 4C's false `fully_repaired` → `improved_but_incomplete`, `1/2` unresolved); manifold-safe `adaptive_subdivide`, Hermite root taper, inverse-edge-length tangential Taubin smoothing, progressive dent bowl recovery, and opposite-view slice consistency; `StageProfiler` + persistent `render_bridge` + early rejection + shared checkpoints (**`228.92s → 121.12s`, `1.89×` profiler; `3,364s → 1,592s`, `2.11×` full suite**); `4/4` fresh unseen 4C.1 holdouts reported separately; disposable-copy `T0` hygiene **PASS** on `Treasure Chest Test` (`deg 52→0, bd 0→0`) & `Drake Creature Test` (`deg 1,022→5, bd 0→0`) with all 4 sources intact; **`115 passed, 1 skipped` + `3/3` real-GPU**, desktop **`max_stall_ms=227.2 ms`, `0` GL errors**, `0` orphans; standalone HTML (`19.40 MB`)
-- [x] **4D — Live Blender Sync, Approval Workspace UI & Budget Governance**: `Refine Studio` UI (`RefineWorkspacePanel`, `Approval`/`Protected`/`SyncConflict` dialogs, `Refine History` timeline, `F11` expanded viewport), OpenGL 3.3 Core `normals`/`curvature`/draggable `wipe` compare & 3D `Target`/`Protected`/`Defect` overlays (with Z-up↔Y-up AABB conversion), 4 approval modes (`suggest_only` default, `approve_each`, `supervised_auto_safe`, `bounded_auto_verified`), non-destructive `dry_run_no_commit` previews, stale approval invalidation, non-bypassable `can_accept` gates, persistent branching SQLite `refinement_timeline`/`refinement_rejections`, paired contour-shift detection (`contour_deviation` → `T2 deform_localized_region`, never blind trim), live Blender `Forge3D_Refined` sync w/ manual-edit conflict block/pull & disconnect recovery, `ManagedRenderWorker` RSS/job/idle boundary recycling, permanent 4-tier testing workflow, **`7/7` Tier 1 (`1.81s`), `2/2` Tier 2, `13/13` Tier 3 real-GPU acceptance (`PASS`, `166.61s`, `gl_errors=0`, `orphans=0`, `originals_sha256_intact=True`), `124 passed, 1 skipped` full offscreen pytest, `3/3` real-GPU desktop (`7.78s`)**, standalone embedded HTML (`4.53 MB`, 14 real screenshots)
+- [x] **4D — Live Blender Sync, Approval Workspace UI & Budget Governance**: `Refine Studio` UI (`RefineWorkspacePanel`, `Approval`/`Protected`/`SyncConflict` dialogs, `Refine History` timeline, `F11` expanded viewport), OpenGL 3.3 Core `normals`/`curvature`/draggable `wipe` compare & 3D `Target`/`Protected`/`Defect` overlays (with Z-up↔Y-up AABB conversion), 4 approval modes (`suggest_only` default, `approve_each`, `supervised_auto_safe`, `bounded_auto_verified`), non-destructive `dry_run_no_commit` previews, stale approval invalidation, non-bypassable `can_accept` gates, persistent branching SQLite `refinement_timeline`/`refinement_rejections`, paired contour-shift detection (`contour_deviation` → `T2 deform_localized_region`, never blind trim), live Blender `Forge3D_Refined` sync w/ manual-edit conflict block/pull & disconnect recovery, `ManagedRenderWorker` RSS/job/idle boundary recycling, permanent 4-tier testing workflow, **`7/7` Tier 1 (`1.81s`), `2/2` Tier 2, `13/13` Tier 3 real-GPU acceptance (`PASS`, `166.61s`, `gl_errors=0`, `orphans=0`, `originals_sha256_intact=True`), `124 passed, 1 skipped` full offscreen pytest, `3/3` real-GPU desktop (`7.78s`)**, standalone embedded HTML (`4.53 MB`, 14 real screenshots). Targeted post-4D Drake `T2` paired contour-shift fix committed locally (`2015bba`, `18/18` mandatory gates PASS on disposable Drake copy).
 
-## Phase 4.5 — Regional Reconstruction and Component Integration
-- Independent high-resolution generation of localized regions (heads, hands, boots, equipment, mechanical parts) using dedicated regional references
-- Depth-aware seam extraction, non-destructive alignment, boolean/voxel stitching, and transition blending back onto the primary asset
-- Before/after regional inspection comparison and regression rollback per component
+## Phase 4.5 — Universal Modular Asset System & Regional Reconstruction *(Proposed — Pending Approval — See [PHASE4_5_ARCHITECTURE.md](PHASE4_5_ARCHITECTURE.md))*
+- [ ] **4.5A — Universal Component Architecture, Region Selection & Regional Generation** *(Proposed, merges former 4.5A + 4.5B)*: Asset-agnostic Pydantic component/socket/assembly schemas (zero character-hardcoding), extended `AssetCategory`, SQLite `components`/`component_sockets`/`assemblies`/`component_history` tables, oriented cut-plane / box / geodesic / component extraction, auto-cropped + dedicated component refs, standalone `Hunyuan3D-2mv` high-res regional generation (`Drake Head`, `Treasure Chest Lock` candidates) with T0/T1 hygiene
+- [ ] **4.5B — Component Fitting, Socket Assembly & Seam Integration** *(Proposed)*: Mode 1 Rigid/Detachable Socket Assembly (`Treasure Chest` Lock swap & hinged Lid split) + Mode 2 Localized Collar-Band Seam Merge with geodesic `Forge3D_Lock_*` protection (`Scout Head → Scout Human` `~59×` density bridge, `Drake Head → Drake Body` tilted-neck merge), collision checks, `Forge3D_Assembly` live Blender sync, transactional rollback, and Godot-friendly modular GLB hierarchy export
 
-## Phase 5 — Materials, UV Mapping & Texturing
-- Automated UV unwrapping & packing
-- Split-stage local texture generation (Hunyuan3D-Paint / SDXL-based PBR) within 16 GB VRAM
-- Normal, AO, curvature, roughness & metallic baking
-- Principled BSDF material library
+## Phase 5 — Materials, UV Mapping & Texturing *(Proposed — Pending Approval — See [PHASE4_5_ARCHITECTURE.md](PHASE4_5_ARCHITECTURE.md))*
+- [ ] **5A — Early Texturing, High-to-Low Baking & Material Preview** *(Proposed — runs right after 4.5B)*: Mandatory pre-texture proxy decimation (`1.54M → 40k–80k` tris), `xatlas` (MIT) / Blender 5.2 Smart UV unwrap, Blender 5.2 High-to-Low `2K/4K` Normal/AO/Curvature baking, zero-download Multi-View Reference Projection + OpenCV seam inpaint + zone PBR roughness/metallic, OpenGL 3.3 Core PBR viewport shader, optional Apache-2.0 `MV-Adapter` fill for occluded undersides (**earliest textured Drake Creature & Treasure Chest**)
+- [ ] **4.5C — Modular Component Libraries, Variants, Geometry Nodes & Assisted Segmentation** *(Proposed — scheduled after 5A)*: Shared `H:\Forge3D\ComponentLibrary\` with `compatibility_tags`, thumbnails, and variant swapping; procedural Blender 5.2 Geometry Nodes parametric components (walls, windows, doors, hardware); optional `SAMPart3D` / `Open3D` behind explicit user approval
+- [ ] **5B — Complete Local PBR Texturing Pipeline** *(Proposed)*: Full AI PBR decomposition/synthesis (e.g., `StableMaterials` or optional `Hunyuan3D-Paint-2.1` after Windows CUDA/MMGP validation), cross-component palette harmonization, seam healing, packed `ORM` Godot output, and 4K Principled BSDF material library
 
-## Phase 6 — Specialized Character Engine
-- Licensed, animation-ready anatomical base meshes
-- Body proportion & facial landmark fitting
-- Separate eyes, teeth, fingers, clothing layers, hair cards
+## Phase 6 — Specialized Character & Creature Systems *(Proposed — Pending Approval)*
+- [ ] Licensed, animation-ready anatomical base meshes
+- [ ] Body proportion & facial landmark fitting
+- [ ] Separate eyes, teeth, fingers, clothing layers, hair cards
 
-## Phase 7 — Retopology, Rigging & Deformation Testing
-- Target game-budget retopology & LOD generation
-- Skeleton generation, skinning, weight painting
-- Pose/animation deformation stress checks
+## Phase 7 — Retopology, Rigging & Deformation Testing *(Proposed — Pending Approval)*
+- [ ] Target game-budget retopology & LOD generation
+- [ ] Skeleton generation, skinning, weight painting (leveraging `rig_bone_hint` sockets from Phase 4.5)
+- [ ] Pose/animation deformation stress checks
 
-## Phase 8 — Extended Autonomous Processing & Optimization
-- Overnight (4–12h) and Precision (12–24h) multi-candidate refinement orchestration
-- Intelligent checkpoint pruning & disk usage management
-- Thermal/VRAM watchdog and automatic recovery
+## Phase 8 — Extended Autonomous Processing & Optimization *(Proposed — Pending Approval)*
+- [ ] Overnight (4–12h) and Precision (12–24h) multi-candidate refinement orchestration
+- [ ] Intelligent checkpoint pruning & disk usage management
+- [ ] Thermal/VRAM watchdog and automatic recovery
 
-## Phase 9 — Godot Export, Validation & Windows Packaging
-- Dedicated Godot 4.x export preset (orientation, transforms, PBR, skeletons, animations, collisions, LODs)
-- Automated export validation suite
-- Packaged Windows distribution & installer
+## Phase 9 — Godot Export, Validation & Windows Packaging *(Proposed — Pending Approval)*
+- [ ] Dedicated Godot 4.x export preset (orientation, transforms, PBR, skeletons, animations, collisions, LODs)
+- [ ] Automated export validation suite
+- [ ] Packaged Windows distribution & installer

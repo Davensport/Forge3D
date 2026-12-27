@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 4 Complete — Milestones 4A, 4A.1, 4B, 4C, 4C.1 & 4D Complete & Verified ([PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md))  
+**Current Phase**: Phase 4 Complete & Verified (Milestones 4A–4D + targeted Drake `T2` fix `2015bba`) — **Phase 4.5 Architectural Plan Drafted & Awaiting Approval** ([PHASE4_5_ARCHITECTURE.md](PHASE4_5_ARCHITECTURE.md))  
 **Last Updated**: 2026-12-26  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
@@ -189,7 +189,12 @@
   - **Tier 4 Offscreen Pytest**: **`124 passed, 1 skipped in 155.91s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
   - **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.78s`**, `0` orphan processes.
 - [x] **Remaining Limitations (Honest Assessment)**: GLB round-trip bakes modifiers and drops custom non-Principled shader nodes; `Re-run` button is slightly tight at default `1480px` width 3-pane splitter (drag splitter wider to expand); `t3_missing_arch_opening` tight boolean cutter still triggers the non-bypassable sliver gate; `max_stall_ms=995.2 ms` occurred during validation harness screenshot capture; real-world `T2` deformation on Drake's tail awaits explicit interactive artist approval; `Scout Human` & `Scout Head` remain Phase 4.5 / Phase 6 scope.
+- [x] **Targeted Post-4D Real-World Drake `T2` Bugfix (`2015bba`)**: Resolved `early_reject:no_vertices_moved` and UI selection reset on Drake Creature Test lower anatomical left tail `T2` `deform_localized_region` preview via dual-flank `contour_deviation` anchors (`silhouette_solver.py`), dense uniform-flat safety + micro-triangle guard (`deform_ops.py`), maskless plan blocking & diagnostics (`authority.py`, `session.py`), `si_ok` fix (`evaluator.py`), and proposal selection preservation (`refine_panel.py`, `main_window.py`). Verified `18/18` mandatory gates PASS on an isolated disposable Drake copy (`30/30` Tier 1, `9/9` Tier 2, `109/109` original Drake files intact).
+
+## Proposed Next Architecture (Pending Approval — NOT Implemented)
+
+- **[PHASE4_5_ARCHITECTURE.md](PHASE4_5_ARCHITECTURE.md)** *(Drafted 2026-12-26; planning & read-only feasibility only — zero code, downloads, or asset changes)*: Defines a **universal, asset-agnostic** modular component & regional reconstruction architecture (Mode 1 Rigid/Detachable Sockets + Mode 2 Localized Collar-Band Seam Merge), read-only PoC analyses (`Scout Human + Scout Head` `~59×` density bridge & `21` floaters; `Drake Creature` tilted forward neck `ctr_y=-0.518`; `Treasure Chest` front lock `-Y` pad & hinged lid), local AI/geometry technology & license review, and early texturing feasibility (**recommended sequence**: `4.5A [merged arch + region select + Hunyuan3D-2mv gen] → 4.5B [fitting + Mode 1/2 integration] → 5A [proxy + xatlas/Blender UV + 4K bake + ref projection + optional MV-Adapter] → 4.5C [libraries + Geometry Nodes] → 5B [full PBR]`).
 
 ## Next Gate
 
-**Phase 4 (Milestones 4A, 4A.1, 4B, 4C, 4C.1 & 4D) is complete and verified.** Launch Forge3D (`.\launch_forge3d.ps1` or `launch_forge3d.bat`) to interactively inspect and test the Drake Creature Test / Treasure Chest Test refinement workflow. Do **NOT** begin Phase 4.5 (Regional Reconstruction), Phase 5 (Texturing), or rigging until explicitly approved.
+**Phase 4 (Milestones 4A–4D + `2015bba`) is complete and verified. [PHASE4_5_ARCHITECTURE.md](PHASE4_5_ARCHITECTURE.md) is ready for user review.** Do **NOT** begin Milestone 4.5A implementation, download models/dependencies, run comprehensive benchmarks, or modify user projects until the user explicitly approves Decisions 1–6 in [PHASE4_5_ARCHITECTURE.md](PHASE4_5_ARCHITECTURE.md#12-decisions-requiring-user-approval).
