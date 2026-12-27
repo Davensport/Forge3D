@@ -540,6 +540,51 @@ class RenderFacialAnatomyPosesParams(BaseModel):
     clay_mode_override_rgb: list[int] | None = None
 
 
+class ReconstructExtremitiesParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    plan_dict: dict[str, Any]
+    output_blend_path: str = Field(min_length=1)
+    output_rigged_glb_path: str = Field(min_length=1)
+    base_skin_rgb: list[int] | None = None
+
+
+class RenderExtremityPosesParams(BaseModel):
+    blend_path: str = Field(min_length=1)
+    output_dir: str = Field(min_length=1)
+    shots: list[dict[str, Any]] = Field(min_length=1)
+    resolution: int = Field(default=640, ge=256, le=2048)
+
+
+class RepairOrganicSeamTransitionParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    plane_origin_bl: list[float] = Field(min_length=3, max_length=3)
+    plane_normal_bl: list[float] = Field(min_length=3, max_length=3)
+    collar_half_width_m: float = Field(default=0.085, gt=0.005, le=0.5)
+    max_lateral_radius_m: float = Field(default=0.28, gt=0.02, le=1.5)
+    smooth_iterations: int = Field(default=8, ge=1, le=30)
+    inflate_factor: float = Field(default=0.35, ge=0.0, le=1.5)
+    protected_aabbs_bl: list[Any] | None = None
+    export_normals: bool = False
+
+
+class OptimizeRegionalTopologyParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    target_triangles: int = Field(default=90000, ge=500, le=500000)
+    protection_zones: list[dict[str, Any]] | None = None
+    convert_flat_tris_to_quads: bool = True
+    reproject_surface: bool = True
+    export_normals: bool = True
+
+
+class AttachExtremitiesToCharacterBlendParams(BaseModel):
+    blend_path: str = Field(min_length=1)
+    extremity_plan_dict: dict[str, Any]
+    output_blend_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default Forge3D tool registry with Phase 1 active tools and future schemas."""
     reg = ToolRegistry()
@@ -924,6 +969,41 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Render consistent multi-angle neutral-clay, material-preview, and wireframe facial anatomy poses.",
             phase_target="R3-B",
             params_model=RenderFacialAnatomyPosesParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_extremities",
+            category=ToolCategory.GEOMETRY,
+            description="Trim fused stumps and construct separated articulated hands/feet/digits/claws with ExtremityRig and animations.",
+            phase_target="R3-C",
+            params_model=ReconstructExtremitiesParams,
+        ),
+        ToolDefinition(
+            name="render_extremity_poses",
+            category=ToolCategory.INSPECTION,
+            description="Render consistent multi-angle clay/material/wireframe poses of reconstructed extremities.",
+            phase_target="R3-C",
+            params_model=RenderExtremityPosesParams,
+        ),
+        ToolDefinition(
+            name="repair_organic_seam_transition",
+            category=ToolCategory.GEOMETRY,
+            description="Repair concave neck-to-torso or limb merge indentations via protected Taubin collar smoothing and volume lift.",
+            phase_target="R3-D",
+            params_model=RepairOrganicSeamTransitionParams,
+        ),
+        ToolDefinition(
+            name="optimize_regional_topology",
+            category=ToolCategory.GEOMETRY,
+            description="Optimize high-res working master into a balanced regional-budget proxy with flat-angle quad conversion and surface reprojection.",
+            phase_target="R3-D",
+            params_model=OptimizeRegionalTopologyParams,
+        ),
+        ToolDefinition(
+            name="attach_extremities_to_character_blend",
+            category=ToolCategory.GEOMETRY,
+            description="Attach R3-C extremities onto a facial-rigged character blend, unifying FacialRig and ExtremityRig into one CharacterRig GLB.",
+            phase_target="R3-E",
+            params_model=AttachExtremitiesToCharacterBlendParams,
         ),
     ]
     for t in active_tools:

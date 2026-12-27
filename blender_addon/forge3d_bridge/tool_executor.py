@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops, texture_ops
+from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, extremity_ops, geometry_ops, inspection_render, potion_bottle, repair_ops, texture_ops, topology_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -430,6 +430,46 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p["shots"],
         resolution=int(p.get("resolution", 768)),
         clay_mode_override_rgb=p.get("clay_mode_override_rgb"),
+    ),
+    "reconstruct_extremities": lambda p: extremity_ops.reconstruct_extremities(
+        p["input_glb_path"],
+        p["plan_dict"],
+        p["output_blend_path"],
+        p["output_rigged_glb_path"],
+        base_skin_rgb=p.get("base_skin_rgb"),
+    ),
+    "render_extremity_poses": lambda p: extremity_ops.render_extremity_poses(
+        p["blend_path"],
+        p["output_dir"],
+        p["shots"],
+        resolution=int(p.get("resolution", 640)),
+    ),
+    "repair_organic_seam_transition": lambda p: topology_ops.repair_organic_seam_transition(
+        p["input_glb_path"],
+        p["output_glb_path"],
+        plane_origin_bl=p["plane_origin_bl"],
+        plane_normal_bl=p["plane_normal_bl"],
+        collar_half_width_m=float(p.get("collar_half_width_m", 0.085)),
+        max_lateral_radius_m=float(p.get("max_lateral_radius_m", 0.28)),
+        smooth_iterations=int(p.get("smooth_iterations", 8)),
+        inflate_factor=float(p.get("inflate_factor", 0.35)),
+        protected_aabbs_bl=p.get("protected_aabbs_bl"),
+        export_normals=bool(p.get("export_normals", False)),
+    ),
+    "optimize_regional_topology": lambda p: topology_ops.optimize_regional_topology(
+        p["input_glb_path"],
+        p["output_glb_path"],
+        target_triangles=int(p.get("target_triangles", 90000)),
+        protection_zones=p.get("protection_zones"),
+        convert_flat_tris_to_quads=bool(p.get("convert_flat_tris_to_quads", True)),
+        reproject_surface=bool(p.get("reproject_surface", True)),
+        export_normals=bool(p.get("export_normals", True)),
+    ),
+    "attach_extremities_to_character_blend": lambda p: extremity_ops.attach_extremities_to_character_blend(
+        p["blend_path"],
+        p["extremity_plan_dict"],
+        p["output_blend_path"],
+        p["output_glb_path"],
     ),
     "shutdown": _handle_shutdown,
 }
