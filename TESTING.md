@@ -467,3 +467,18 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 
 - **Four-Horn Root-Cause Fix**: `c2_fit_preview.glb` nodes `['Candidate_Fitted', 'Host_Base', 'Original_Ghost']` (`3` nodes) → `['Candidate_Fitted', 'Host_Base']` (`2` nodes).
 - **Standalone Data-Driven Report**: `milestone45b1_proof/milestone45b1_report.html` (`8.28 MB`).
+
+## 14. Milestone 4.5B.2 Attachment Boundary Preparation & Organic Transition Verification (2026-12-26)
+
+- **Tier 1 + Tier 2 (`tests/test_phase45b2_boundary_prep.py` + 4.5B/4.5B.1 suites)**: **`2 passed in 3.66s`** (`19/19` combined incl. prior suites — `CandidatePrepSpec.auto_detect_pedestal_clip` backwards compat, Blender 5.2 `subdivide_edges` handle-invalidation regression, flared pedestal auto-clip + `20°` oblique seam, elliptical `1.45:1` steep narrow-to-wide monotonic Hermite test).
+- **Tier 4 Offscreen Full Regression Suite**: **`154 passed, 1 skipped in 157.36s`**.
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.37s`**.
+- **Tier 3 Disposable-Copy Before/After Validation (`scripts/run_phase45b2_validation.py`, `all_originals_sha256_intact=True` across `215` watched files, `orphaned_processes=[]`, zero AI/Chest regeneration)**:
+
+| Asset | 4.5B.1 → 4.5B.2 Status | Chin Remnants | Cand Cond `[col, split]` | Slivers (`AR > 16`) | Max AR | Internal Dihedral | Protected / Outside Disp |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Scout Human** (`s=0.156, dz=0.015`) | `FAILED (12p/0w/1f/0u)` → **`PASSED (13p/0w/0f/0u)`** | `109 → 0` | `[0, 0]` → **`[916, 0]`** | `0.9%` → **`0.0%`** (`0/2,503`) | `196.75` → **`2.65`** | `69.7°` → **`45.4°`** (junc `44.5°`) | `0.000000 / 0.000000` |
+| **Drake C2** (`s108`, same fit) | `PASSED_WITH_WARNINGS (12p/1w/0f/0u)` → **`PASSED (13p/0w/0f/0u)`** | N/A | `[1030, 0]` → **`[1219, 0]`** | **`0.0%`** (`0/12,988`) | `8.84` → **`4.32`** | `113.5°` → **`35.5°`** (junc `89.4°`) | `0.000000 / 0.000000` |
+
+- **Real-GPU UI Badge Proof**: `gl_ready=True, last_gl_error=0, accept_enabled=True`, `'Safety Gate: PASSED (13: 13 pass · 0 warn · 0 fail · 0 unv)'` over live `334,401v / 668,818t` Scout master.
+- **Standalone Data-Driven Report**: `milestone45b2_proof/milestone45b2_report.html` (`7.47 MB`, base64-embedded cross-sections, 3-part visual separation, 6-angle Scout close-ups, 4.5B.1 vs 4.5B.2 comparisons, Drake C2 regression, and real-GPU UI screenshot).

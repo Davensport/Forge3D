@@ -241,6 +241,188 @@ def _delete_non_primary_micro_specks(
     return removed_islands, len(to_del_faces)
 
 
+def _analyze_axial_profile_bm(
+    bm: bmesh.types.BMesh,
+    axis_dir: Vector | None = None,
+    num_slices: int = 28,
+) -> dict[str, Any]:
+    """Universal cross-section profile analyzer along axis_dir (works for any organic shape).
+
+    Measures per-slice spans, median equivalent radius (robust to micro-specks), aspect ratio,
+    centroid, and axial radial gradient dR/dz. Detects flared pedestals or flat base end-caps
+    in the bottom 25% without assuming circularity (limbs, heads, tails, wings, branches).
+    """
+    ax = (axis_dir.normalized() if (axis_dir is not None and axis_dir.length > 1e-6) else Vector((0.0, 0.0, 1.0)))
+    ref = Vector((1.0, 0.0, 0.0)) if abs(ax.x) < 0.85 else Vector((0.0, 1.0, 0.0))
+    u = ax.cross(ref).normalized()
+    v_ax = ax.cross(u).normalized()
+
+    pts = [v.co for v in bm.verts if v.is_valid]
+    if len(pts) < 16:
+        return {
+            "detected_pedestal": False,
+            "recommended_clip_z": None,
+            "slice_count": 0,
+            "slices": [],
+            "axis_dir": [round(float(c), 5) for c in ax],
+        }
+
+    s_vals = [p.dot(ax) for p in pts]
+    s_min, s_max = min(s_vals), max(s_vals)
+    span = max(1e-6, s_max - s_min)
+    n_sl = max(8, min(64, int(num_slices)))
+    bins: list[list[Vector]] = [[] for _ in range(n_sl)]
+    for p, sv in zip(pts, s_vals):
+        bi = int((sv - s_min) / span * (n_sl - 1))
+        bi = max(0, min(n_sl - 1, bi))
+        bins[bi].append(p)
+
+    slices: list[dict[str, Any]] = []
+    for bi, bpts in enumerate(bins):
+        z_lo = s_min + span * (bi / n_sl)
+        z_hi = s_min + span * ((bi + 1) / n_sl)
+        z_mid = 0.5 * (z_lo + z_hi)
+        if len(bpts) < 3:
+            slices.append({
+                "index": bi, "z_min": round(z_lo, 5), "z_max": round(z_hi, 5),
+                "z_mid": round(z_mid, 5), "z_pct": round((bi + 0.5) / n_sl * 100.0, 1),
+                "count": len(bpts), "x_span": 0.0, "y_span": 0.0,
+                "r_med": 0.0, "aspect_ratio": 1.0, "cx": 0.0, "cy": 0.0, "dR_dz": 0.0,
+            })
+            continue
+        us = [p.dot(u) for p in bpts]
+        vs = [p.dot(v_ax) for p in bpts]
+        cx = float(statistics.median(us))
+        cy = float(statistics.median(vs))
+        rads = [math.hypot(px - cx, py - cy) for px, py in zip(us, vs)]
+        r_med = float(statistics.median(rads))
+        x_sp = max(us) - min(us)
+        y_sp = max(vs) - min(vs)
+        mn_sp = max(1e-6, min(x_sp, y_sp))
+        ar = max(x_sp, y_sp) / mn_sp
+        slices.append({
+            "index": bi, "z_min": round(z_lo, 5), "z_max": round(z_hi, 5),
+            "z_mid": round(z_mid, 5), "z_pct": round((bi + 0.5) / n_sl * 100.0, 1),
+            "count": len(bpts), "x_span": round(x_sp, 5), "y_span": round(y_sp, 5),
+            "r_med": round(r_med, 5), "aspect_ratio": round(ar, 3),
+            "cx": round(cx, 5), "cy": round(cy, 5), "dR_dz": 0.0,
+        })
+
+    # Compute finite-difference axial radial gradient dR/dz
+    for i in range(n_sl):
+        if slices[i]["count"] < 3:
+            continue
+        i0 = max(0, i - 1)
+        i1 = min(n_sl - 1, i + 1)
+        dz = slices[i1]["z_mid"] - slices[i0]["z_mid"]
+        if dz > 1e-6 and slices[i0]["count"] >= 3 and slices[i1]["count"] >= 3:
+            slices[i]["dR_dz"] = round((slices[i1]["r_med"] - slices[i0]["r_med"]) / dz, 4)
+
+    non_empty_counts = [s["count"] for s in slices if s["count"] >= 3]
+    med_cnt = float(statistics.median(non_empty_counts)) if non_empty_counts else 1.0
+    bottom = [s for s in slices if s["z_pct"] <= 25.0 and s["count"] >= 3]
+    neck_band = [s for s in slices if 10.0 <= s["z_pct"] <= 48.0 and s["count"] >= 3]
+
+    detected_pedestal = False
+    recommended_clip_z: float | None = None
+    if bottom and neck_band:
+        min_neck = min(neck_band, key=lambda s: s["r_med"])
+        min_r = max(1e-6, min_neck["r_med"])
+        bot_r_max = max(s["r_med"] for s in bottom if s["z_mid"] <= min_neck["z_mid"]) if any(s["z_mid"] <= min_neck["z_mid"] for s in bottom) else 0.0
+        bot_cnt_max = max(s["count"] for s in bottom[:max(1, len(bottom) // 2)])
+        is_flare = bot_r_max > min_r * 1.15
+        is_flat_cap = bot_cnt_max > med_cnt * 2.5
+        if is_flare or is_flat_cap:
+            detected_pedestal = True
+            # Place recommended clip cleanly above the end-cap/flare zone in the stable neck band
+            flare_end_idx = 0
+            for s in bottom:
+                if s["r_med"] > min_r * 1.12 or s["count"] > med_cnt * 2.2:
+                    flare_end_idx = max(flare_end_idx, s["index"])
+            pick_idx = min(n_sl - 1, max(flare_end_idx + 1, min_neck["index"]))
+            # Ensure we stay clear above the very bottom flat cap (at least ~7% up the mesh)
+            min_safe_z = s_min + span * 0.07
+            recommended_clip_z = round(max(min_safe_z, float(slices[pick_idx]["z_mid"])), 5)
+
+    return {
+        "detected_pedestal": detected_pedestal,
+        "recommended_clip_z": recommended_clip_z,
+        "slice_count": len(slices),
+        "median_slice_count": round(med_cnt, 1),
+        "axis_dir": [round(float(c), 5) for c in ax],
+        "s_min": round(float(s_min), 5),
+        "s_max": round(float(s_max), 5),
+        "slices": slices,
+    }
+
+
+def _find_live_loop_nearest(bm: bmesh.types.BMesh, centroid_hint: Vector) -> list[bmesh.types.BMVert]:
+    """Re-extract open boundary loops from live BMesh and return the one nearest centroid_hint."""
+    all_loops = _extract_ordered_boundary_loops(bm, Matrix.Identity(4))
+    if not all_loops:
+        return []
+    cand_loops = [lp for lp in all_loops if len(lp) >= 8]
+    if not cand_loops:
+        cand_loops = all_loops
+    return min(cand_loops, key=lambda lp: (_loop_centroid(lp) - centroid_hint).length_squared)
+
+
+def _analyze_boundary_compatibility(
+    coords_a: list[Vector],
+    coords_b: list[Vector],
+    c_a: Vector,
+    c_b: Vector,
+    n_hint: Vector,
+) -> dict[str, Any]:
+    """Compute host vs candidate boundary compatibility metrics in the plane perpendicular to n_hint."""
+    ax = n_hint.normalized() if n_hint.length > 1e-6 else Vector((0.0, 0.0, 1.0))
+    ref = Vector((1.0, 0.0, 0.0)) if abs(ax.x) < 0.85 else Vector((0.0, 1.0, 0.0))
+    u = ax.cross(ref).normalized()
+    v_ax = ax.cross(u).normalized()
+
+    def _stats(coords: list[Vector], ctr: Vector) -> tuple[float, float, float]:
+        if not coords:
+            return 0.0, 0.0, 1.0
+        us = [(p - ctr).dot(u) for p in coords]
+        vs = [(p - ctr).dot(v_ax) for p in coords]
+        rads = [math.hypot(px, py) for px, py in zip(us, vs)]
+        r_mean = float(statistics.fmean(rads))
+        r_med = float(statistics.median(rads))
+        # 2D covariance eigenvalues for rotation-invariant aspect ratio
+        n = max(1, len(us))
+        mu = sum(us) / n
+        mv = sum(vs) / n
+        cxx = sum((x - mu) ** 2 for x in us) / n
+        cyy = sum((y - mv) ** 2 for y in vs) / n
+        cxy = sum((x - mu) * (y - mv) for x, y in zip(us, vs)) / n
+        tr = cxx + cyy
+        disc = math.sqrt(max(0.0, (cxx - cyy) ** 2 + 4.0 * cxy * cxy))
+        l1 = max(1e-12, 0.5 * (tr + disc))
+        l2 = max(1e-12, 0.5 * (tr - disc))
+        return r_mean, r_med, math.sqrt(l1 / l2)
+
+    ra_mean, ra_med, ar_a = _stats(coords_a, c_a)
+    rb_mean, rb_med, ar_b = _stats(coords_b, c_b)
+    disp = c_b - c_a
+    dz = float(disp.dot(ax))
+    lat_off = (disp - ax * dz).length
+    iface_diam = max(1e-6, 2.0 * max(ra_med, rb_med))
+    rad_mismatch = max(ra_med, rb_med) / max(1e-6, min(ra_med, rb_med)) if (ra_med > 1e-6 and rb_med > 1e-6) else 1.0
+    slope = dz / max(1e-5, abs(rb_med - ra_med))
+    return {
+        "host_radius_mean": round(ra_mean, 5),
+        "host_radius_median": round(ra_med, 5),
+        "host_aspect_ratio": round(ar_a, 3),
+        "cand_radius_mean": round(rb_mean, 5),
+        "cand_radius_median": round(rb_med, 5),
+        "cand_aspect_ratio": round(ar_b, 3),
+        "radial_mismatch_ratio": round(rad_mismatch, 3),
+        "lateral_offset_frac": round(lat_off / iface_diam, 4),
+        "axial_gap": round(dz, 5),
+        "axial_to_radial_slope": round(slope, 3),
+    }
+
+
 def prepare_component_candidate(
     input_glb_path: str,
     output_glb_path: str,
@@ -263,10 +445,22 @@ def prepare_component_candidate(
     before_f = len(bm.faces)
     before_audit = _audit_connected_components_bm(bm, Matrix.Identity(4), scene_diag, max_entries=30)
 
-    # 1. Optional oriented plane clip (e.g., remove bust pedestal below neck cut)
-    if spec.get("clip_plane_origin") and spec.get("clip_plane_normal"):
-        p_co = Vector(tuple(float(x) for x in spec["clip_plane_origin"]))
-        p_no = _normalize_vec(spec["clip_plane_normal"], (0.0, 0.0, 1.0))
+    # 0. Universal axial cross-section analysis (pedestal/flare/end-cap detection)
+    clip_no_hint = _normalize_vec(spec.get("clip_plane_normal"), (0.0, 0.0, 1.0)) if spec.get("clip_plane_normal") else Vector((0.0, 0.0, 1.0))
+    profile_analysis = _analyze_axial_profile_bm(bm, axis_dir=clip_no_hint, num_slices=28)
+
+    # 1. Optional oriented plane clip (explicit OR auto-detected pedestal clip)
+    eff_clip_origin = spec.get("clip_plane_origin")
+    eff_clip_normal = spec.get("clip_plane_normal")
+    if (not eff_clip_origin) and bool(spec.get("auto_detect_pedestal_clip", False)):
+        if profile_analysis.get("detected_pedestal") and profile_analysis.get("recommended_clip_z") is not None:
+            rec_z = float(profile_analysis["recommended_clip_z"])
+            eff_clip_origin = [round(float(clip_no_hint.x * rec_z), 5), round(float(clip_no_hint.y * rec_z), 5), round(float(clip_no_hint.z * rec_z), 5)]
+            eff_clip_normal = [float(clip_no_hint.x), float(clip_no_hint.y), float(clip_no_hint.z)]
+
+    if eff_clip_origin and eff_clip_normal:
+        p_co = Vector(tuple(float(x) for x in eff_clip_origin))
+        p_no = _normalize_vec(eff_clip_normal, (0.0, 0.0, 1.0))
         _bisect_subset_faces(bm, Matrix.Identity(4), p_co, p_no, [])
         del_faces = [f for f in bm.faces if (f.calc_center_median() - p_co).dot(p_no) < 0.0]
         if del_faces and len(del_faces) < len(bm.faces):
@@ -343,6 +537,17 @@ def prepare_component_candidate(
         "before_component_count": len(before_audit),
         "after_component_count": len(after_audit),
         "after_floating_audit": after_audit,
+        "profile_analysis": {
+            "detected_pedestal": profile_analysis.get("detected_pedestal", False),
+            "recommended_clip_z": profile_analysis.get("recommended_clip_z"),
+            "slice_count": profile_analysis.get("slice_count", 0),
+            "auto_clip_applied": bool(
+                (not spec.get("clip_plane_origin"))
+                and spec.get("auto_detect_pedestal_clip", False)
+                and eff_clip_origin is not None
+            ),
+            "applied_clip_origin": [round(float(x), 5) for x in eff_clip_origin] if eff_clip_origin else None,
+        },
     }
 
 
@@ -887,24 +1092,50 @@ def _optimal_cyclic_shift(
 def _estimate_loop_tangents(
     loop_verts: list[bmesh.types.BMVert],
     advance_dir: Vector,
-    smooth_passes: int = 3,
+    smooth_passes: int = 5,
 ) -> list[Vector]:
-    """Estimate smooth outward-advancing surface tangents from interior 1-ring neighbors."""
+    """Estimate smooth outward-advancing surface tangents from 1-ring + 2-ring interior neighbors.
+
+    Combining 1-ring and 2-ring neighbors damps micro-scale noise (e.g., reptile scales, beard,
+    fabric creases) so Hermite transitions stay organic and ridge-free.
+    """
     n = len(loop_verts)
     loop_set = {v.index for v in loop_verts}
     tangents: list[Vector] = []
     for v in loop_verts:
-        acc = Vector((0.0, 0.0, 0.0))
-        cnt = 0
+        acc1 = Vector((0.0, 0.0, 0.0))
+        cnt1 = 0
+        ring1: set[bmesh.types.BMVert] = set()
         for e in v.link_edges:
             ov = e.other_vert(v)
             if ov.index not in loop_set:
+                ring1.add(ov)
                 dv = v.co - ov.co
                 ln = dv.length
                 if ln > 1e-8:
-                    acc += dv / ln
-                    cnt += 1
-        t = (acc / cnt) if cnt > 0 else advance_dir.copy()
+                    acc1 += dv / ln
+                    cnt1 += 1
+        acc2 = Vector((0.0, 0.0, 0.0))
+        cnt2 = 0
+        seen2 = {v} | ring1
+        for r1 in ring1:
+            for e2 in r1.link_edges:
+                ov2 = e2.other_vert(r1)
+                if ov2 in seen2 or ov2.index in loop_set:
+                    continue
+                seen2.add(ov2)
+                dv2 = r1.co - ov2.co
+                ln2 = dv2.length
+                if ln2 > 1e-8:
+                    acc2 += dv2 / ln2
+                    cnt2 += 1
+        t1 = (acc1 / cnt1) if cnt1 > 0 else advance_dir.copy()
+        t2 = (acc2 / cnt2) if cnt2 > 0 else t1
+        if t1.length > 1e-6:
+            t1.normalize()
+        if t2.length > 1e-6:
+            t2.normalize()
+        t = (t1 * 0.45 + t2 * 0.55) if cnt2 > 0 else t1
         if t.length < 1e-6:
             t = advance_dir.copy()
         else:
@@ -933,25 +1164,33 @@ def _estimate_loop_tangents(
 
 def _condition_boundary_edges(
     bm: bmesh.types.BMesh,
-    loop_verts: list[bmesh.types.BMVert],
+    loop_centroid_hint: Vector,
     l_target: float,
-    hard_locked_verts: set[bmesh.types.BMVert],
+    hard_boxes: list[tuple[Vector, Vector]],
 ) -> tuple[int, int]:
     """Eliminate bisect micro-edges & overly long spans strictly on one open boundary loop.
 
-    Uses live BMVert identity (never stale integer indices) across collapse/split operations.
-    Never collapses protected vertices or destroys manifold topology.
+    Blender 5.2 invariant: `bmesh.ops.subdivide_edges` invalidates ALL Python BMVert handles
+    across the entire BMesh (even on unrelated islands). Therefore this routine accepts a
+    centroid hint + coordinate `hard_boxes` and re-acquires the live boundary loop via
+    `_find_live_loop_nearest` after any triangulate or subdivide_edges call.
     """
     collapsed = 0
     split = 0
     min_len = l_target * 0.45
     max_len = l_target * 1.90
-    loop_vset: set[bmesh.types.BMVert] = {v for v in loop_verts if v.is_valid}
+
+    def _is_locked(v: bmesh.types.BMVert) -> bool:
+        return bool(hard_boxes and _point_in_any_box(v.co, hard_boxes))
+
+    loop_vset: set[bmesh.types.BMVert] = set(_find_live_loop_nearest(bm, loop_centroid_hint))
+    if not loop_vset:
+        return 0, 0
 
     # 0. Triangulate any quads/n-gons created by bisect_plane along the open boundary loop
     # so the manifold-safe triangle collapse pass never skips non-triangle rim faces.
     rim_ngons = list({
-        f for v in loop_vset
+        f for v in loop_vset if v.is_valid
         for f in v.link_faces if f.is_valid and len(f.verts) > 3
     })
     if rim_ngons:
@@ -962,9 +1201,10 @@ def _condition_boundary_edges(
         bm.verts.index_update()
         bm.edges.index_update()
         bm.faces.index_update()
+        loop_vset = set(_find_live_loop_nearest(bm, loop_centroid_hint))
 
-    # 1. Iterative micro-edge collapse (strictly boundary-only, preserving >= 24 verts per loop)
-    for _ in range(8):
+    # 1. Iterative micro-edge collapse (up to 14 passes; strictly boundary-only, >= 24 verts)
+    for _ in range(14):
         loop_vset = {v for v in loop_vset if v.is_valid}
         if len(loop_vset) <= 24:
             break
@@ -976,7 +1216,7 @@ def _condition_boundary_edges(
                     continue
                 seen_e.add(e)
                 v0, v1 = e.verts[0], e.verts[1]
-                if v0 in hard_locked_verts or v1 in hard_locked_verts:
+                if _is_locked(v0) or _is_locked(v1):
                     continue
                 if v0 not in loop_vset or v1 not in loop_vset:
                     continue
@@ -1005,16 +1245,16 @@ def _condition_boundary_edges(
             break
         res = bmesh.ops.collapse(bm, edges=batch, uvs=False)
         collapsed += len(batch)
-        # Note: bmesh.ops.collapse keeps surviving verts inside loop_vset (dead ones filtered next iter)
         for g in ((res or {}).get("geom") or []):
             if isinstance(g, bmesh.types.BMVert) and g.is_valid:
                 loop_vset.add(g)
-        if len(batch) < 2:
-            break
 
-    # 2. Split overly long boundary edges so adjacent ring spacing stays uniform
+    # 2. Split overly long boundary edges so adjacent ring spacing stays uniform.
+    # Re-acquire live loop immediately after subdivide_edges/triangulate!
     for _ in range(2):
-        loop_vset = {v for v in loop_vset if v.is_valid}
+        loop_vset = set(_find_live_loop_nearest(bm, loop_centroid_hint))
+        if not loop_vset:
+            break
         long_edges: list[bmesh.types.BMEdge] = []
         seen_le: set[bmesh.types.BMEdge] = set()
         for v in loop_vset:
@@ -1023,22 +1263,25 @@ def _condition_boundary_edges(
                     continue
                 seen_le.add(e)
                 v0, v1 = e.verts[0], e.verts[1]
-                if v0 in loop_vset and v1 in loop_vset and v0 not in hard_locked_verts and v1 not in hard_locked_verts:
+                if v0 in loop_vset and v1 in loop_vset and (not _is_locked(v0)) and (not _is_locked(v1)):
                     if e.calc_length() > max_len:
                         long_edges.append(e)
         if not long_edges:
             break
         sub_res = bmesh.ops.subdivide_edges(bm, edges=long_edges, cuts=1, use_grid_fill=False)
         split += len(long_edges)
-        for g in ((sub_res or {}).get("geom") or []):
-            if isinstance(g, bmesh.types.BMVert) and g.is_valid:
-                loop_vset.add(g)
         adj_faces = list({
             g for g in ((sub_res or {}).get("geom") or [])
             if isinstance(g, bmesh.types.BMFace) and g.is_valid and len(g.verts) > 3
         })
         if adj_faces:
             bmesh.ops.triangulate(bm, faces=adj_faces, quad_method="BEAUTY", ngon_method="BEAUTY")
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bm.verts.index_update()
+        bm.edges.index_update()
+        bm.faces.index_update()
 
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
@@ -1531,17 +1774,16 @@ def integrate_component_seam(
         signed_axial_sep_post = signed_axial_sep_raw
         collision_detail = f"Clean non-crossing axial separation before bridge: {signed_axial_sep_raw:.5f}"
 
-    # Snapshot hard-locked live BMVert refs before conditioning (safe across collapse/split!)
-    hard_locked_verts: set[bmesh.types.BMVert] = {
-        v for v in bm.verts if hard_boxes and _point_in_any_box(v.co, hard_boxes)
-    }
-
-    # Step B: Condition both open boundary loops (eliminates bisect micro-edges & long spans)
+    # Step B: Condition both open boundary loops (eliminates bisect micro-edges & long spans).
+    # Pass centroid hints + coordinate hard_boxes so Blender 5.2 subdivide_edges handle
+    # invalidation on loop A can never kill loop B conditioning!
+    c_a_hint = c_a.copy()
+    c_b_hint = c_b.copy()
     med_el_a = max(1e-5, float(host_bd["edge_length_median"] or host_bd["edge_length_mean"]))
     med_el_b = max(1e-5, float(cand_bd["edge_length_median"] or cand_bd["edge_length_mean"]))
     l_target = max(min(max(med_el_a, med_el_b) * 1.4, iface_diam * 0.055), iface_diam * 0.0085)
-    col_a, spl_a = _condition_boundary_edges(bm, loop_a, l_target, hard_locked_verts)
-    col_b, spl_b = _condition_boundary_edges(bm, loop_b, l_target, hard_locked_verts)
+    col_a, spl_a = _condition_boundary_edges(bm, c_a_hint, l_target, hard_boxes)
+    col_b, spl_b = _condition_boundary_edges(bm, c_b_hint, l_target, hard_boxes)
 
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
@@ -1556,6 +1798,9 @@ def integrate_component_seam(
         bm.free()
         raise RuntimeError(f"Expected >= 2 boundary loops after conditioning, found {len(loops)}.")
     loop_a, loop_b = _pick_interface_loops(loops)
+    if len(loop_a) < 3 or len(loop_b) < 3:
+        bm.free()
+        raise RuntimeError(f"Invalid conditioned boundary loop lengths: {len(loop_a)} vs {len(loop_b)}.")
     c_a = _loop_centroid(loop_a)
     c_b = _loop_centroid(loop_b)
 
@@ -1603,9 +1848,12 @@ def integrate_component_seam(
     coords_b = [v.co.copy() for v in loop_b]
     s_b, _ = _loop_arclength_params(coords_b)
 
-    # Step D: Smooth multi-ring cubic Hermite transition loft
-    tans_a = _estimate_loop_tangents(loop_a, n_hint, smooth_passes=3)
-    tans_b = _estimate_loop_tangents(loop_b, -n_hint, smooth_passes=3)
+    # Boundary compatibility diagnostics in plane perpendicular to n_hint
+    boundary_compat = _analyze_boundary_compatibility(coords_a, coords_b, c_a, c_b, n_hint)
+
+    # Step D: Smooth multi-ring overshoot-clamped monotonic cubic Hermite transition loft
+    tans_a = _estimate_loop_tangents(loop_a, n_hint, smooth_passes=5)
+    tans_b = _estimate_loop_tangents(loop_b, -n_hint, smooth_passes=5)
     d_samples = [
         (_sample_closed_polyline(coords_a, s_a, k / 48.0) - _sample_closed_polyline(coords_b, s_b, k / 48.0)).length
         for k in range(48)
@@ -1640,10 +1888,30 @@ def integrate_component_seam(
             pb = _sample_closed_polyline(coords_b, s_b, sq)
             ta = _sample_vec_ring(tans_a, s_a, sq)
             tb = _sample_vec_ring(tans_b, s_b, sq)
-            chord = (pb - pa).length
-            m_scale = chord * 0.55
-            # Hermite point (pb leaves backwards along tb, so tangent toward pa is -tb)
-            pos = pa * h00 + ta * (h10 * m_scale) + pb * h01 + (-tb) * (h11 * m_scale)
+            disp = pb - pa
+            chord = disp.length
+            disp_dir = disp.normalized() if chord > 1e-8 else n_hint
+            dz = disp.dot(n_hint)
+            dr = (disp - n_hint * dz).length
+            rad_dom = dr / (dr + max(abs(dz), 1e-4))
+            blend = 0.20 + 0.65 * rad_dom
+            ta_eff = ta * (1.0 - blend) + disp_dir * blend
+            ta_eff = ta_eff.normalized() if ta_eff.length > 1e-6 else disp_dir
+            tb_eff = (-tb) * (1.0 - blend) + disp_dir * blend
+            tb_eff = tb_eff.normalized() if tb_eff.length > 1e-6 else disp_dir
+            m_scale = min(chord * 0.42, max(abs(dz) * 1.45, chord * 0.24))
+            m_a = ta_eff * m_scale
+            m_b = tb_eff * m_scale
+            # Fritsch-Carlson monotonic axial clamp: prevents raised collar-lip overshoot
+            if dz > 1e-6:
+                max_az = dz * 1.15
+                ma_z = m_a.dot(n_hint)
+                mb_z = m_b.dot(n_hint)
+                ma_z_clamped = max(0.0, min(max_az, ma_z))
+                mb_z_clamped = max(0.0, min(max_az, mb_z))
+                m_a = m_a + n_hint * (ma_z_clamped - ma_z)
+                m_b = m_b + n_hint * (mb_z_clamped - mb_z)
+            pos = pa * h00 + m_a * h10 + pb * h01 + m_b * h11
             mv = bm.verts.new(pos)
             r_verts.append(mv)
             r_coords.append(pos)
@@ -1678,7 +1946,7 @@ def integrate_component_seam(
             collar_weights[vi] *= 0.25
     # Strongly relax ONLY interior bridge ring vertices (zero effect on protected/outside-band geometry)
     bridge_only_weights = {vi: 1.0 for vi in mid_vert_ids if vi not in hard_locked_indices}
-    _taubin_smooth_weighted(bm, bridge_only_weights, passes=max(5, min(10, int(taubin_iterations) + 4)))
+    _taubin_smooth_weighted(bm, bridge_only_weights, passes=max(6, min(12, int(taubin_iterations) + 5)))
     _taubin_smooth_weighted(bm, collar_weights, passes=max(2, min(6, int(taubin_iterations) + 1)))
 
     # Exact half-edge topological normal alignment seeded from host faces adjacent to loop_a
@@ -2015,6 +2283,7 @@ def integrate_component_seam(
                 "ar_histogram": ar_hist,
                 "max_internal_bridge_dihedral_deg": round(max_internal_deg, 1),
                 "max_junction_dihedral_deg": round(max_junction_deg, 1),
+                "boundary_compatibility": boundary_compat,
                 "diag_glb_path": diag_glb,
                 "bridge_only_glb_path": bridge_only_glb,
             },

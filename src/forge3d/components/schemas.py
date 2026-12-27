@@ -314,6 +314,7 @@ class CandidatePrepSpec(BaseModel):
     remove_micro_specks_only: bool = True
     protected_component_indices: list[int] = Field(default_factory=list)
     clean_degenerates: bool = True
+    auto_detect_pedestal_clip: bool = False
 
 
 class FitPreviewRecord(BaseModel):
