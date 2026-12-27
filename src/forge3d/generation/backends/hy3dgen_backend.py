@@ -67,8 +67,17 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
     backend_id = "hy3dgen_local"
     display_name = "Hunyuan3D Local Worker (.venv-ai)"
 
-    def __init__(self, worker_python: Path) -> None:
+    def __init__(
+        self,
+        worker_python: Path,
+        *,
+        max_jobs_before_recycle: int = 4,
+        max_idle_rss_mb: float = 3500.0,
+    ) -> None:
         self.worker_python = worker_python
+        self.max_jobs_before_recycle = max(1, int(max_jobs_before_recycle))
+        self.max_idle_rss_mb = float(max_idle_rss_mb)
+        self._jobs_completed_on_worker: int = 0
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._owned_pid: int | None = None
@@ -197,7 +206,7 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
                         err = str(msg.get("error") or "Unknown AI worker error")
                         if code == "CANCELLED":
                             raise GenerationCancelledError(err)
-                        if code == "CUDA_OOM":
+                        if code in ("CUDA_OOM", "INSUFFICIENT_MEMORY"):
                             raise GenerationOOMError(err)
                         raise RuntimeError(err)
                     return msg.get("result") or {}
@@ -233,6 +242,13 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
         return self._loaded_model if self.is_running() else ""
 
     def load_model(self, entry: LocalModelEntry, models_dir: Path, low_vram_offload: bool = False) -> dict[str, Any]:
+        if self.is_running() and self._jobs_completed_on_worker >= self.max_jobs_before_recycle:
+            logger.info(
+                "Recycling AI worker PID %s after %d completed jobs to prevent memory drift.",
+                self._owned_pid, self._jobs_completed_on_worker,
+            )
+            self.shutdown()
+            self._jobs_completed_on_worker = 0
         target_dir = entry.model_dir(models_dir)
         ckpt_path = target_dir / entry.checkpoint_rel_path if entry.checkpoint_rel_path else Path()
         config_path = target_dir / entry.config_rel_path if entry.config_rel_path else Path()
@@ -256,6 +272,19 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
             return {"unloaded": True}
         res = self._request_once("unload_model", timeout=30.0)
         self._loaded_model = ""
+        rss_mb = float((res.get("memory_telemetry") or {}).get("worker_rss_mb") or 0.0)
+        if rss_mb <= 0.0 and self._owned_pid is not None:
+            try:
+                rss_mb = float(psutil.Process(self._owned_pid).memory_info().rss) / (1024**2)
+            except Exception:
+                rss_mb = 0.0
+        if rss_mb > self.max_idle_rss_mb:
+            logger.info(
+                "Recycling AI worker PID %s after unload (RSS %.0f MiB > %.0f MiB cap).",
+                self._owned_pid, rss_mb, self.max_idle_rss_mb,
+            )
+            self.shutdown()
+            res["worker_recycled"] = True
         return res
 
     def generate_candidate(
@@ -268,7 +297,7 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
         event_cb: ProgressEventFn | None = None,
     ) -> dict[str, Any]:
         self.ensure_worker_started()
-        return self._request_once(
+        res = self._request_once(
             "generate",
             {
                 "image_paths": references.backend_image_paths,
@@ -286,6 +315,8 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
             event_cb=event_cb,
             timeout=600.0,
         )
+        self._jobs_completed_on_worker += 1
+        return res
 
     def request_cancel(self) -> None:
         if not self.is_running() or self._port <= 0:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -102,6 +102,58 @@ class ReferenceImageItem(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+ReferenceRole = Literal[
+    "static_multiview",
+    "regional_detail",
+    "functional_state",
+    "internal_anatomy",
+    "material_callout",
+]
+
+FunctionalStateTag = Literal[
+    "neutral_closed",
+    "eyes_closed",
+    "eye_closeup",
+    "mouth_open",
+    "mouth_interior",
+    "teeth_tongue",
+    "hand_palm",
+    "hand_back",
+    "foot_detail",
+    "armor_accessory",
+    "mechanical_open",
+    "mechanical_closed",
+    "detached_component",
+    "internal_cutaway",
+    "custom",
+]
+
+ReferenceSourceKind = Literal["user_supplied", "locally_generated", "inferred"]
+
+
+class FunctionalReferenceItem(BaseModel):
+    """Optional dedicated reference image for a specific asset region or functional state.
+
+    Keeps articulated/expression states (open mouth, closed eyes, mechanical open) strictly
+    separate from static neutral multi-view geometry reconstruction inputs.
+    """
+
+    id: str = Field(default_factory=lambda: new_id("fref"))
+    region_tag: str = "global"
+    state_tag: FunctionalStateTag = "neutral_closed"
+    view_slot: ReferenceSlotType = ReferenceSlotType.DETAIL
+    role: ReferenceRole = "regional_detail"
+    source_kind: ReferenceSourceKind = "user_supplied"
+    image_rel_path: str
+    source_filename: str
+    source_sha256: str = ""
+    width: int = 0
+    height: int = 0
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class ConsistencyWarning(BaseModel):
     """Structured warning raised when reference views may be inconsistent."""
 
@@ -132,6 +184,7 @@ class ProjectMetadata(BaseModel):
     agent_instructions: str = ""
     locked_regions: list[str] = Field(default_factory=list)
     references: list[ReferenceImageItem] = Field(default_factory=list)
+    functional_references: list[FunctionalReferenceItem] = Field(default_factory=list)
     active_model_rel_path: str = ""
     active_blend_rel_path: str = ""
     created_at: str = Field(default_factory=utc_now_iso)

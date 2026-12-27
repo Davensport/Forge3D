@@ -57,7 +57,66 @@ def _verify_token(provided: str, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _win_commit_free_mb() -> tuple[float, float]:
+    """Return (commit_free_mb, commit_limit_mb) via stdlib ctypes GlobalMemoryStatusEx."""
+    if os.name != "nt":
+        return 0.0, 0.0
+    try:
+        import ctypes
+
+        class _MS(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        ms = _MS()
+        ms.dwLength = ctypes.sizeof(_MS)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return 0.0, 0.0
+        return round(ms.ullAvailPageFile / (1024**2), 1), round(ms.ullTotalPageFile / (1024**2), 1)
+    except Exception:
+        return 0.0, 0.0
+
+
+def _worker_memory_snapshot() -> dict[str, Any]:
+    commit_free, commit_limit = _win_commit_free_mb()
+    rss_mb = 0.0
+    try:
+        import psutil
+
+        rss_mb = round(psutil.Process(os.getpid()).memory_info().rss / (1024**2), 1)
+    except Exception:
+        pass
+    return {
+        "worker_rss_mb": rss_mb,
+        "commit_free_mb": commit_free,
+        "commit_limit_mb": commit_limit,
+    }
+
+
+def _check_commit_headroom(min_commit_free_mb: float = 4096.0) -> None:
+    commit_free, commit_limit = _win_commit_free_mb()
+    if commit_limit > 0 and commit_free < min_commit_free_mb:
+        raise _InsufficientMemoryError(
+            f"Insufficient Windows committed memory ({commit_free:.0f} MiB free of "
+            f"{commit_limit:.0f} MiB limit; need >= {min_commit_free_mb:.0f} MiB). "
+            "Reduce octree resolution, enable Low-VRAM offload, or close background apps."
+        )
+
+
 class _InferenceCancelled(Exception):
+    pass
+
+
+class _InsufficientMemoryError(Exception):
     pass
 
 
@@ -219,6 +278,7 @@ class AIWorkerState:
             "low_vram_offload": self.low_vram_offload,
             "busy": self.busy,
             "strict_offline": os.environ.get("FORGE3D_STRICT_OFFLINE") == "1",
+            "memory_telemetry": _worker_memory_snapshot(),
         }
         try:
             import sys
@@ -251,10 +311,11 @@ class AIWorkerState:
 
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
                 torch.cuda.reset_peak_memory_stats()
         except Exception:
             pass
-        return {"unloaded": True, **self._cuda_stats()}
+        return {"unloaded": True, "memory_telemetry": _worker_memory_snapshot(), **self._cuda_stats()}
 
     def load_model(self, params: dict[str, Any]) -> dict[str, Any]:
         model_id = str(params.get("model_id", ""))
@@ -287,6 +348,8 @@ class AIWorkerState:
         # Enforce single loaded model at a time
         self.cancel_event.clear()
         self.unload_model()
+
+        _check_commit_headroom(4096.0)
 
         import torch
 
@@ -331,6 +394,7 @@ class AIWorkerState:
             "already_loaded": False,
             "model_id": model_id,
             "load_seconds": round(load_sec, 3),
+            "memory_telemetry": _worker_memory_snapshot(),
             **self._cuda_stats(),
         }
 
@@ -372,6 +436,10 @@ class AIWorkerState:
 
         self.cancel_event.clear()
         self.busy = True
+        min_commit = 6144.0 if octree_res >= 448 else 4096.0
+        _check_commit_headroom(min_commit)
+        result_list: Any = None
+        mesh: Any = None
         t_diff_done: list[float] = []
         img_proc = getattr(self.pipeline, "image_processor", None)
         orig_border_ratio = getattr(img_proc, "border_ratio", None) if img_proc is not None else None
@@ -498,9 +566,23 @@ class AIWorkerState:
                 "border_ratio": req_border_ratio,
                 "volume_decoder_used": volume_decoder_used,
                 "flashvdm_error": flashvdm_error,
+                "memory_telemetry": _worker_memory_snapshot(),
                 **cuda_stats,
             }
         finally:
+            try:
+                del mesh
+            except Exception:
+                pass
+            try:
+                del result_list
+            except Exception:
+                pass
+            try:
+                pil_images.clear()
+                del pil_images
+            except Exception:
+                pass
             if img_proc is not None and orig_border_ratio is not None:
                 img_proc.border_ratio = orig_border_ratio
             if volume_decoder_used == "flashvdm" and vae is not None and hasattr(vae, "enable_flashvdm_decoder"):
@@ -512,6 +594,7 @@ class AIWorkerState:
             if torch.cuda.is_available():
                 try:
                     torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
                 except Exception:
                     pass
             self.cancel_event.clear()
@@ -591,6 +674,8 @@ def _handle_client(conn: socket.socket, state: AIWorkerState, expected_token: st
                     _send_frame(conn, {"type": "response", "id": req_id, "ok": False, "error": f"Unknown AI worker command: {cmd}"})
             except _InferenceCancelled as exc:
                 _send_frame(conn, {"type": "response", "id": req_id, "ok": False, "error_code": "CANCELLED", "error": str(exc)})
+            except _InsufficientMemoryError as exc:
+                _send_frame(conn, {"type": "response", "id": req_id, "ok": False, "error_code": "INSUFFICIENT_MEMORY", "error": str(exc)})
             except Exception as exc:
                 err_code = "ERROR"
                 if "OutOfMemoryError" in type(exc).__name__ or "CUDA out of memory" in str(exc):
