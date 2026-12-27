@@ -50,6 +50,17 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_r3a_cross_asset_and_showcase_integration.py` | `blender` | 2 real integration tests: Scout Human + Treasure Chest cross-asset extraction/selective cache invalidation (zero AI gen) and clean-project Godot 4.7.2 R3-A neutral-clay showcase import (`0` errors) |
 | `tests/test_r3b_facial_anatomy_unit.py` | unit | 5 tests: strategy routing & non-biological bypass, `LocalHeadFrame` round-trip, reptilian dark-sclera vs human round-pupil eye textures, 3D orbital painted-eye erasure preserving distant gold accents, and R3-B `ToolRegistry` schemas |
 | `tests/test_r3b_blender_and_godot_integration.py` | `blender` | 3 real integration tests: conservative boundary repair closing accidental hole while preserving intentional opening, synthetic head `reconstruct_facial_anatomy` (`FacialRig` + blink + roar checks), and `GodotShowcase_R3B` `Skeleton3D` + 11 `AnimationPlayer` clips import (`0` errors) |
+| `tests/test_functional_references.py` | unit | 3 tests: static vs. functional-state reference separation, import/remove/provenance persistence, and Windows commit/VRAM headroom telemetry |
+| `tests/test_r3c_extremities_unit.py` | unit | 4 tests: strategy routing/bypass, species digit templates, Drake/Scout wrist/ankle detection & Chest bypass, and R3-C/R3-D `ToolRegistry` schemas |
+| `tests/test_r3c_blender_integration.py` | `blender` | 1 real Blender 5.2 integration test: synthetic forearm BFS trim, 5-finger `ExtremityRig` export, and actions (guards against small-mesh shard over-deletion) |
+| `tests/test_r3d_topology_unit.py` | unit | 2 tests: category/style `TriangleBudgetProfile` scaling, protection zones, and per-component GLB triangle accounting |
+| `tests/test_e2e_workflow_and_ui.py` | `ui` + `blender` | 2 tests: offscreen `MainWindow` `Pipeline` tab & `Regional & State Refs` drawer, plus end-to-end `AssetWorkflowRunner` smoke on a disposable prop |
+
+### Consolidated R3 Final Verification (2026-12-27)
+- **Full offscreen pytest**: **`228 passed, 1 skipped in 269.57s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Real-GPU OpenGL 3.3 Core (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 5.76s`**, `0` GL errors.
+- **Hero Drake R3-E & Godot 4.7.2**: `scripts/build_r3e_hero_drake.py` (`116.1s`, `4K`, `108,010` tris, `54` bones, `19` Actions), `GodotShowcase_R3E` import **`ok=True, meshes=18, mats_total=24, errors=[]`**, dual-shell launchers **`ps1_rc=0, cmd_bat_rc=0`**.
+- **Master SHA-256 audit**: **72/72** immutable asset/mesh/assembly/reference/export files intact (`project.db` SQLite WAL metadata modified on normal project opens); `0` orphaned Blender/Godot processes.
 
 ### Unified Visual Evaluation Harness (`scripts/forge3d_eval.py`)
 ```powershell
