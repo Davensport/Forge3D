@@ -18,7 +18,7 @@ from forge3d.evaluation.harness import EvalConfig, run_evaluation
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Forge3D Unified Asset Evaluation Harness")
-    ap.add_argument("--mode", default="r1", choices=["r1", "r2_drake"], help="Evaluation mode")
+    ap.add_argument("--mode", default="r1", choices=["r1", "r2_drake", "r2b_drake"], help="Evaluation mode")
     ap.add_argument("--assets", default="drake,scout,chest", help="Comma-separated assets: drake,scout,chest")
     ap.add_argument("--tag", default="r1_v01", help="Versioned derived output tag")
     ap.add_argument("--baseline", default="phase5a2_1_v01", help="Baseline milestone folder for comparisons")
@@ -32,6 +32,10 @@ def main() -> int:
     if args.mode == "r2_drake":
         from forge3d.evaluation.r2_drake_eval import run_r2_drake_evaluation
         summary = run_r2_drake_evaluation(tag=args.tag, blind_seed=args.blind_seed)
+        return 0 if summary.get("immutable_hashes_intact", False) else 2
+    if args.mode == "r2b_drake":
+        from forge3d.evaluation.r2b_fusion_eval import run_r2b_drake_evaluation
+        summary = run_r2b_drake_evaluation(tag=args.tag)
         return 0 if summary.get("immutable_hashes_intact", False) else 2
 
     assets = [a.strip().lower() for a in args.assets.split(",") if a.strip()]

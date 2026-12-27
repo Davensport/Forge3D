@@ -44,6 +44,8 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_r1_blender_godot_integration.py` | `blender` | 2 real Blender 5.2 + Godot 4.7.2 tests: depth-aware `occluder_mask` proving front occluder does NOT mask back wall, and `normal_strength` export + Godot AgX + Sky-IBL parity smoke |
 | `tests/test_r2_ai_texturing_unit.py` | unit | 6 tests: R2-A catalog entries (licenses/SHAs/minimal files), `ai_adapters.py` strict offline env & `GpuResourceManager` sequential residency, `fuse_intrinsic_albedo` chroma/detail preservation, `composite_hybrid_v4` provenance codes & fallback, deterministic blind A–E mapping, and Windows showcase auto-import launcher generation |
 | `tests/test_r2_worker_and_godot_showcase.py` | `blender` + `.venv-tex` | 2 real integration tests: `.venv-tex` worker loopback auth + strict offline socket block (`huggingface.co:443`), and clean-project Godot 4.7.2 R2 showcase import (`0` errors, all 5 PBR channels, blind filename/manifest isolation) |
+| `tests/test_r2b_regional_fusion_unit.py` | unit | 6 tests: UV correspondence check, `AssemblyGraph` spec derivation, 3D plane mask + exclusions, Lab cluster match w/ vivid accent exemption, bit-exact base preservation + boundary/area-filtered metal lock (drops deep-interior specks), and split-CFG `ref_hidden_states` bias guard |
+| `tests/test_r2b_godot_showcase_integration.py` | `blender` | 1 real integration test: clean-project Godot 4.7.2 R2-B showcase import verifying V1/V3/V5 `.scn`, all 5 PBR channels, auto-import launchers, and `0` errors |
 
 ### Unified Visual Evaluation Harness (`scripts/forge3d_eval.py`)
 ```powershell
@@ -51,6 +53,8 @@ Run the entire suite from `d:\Forge3D`:
 .\.venv\Scripts\python.exe scripts\forge3d_eval.py --assets drake,scout,chest --tag r1_v01
 # R2-A Drake V0-V4 blind & technical comparison + interactive GodotShowcase_R2
 .\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r2_drake --tag r2_v01
+# R2-B Drake V1/V3/V5 AI-first regional fusion evaluation + interactive GodotShowcase_R2B
+.\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r2b_drake --tag r2b_v01
 ```
 
 ## 2. Permanent 4-Tier Testing Efficiency Workflow
@@ -538,3 +542,12 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
   - **Treasure Chest Modular (`12k`, `2K`, `18.77 MB` GLB)** — **`VISUALLY PASSED WITH LIMITATIONS`**: `Front_Lock` aligned `Δ=[-0.2045, 0.0, -0.1354] m`, `excl_behind_lock: Root=6.60%, Lid=1.78%, Lock=0.00%`. Floating/offset & painted ghost lock **eliminated** across closed/hidden/detached/swapped/open `35°/70°` & Godot `-65°`; remaining limitations: subtle diamond procedural-fill seam on interior front wood wall when opened, slightly brighter ACES wood highlights in Godot.
   - **Neutral Calibrated Godot 4.7.2 Vulkan Forward+ Parity**: `import_ok=True`, `0` errors across all 3 assets; studio backdrop luminance **`BL=46.4` vs `GD=47.9` (3.2% match)** (Godot `90% White` sphere sits slightly brighter near clipping under ACES vs Blender AgX).
 - **Standalone Embedded Report**: `milestone5a2_1_proof/milestone5a2_1_report.html` (`16.71 MB`).
+
+## 18. Milestone R2-B AI-First Regional Fusion & MV-Adapter Optimization Verification (2026-12-27)
+
+- **Tier 1 (`tests/test_r2b_regional_fusion_unit.py`)**: **`6 passed in 1.33s`** (incl. boundary/area-filtered metal lock dropping deep-interior specks and split-CFG `ref_hidden_states` bias guard).
+- **Tier 2 (`tests/test_r2b_godot_showcase_integration.py`)**: **`1 passed in 43.92s`** (clean-project Godot 4.7.2 R2-B import of V1/V3/V5, all 5 PBR channels, `0` errors). Standalone headless launch `GodotShowcase_R2B`: `GODOT_EXIT=0`.
+- **Tier 4 Offscreen Full Regression Suite**: **`200 passed, 1 skipped in 273.24s`**.
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 6.28s`**, `0` orphan processes.
+- **MV-Adapter Opt Benchmark (`opt_benchmark_report.json`)**: `mean_ssim=0.9998`, `mean_psnr=52.84 dB`, `mean_mae=0.134/255`; Load `156.60s → 62.49s` (`2.51×`), Inference `268.65s → 249.05s`, Denoise VRAM `7,616.1 MiB`, Peak PyTorch VRAM `13,663.5 MiB` (vs `19,412.4 MiB` WDDM spill).
+- **R2-B Evaluation (`H:\Forge3D\Evaluation\r2b_v01\eval_metrics_r2b_v01.json`)**: `190.38s`, **`11/11` immutable hashes intact**, Godot AgX parity V1 `80.9/80.2 (Δ0.7)`, V3 `81.8/81.3 (Δ0.5)`, V5 `81.6/81.1 (Δ0.5)`.

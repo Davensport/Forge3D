@@ -665,3 +665,195 @@ func _apply_camera() -> void:
         "launchers": launchers,
         "import_verification": import_info,
     }
+
+
+def build_r2b_comparison_showcase(
+    showcase_dir: str | Path,
+    variants: list[dict[str, str]],
+    godot_exe: str | Path = GODOT_DEFAULT_EXE,
+    *,
+    title: str = "Forge3D R2-B — V1 / V3 / V5 Regional Texture Fusion Comparison",
+    auto_import: bool = True,
+) -> dict[str, Any]:
+    """Build standalone interactive Godot 4.7.2 R2-B labeled comparison showcase with auto-import.
+
+    `variants`: ordered list of dicts with keys:
+      - `label`: e.g. `"V1 — R1 Ref Projection"`
+      - `file_stem`: e.g. `"V1_R1_RefProjection"`
+      - `glb_path`: absolute path to exported GLB
+    Preserves camera position, rotation, zoom, lighting preset, and key light yaw across switches.
+    """
+    sdir = Path(showcase_dir).resolve()
+    assets_dir = sdir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    for old_f in assets_dir.glob("*.glb*"):
+        try:
+            old_f.unlink()
+        except OSError:
+            pass
+
+    copied_relpaths: list[str] = []
+    manifest_items: list[dict[str, str]] = []
+    ext_res_lines: list[str] = []
+    node_lines: list[str] = []
+
+    for idx, entry in enumerate(variants):
+        lbl = str(entry["label"])
+        stem = str(entry["file_stem"])
+        src = Path(entry["glb_path"]).resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"Variant GLB missing for R2-B showcase: {src}")
+        dst = assets_dir / f"{stem}.glb"
+        shutil.copy2(src, dst)
+        rel = f"assets/{stem}.glb"
+        copied_relpaths.append(rel)
+        res_id = f"{idx + 2}_var_{stem.lower()}"
+        ext_res_lines.append(f'[ext_resource type="PackedScene" path="res://{rel}" id="{res_id}"]')
+        vis = "true" if idx == 0 else "false"
+        node_lines.append(
+            f'[node name="{stem}" parent="Candidates" instance=ExtResource("{res_id}")]\n'
+            f"visible = {vis}\n"
+        )
+        manifest_items.append({"label": lbl, "node_name": stem})
+
+    (sdir / "candidates.json").write_text(
+        json.dumps({"blind_mode_default": False, "candidates": manifest_items}, indent=2),
+        encoding="utf-8",
+    )
+    (sdir / "project.godot").write_text(
+        "[application]\n"
+        f'config/name="{title}"\n'
+        'run/main_scene="res://showcase.tscn"\n'
+        'config/features=PackedStringArray("4.7", "Forward Plus")\n'
+        "[display]\n"
+        "window/size/viewport_width=1440\n"
+        "window/size/viewport_height=880\n",
+        encoding="utf-8",
+    )
+
+    load_steps = 8 + len(variants)
+    tscn_text = (
+        f"[gd_scene load_steps={load_steps} format=3]\n\n"
+        '[ext_resource type="Script" path="res://r2b_showcase.gd" id="1_ctrl"]\n'
+        + "\n".join(ext_res_lines)
+        + """
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_studio"]
+sky_top_color = Color(0.42, 0.44, 0.48, 1)
+sky_horizon_color = Color(0.52, 0.54, 0.58, 1)
+ground_bottom_color = Color(0.24, 0.26, 0.29, 1)
+ground_horizon_color = Color(0.34, 0.36, 0.40, 1)
+sky_energy_multiplier = 0.82
+ground_energy_multiplier = 0.72
+
+[sub_resource type="Sky" id="Sky_studio"]
+sky_material = SubResource("ProceduralSkyMaterial_studio")
+
+[sub_resource type="Environment" id="Environment_studio"]
+background_mode = 1
+background_color = Color(0.227, 0.243, 0.275, 1)
+sky = SubResource("Sky_studio")
+ambient_light_source = 3
+ambient_light_sky_contribution = 1.0
+ambient_light_energy = 0.48
+reflected_light_source = 2
+tonemap_mode = 4
+tonemap_exposure = 0.76
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_floor"]
+albedo_color = Color(0.18, 0.19, 0.22, 1)
+roughness = 0.90
+metallic = 0.0
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_floor"]
+material = SubResource("StandardMaterial3D_floor")
+size = Vector2(36, 36)
+
+[node name="Forge3D_Showcase_R2B" type="Node3D"]
+script = ExtResource("1_ctrl")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_studio")
+
+[node name="KeyLight" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-34, 32, 0)
+light_color = Color(1, 0.99, 0.98, 1)
+light_energy = 0.92
+shadow_enabled = true
+
+[node name="FillLight" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-28, -45, 0)
+light_color = Color(0.96, 0.98, 1, 1)
+light_energy = 0.40
+
+[node name="RimLight" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-26, 152, 0)
+light_color = Color(0.99, 0.99, 1, 1)
+light_energy = 0.34
+
+[node name="StudioFloor" type="MeshInstance3D" parent="."]
+mesh = SubResource("PlaneMesh_floor")
+
+[node name="Candidates" type="Node3D" parent="."]
+"""
+        + "\n".join(node_lines)
+        + """
+[node name="CalibrationSpheres" type="Node3D" parent="."]
+visible = false
+
+[node name="Camera3D" type="Camera3D" parent="."]
+fov = 34.0
+near = 0.03
+far = 120.0
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="ActiveBadge" type="Label" parent="HUD"]
+offset_left = 20.0
+offset_top = 14.0
+offset_right = 1120.0
+offset_bottom = 52.0
+theme_override_colors/font_color = Color(0.98, 0.96, 0.88, 1)
+theme_override_colors/font_shadow_color = Color(0, 0, 0, 0.85)
+theme_override_font_sizes/font_size = 22
+text = "V1 — R1 Ref Projection"
+
+[node name="ControlsLabel" type="Label" parent="HUD"]
+offset_left = 20.0
+offset_top = 52.0
+offset_right = 1320.0
+offset_bottom = 104.0
+theme_override_colors/font_color = Color(0.90, 0.93, 0.98, 0.92)
+theme_override_colors/font_shadow_color = Color(0, 0, 0, 0.78)
+theme_override_font_sizes/font_size = 14
+text = "Drag: Orbit  •  Middle/Shift+Drag: Pan  •  Scroll: Zoom  •  [1] V1  [2] V3  [3] V5  [Left/Right] Cycle (camera & light preserved!)
+[F] Front  [B] Back  [Q] Left  [E] Right  [H] Face/Eyes  [A] Armor  [G] Gameplay  [R] Reset  •  [L] Studio/Outdoor  •  [J/K] Light Yaw  •  [C] Swatches"
+"""
+    )
+    (sdir / "showcase.tscn").write_text(tscn_text, encoding="utf-8")
+
+    # Reuse the verified R2 interactive camera/lighting controller verbatim
+    r2_gd = Path(r"H:\Forge3D\GodotShowcase_R2\r2_showcase.gd")
+    if r2_gd.exists():
+        gd_script = r2_gd.read_text(encoding="utf-8")
+    else:
+        raise FileNotFoundError(f"Missing reference controller script: {r2_gd}")
+    (sdir / "r2b_showcase.gd").write_text(gd_script, encoding="utf-8")
+
+    launchers = write_windows_showcase_launcher(
+        sdir,
+        godot_exe,
+        base_name="Launch_R2B_Showcase",
+        title=title,
+    )
+    import_info: dict[str, Any] = {"ok": False, "import_ran": False}
+    if auto_import:
+        import_info = import_and_verify_godot_project(sdir, godot_exe, copied_relpaths)
+
+    return {
+        "showcase_dir": str(sdir),
+        "variants": manifest_items,
+        "launchers": launchers,
+        "import_verification": import_info,
+    }

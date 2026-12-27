@@ -353,14 +353,13 @@ class TextureWorkerState:
             from mvadapter.models.attention_processor import DecoupledMVRowColSelfAttnProcessor2_0
             from mvadapter.pipelines.pipeline_mvadapter_i2mv_sdxl import MVAdapterI2MVSDXLPipeline
             from mvadapter.schedulers.scheduling_shift_snr import ShiftSNRScheduler
+            from safetensors.torch import load_file as safetensors_load_file
 
             for label, d in (("sdxl_base_dir", sdxl_base_dir), ("vae_dir", vae_dir), ("adapter_dir", adapter_dir)):
                 if not d or not Path(d).exists():
                     raise FileNotFoundError(f"MV-Adapter {label} not found: {d}")
 
-            free_b, _ = torch.cuda.mem_get_info()
-            free_mb = free_b / (1024**2)
-
+            t_sdxl0 = time.monotonic()
             vae = AutoencoderKL.from_pretrained(
                 vae_dir,
                 torch_dtype=torch.float16,
@@ -378,15 +377,39 @@ class TextureWorkerState:
                 shift_mode="interpolated",
                 shift_scale=8.0,
             )
-            pipe.init_custom_adapter(
-                num_views=num_views,
-                self_attn_processor=DecoupledMVRowColSelfAttnProcessor2_0,
-            )
-            pipe.load_custom_adapter(
-                adapter_dir,
-                weight_name="mvadapter_ig2mv_sdxl.safetensors",
-                local_files_only=True,
-            )
+            sdxl_load_s = round(time.monotonic() - t_sdxl0, 3)
+
+            # Allocate all decoupled MV attention layers directly in FP16 without cloning unused attn1 weights
+            t_init0 = time.monotonic()
+            prev_default_dtype = torch.get_default_dtype()
+            torch.set_default_dtype(torch.float16)
+            try:
+                pipe.init_custom_adapter(
+                    num_views=num_views,
+                    self_attn_processor=DecoupledMVRowColSelfAttnProcessor2_0,
+                    copy_attn_weights=False,
+                )
+            finally:
+                torch.set_default_dtype(prev_default_dtype)
+            init_adapter_s = round(time.monotonic() - t_init0, 3)
+
+            # Load adapter safetensors on CPU, cast in-place to FP16, and zero-copy assign onto modules
+            t_ad0 = time.monotonic()
+            adapter_file = Path(adapter_dir) / "mvadapter_ig2mv_sdxl.safetensors"
+            raw_sd = safetensors_load_file(str(adapter_file), device="cpu")
+            fp16_sd = {k: (v.to(dtype=torch.float16) if torch.is_floating_point(v) else v) for k, v in raw_sd.items()}
+            del raw_sd
+            u_res = pipe.unet.load_state_dict(fp16_sd, strict=False, assign=True)
+            c_res = pipe.cond_encoder.load_state_dict(fp16_sd, strict=False, assign=True)
+            missing_mv = [k for k in u_res.missing_keys if ("_mv" in k or "_ref" in k)]
+            if missing_mv or c_res.missing_keys:
+                raise RuntimeError(
+                    f"MV-Adapter checkpoint incomplete: missing_mv={len(missing_mv)}, missing_cond={len(c_res.missing_keys)}"
+                )
+            del fp16_sd
+            gc.collect()
+            load_adapter_weights_s = round(time.monotonic() - t_ad0, 3)
+
             if hasattr(pipe, "set_progress_bar_config"):
                 pipe.set_progress_bar_config(disable=True)
             if hasattr(pipe, "enable_vae_slicing"):
@@ -394,39 +417,27 @@ class TextureWorkerState:
             if hasattr(pipe, "enable_vae_tiling"):
                 pipe.enable_vae_tiling()
 
-            # Keep unet, cond_encoder & vae directly on CUDA in fp16 WITHOUT accelerate forward hooks!
-            # (Accelerate's enable_model_cpu_offload deep-copies cross_attention_kwargs['cache_hidden_states']
-            #  causing KeyError on MV-Adapter's reference hidden-state cache.)
+            # Staged component residency: keep ONLY pipe.unet resident on CUDA in fp16!
+            # te1, te2, vae, and cond_encoder stay on CPU and move onto CUDA strictly for their brief stage.
+            t_mv0 = time.monotonic()
             pipe.unet.to(device="cuda", dtype=torch.float16)
-            pipe.cond_encoder.to(device="cuda", dtype=torch.float16)
-            pipe.vae.to(device="cuda", dtype=torch.float16)
+            if pipe.cond_encoder is not None:
+                pipe.cond_encoder.to("cpu", dtype=torch.float16)
+            if pipe.vae is not None:
+                pipe.vae.to("cpu", dtype=torch.float16)
+            if pipe.text_encoder is not None:
+                pipe.text_encoder.to("cpu", dtype=torch.float16)
+            if pipe.text_encoder_2 is not None:
+                pipe.text_encoder_2.to("cpu", dtype=torch.float16)
+            move_cuda_s = round(time.monotonic() - t_mv0, 3)
 
-            use_te_offload = bool(force_offload or free_mb < 13500.0)
-            if use_te_offload:
-                orig_encode_prompt = pipe.encode_prompt
-
-                def _encode_prompt_te_offload(*args: Any, **kwargs: Any) -> Any:
-                    if pipe.text_encoder is not None:
-                        pipe.text_encoder.to(device="cuda", dtype=torch.float16)
-                    if pipe.text_encoder_2 is not None:
-                        pipe.text_encoder_2.to(device="cuda", dtype=torch.float16)
-                    try:
-                        return orig_encode_prompt(*args, **kwargs)
-                    finally:
-                        if pipe.text_encoder is not None:
-                            pipe.text_encoder.to("cpu")
-                        if pipe.text_encoder_2 is not None:
-                            pipe.text_encoder_2.to("cpu")
-                        torch.cuda.empty_cache()
-
-                pipe.encode_prompt = _encode_prompt_te_offload
-                self.cpu_offload = True
-            else:
-                if pipe.text_encoder is not None:
-                    pipe.text_encoder.to(device="cuda", dtype=torch.float16)
-                if pipe.text_encoder_2 is not None:
-                    pipe.text_encoder_2.to(device="cuda", dtype=torch.float16)
-                self.cpu_offload = False
+            self.cpu_offload = True
+            self._load_breakdown = {
+                "sdxl_load_s": sdxl_load_s,
+                "init_adapter_s": init_adapter_s,
+                "load_adapter_weights_s": load_adapter_weights_s,
+                "move_cuda_s": move_cuda_s,
+            }
             self.pipeline = pipe
         else:
             raise ValueError(f"Unsupported texture AI backend_id: {backend_id}")
@@ -440,6 +451,7 @@ class TextureWorkerState:
             "backend_id": backend_id,
             "cpu_offload": self.cpu_offload,
             "load_seconds": load_sec,
+            "load_breakdown": dict(getattr(self, "_load_breakdown", {}) or {}),
             **self._cuda_stats(),
         }
 
@@ -594,24 +606,65 @@ class TextureWorkerState:
 
         gen = torch.Generator(device="cuda").manual_seed(seed)
         self.busy = True
+        use_split_cfg = bool(params.get("split_cfg", True))
+        # Real nvidia-smi peak dedicated VRAM sampler (catches non-PyTorch allocations & WDDM spill)
+        import subprocess
+        peak_smi_mb = [0.0]
+        stop_smi = threading.Event()
+
+        def _poll_smi() -> None:
+            while not stop_smi.is_set():
+                try:
+                    p = subprocess.run(
+                        ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=2.0,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if p.returncode == 0 and p.stdout.strip():
+                        val = float(p.stdout.strip().splitlines()[0].strip())
+                        if val > peak_smi_mb[0]:
+                            peak_smi_mb[0] = val
+                except Exception:
+                    pass
+                stop_smi.wait(0.35)
+
+        smi_thread = threading.Thread(target=_poll_smi, daemon=True)
+        smi_thread.start()
         try:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             t0 = time.monotonic()
-            out_images = self.pipeline(
-                prompt,
-                height=res,
-                width=res,
-                num_inference_steps=steps,
-                guidance_scale=guidance,
-                num_images_per_prompt=len(views),
-                control_image=ctrl_tensor,
-                control_conditioning_scale=1.0,
-                reference_image=ref_img,
-                reference_conditioning_scale=ref_scale,
-                negative_prompt=neg_prompt,
-                generator=gen,
-            ).images
+
+            if use_split_cfg:
+                out_images, stage_peaks = self._run_mvadapter_staged_split_cfg(
+                    pipe=self.pipeline,
+                    prompt=prompt,
+                    negative_prompt=neg_prompt,
+                    ref_img=ref_img,
+                    ctrl_tensor=ctrl_tensor,
+                    num_views=len(views),
+                    res=res,
+                    steps=steps,
+                    guidance=guidance,
+                    ref_scale=ref_scale,
+                    gen=gen,
+                )
+            else:
+                stage_peaks = {}
+                out_images = self.pipeline(
+                    prompt,
+                    height=res,
+                    width=res,
+                    num_inference_steps=steps,
+                    guidance_scale=guidance,
+                    num_images_per_prompt=len(views),
+                    control_image=ctrl_tensor,
+                    control_conditioning_scale=1.0,
+                    reference_image=ref_img,
+                    reference_conditioning_scale=ref_scale,
+                    negative_prompt=neg_prompt,
+                    generator=gen,
+                ).images
             torch.cuda.synchronize()
             infer_sec = round(time.monotonic() - t0, 3)
 
@@ -626,6 +679,9 @@ class TextureWorkerState:
             grid_path = out_dir / "mv_grid.png"
             grid.save(str(grid_path))
 
+            cuda_st = self._cuda_stats()
+            if stage_peaks:
+                cuda_st["peak_vram_mb"] = round(max(float(cuda_st.get("peak_vram_mb", 0.0)), max(stage_peaks.values())), 1)
             return {
                 "ok": True,
                 "view_image_paths": view_out,
@@ -636,12 +692,213 @@ class TextureWorkerState:
                 "guidance_scale": guidance,
                 "reference_conditioning_scale": ref_scale,
                 "seed": seed,
+                "split_cfg": use_split_cfg,
                 "cpu_offload": self.cpu_offload,
+                "peak_nvidia_smi_used_mb": round(peak_smi_mb[0], 1),
+                "stage_peak_vram_mb": stage_peaks,
                 "elapsed_seconds": infer_sec,
-                **self._cuda_stats(),
+                **cuda_st,
             }
         finally:
+            stop_smi.set()
+            smi_thread.join(timeout=2.0)
             self.busy = False
+
+    def _run_mvadapter_staged_split_cfg(
+        self,
+        *,
+        pipe: Any,
+        prompt: str,
+        negative_prompt: str,
+        ref_img: Image.Image,
+        ctrl_tensor: Any,
+        num_views: int,
+        res: int,
+        steps: int,
+        guidance: float,
+        ref_scale: float,
+        gen: Any,
+    ) -> list[Image.Image]:
+        """Mathematically equivalent MV-Adapter inference with staged residency + split-CFG.
+
+        Eliminates WDDM shared-memory paging on 16 GB GPUs by:
+          1. Keeping only UNet resident during denoising (TE1/TE2/VAE/cond_encoder staged on CPU).
+          2. Splitting CFG into batch=num_views uncond + cond passes (halving activation VRAM).
+          3. Using zero-allocation `.expand()` views for ref_hidden_states (preserving exact to_out_ref bias).
+        """
+        import torch
+        from diffusers.pipelines.stable_diffusion_xl.pipeline_stable_diffusion_xl import retrieve_timesteps
+
+        device = torch.device("cuda")
+        dtype = torch.float16
+        do_cfg = guidance > 1.0
+        stage_peaks: dict[str, float] = {}
+
+        def _snap_peak(name: str) -> None:
+            torch.cuda.synchronize()
+            stage_peaks[name] = round(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0), 1)
+            torch.cuda.reset_peak_memory_stats()
+
+        with torch.inference_mode():
+            # Stage 1: Encode text prompt on CUDA -> offload TE1/TE2 back to CPU
+            if pipe.text_encoder is not None:
+                pipe.text_encoder.to(device=device, dtype=dtype)
+            if pipe.text_encoder_2 is not None:
+                pipe.text_encoder_2.to(device=device, dtype=dtype)
+            try:
+                (
+                    prompt_embeds,
+                    negative_prompt_embeds,
+                    pooled_prompt_embeds,
+                    negative_pooled_prompt_embeds,
+                ) = pipe.encode_prompt(
+                    prompt=prompt,
+                    device=device,
+                    num_images_per_prompt=num_views,
+                    do_classifier_free_guidance=do_cfg,
+                    negative_prompt=negative_prompt,
+                )
+            finally:
+                if pipe.text_encoder is not None:
+                    pipe.text_encoder.to("cpu")
+                if pipe.text_encoder_2 is not None:
+                    pipe.text_encoder_2.to("cpu")
+                torch.cuda.empty_cache()
+            _snap_peak("stage1_te")
+
+            # Stage 2: Timesteps + initial latents + micro-conditioning IDs
+            timesteps, _ = retrieve_timesteps(pipe.scheduler, steps, device)
+            num_ch = pipe.unet.config.in_channels
+            latents = pipe.prepare_latents(1 * num_views, num_ch, res, res, dtype, device, gen, None)
+            orig_sz = target_sz = (res, res)
+            proj_dim = pipe.text_encoder_2.config.projection_dim if pipe.text_encoder_2 is not None else int(pooled_prompt_embeds.shape[-1])
+            add_time_ids = pipe._get_add_time_ids(orig_sz, (0, 0), target_sz, dtype=dtype, text_encoder_projection_dim=proj_dim).to(device)
+            neg_time_ids = pipe._get_add_time_ids(orig_sz, (0, 0), target_sz, dtype=dtype, text_encoder_projection_dim=proj_dim).to(device)
+            add_time_ids_cond = add_time_ids.repeat(num_views, 1)
+            add_time_ids_uncond = neg_time_ids.repeat(num_views, 1)
+
+            # Stage 3: Encode reference image with VAE on CUDA -> offload VAE to CPU
+            pipe.vae.to(device=device, dtype=dtype)
+            try:
+                ref_pre = pipe.image_processor.preprocess(ref_img)
+                ref_latents = pipe.prepare_image_latents(
+                    ref_pre, timesteps[:1].repeat(num_views), 1, 1, dtype, device, gen, add_noise=False
+                )
+            finally:
+                pipe.vae.to("cpu")
+                torch.cuda.empty_cache()
+
+            # Stage 4: Compute geometry adapter residuals (batch=num_views ONCE, NOT 2x!) -> offload cond_encoder
+            ctrl_feat = pipe.prepare_control_image(
+                image=ctrl_tensor,
+                width=res,
+                height=res,
+                batch_size=num_views,
+                num_images_per_prompt=1,
+                device=device,
+                dtype=dtype,
+                do_classifier_free_guidance=False,
+            ).to(device=device, dtype=dtype)
+            pipe.cond_encoder.to(device=device, dtype=dtype)
+            try:
+                adapter_state = [s.detach() for s in pipe.cond_encoder(ctrl_feat)]
+            finally:
+                pipe.cond_encoder.to("cpu")
+                del ctrl_feat
+                torch.cuda.empty_cache()
+
+            # Stage 5: Reference UNet pass (batch=1) -> tiny single-view cached hidden states
+            ref_hidden_states: dict[str, Any] = {}
+            ref_t = torch.zeros_like(timesteps[0])
+            pipe.unet(
+                ref_latents,
+                ref_t,
+                encoder_hidden_states=prompt_embeds[-1:],
+                added_cond_kwargs={
+                    "text_embeds": pooled_prompt_embeds[-1:],
+                    "time_ids": add_time_ids_cond[-1:],
+                },
+                cross_attention_kwargs={
+                    "cache_hidden_states": ref_hidden_states,
+                    "use_mv": False,
+                    "use_ref": False,
+                },
+                return_dict=False,
+            )
+            del ref_latents
+
+            # Zero-allocation expanded dicts (preserves exact to_out_ref[0].bias on uncond pass!)
+            cond_kwargs = {
+                "mv_scale": 1.0,
+                "ref_hidden_states": {k: v.expand(num_views, -1, -1) for k, v in ref_hidden_states.items()},
+                "ref_scale": ref_scale,
+                "num_views": num_views,
+            }
+            uncond_kwargs = {
+                "mv_scale": 1.0,
+                "ref_hidden_states": {
+                    k: torch.zeros((1, 1, v.shape[-1]), dtype=v.dtype, device=v.device).expand(num_views, v.shape[1], v.shape[2])
+                    for k, v in ref_hidden_states.items()
+                },
+                "ref_scale": ref_scale,
+                "num_views": num_views,
+            }
+
+            # Stage 6: Split-CFG denoising loop (batch=num_views instead of 2*num_views!)
+            for t in timesteps:
+                latent_in = pipe.scheduler.scale_model_input(latents, t)
+                if do_cfg:
+                    # Fresh cloned list per UNet call: diffusers UNet consumes/pops the list in-place!
+                    res_uncond = [s.clone() for s in adapter_state]
+                    noise_uncond = pipe.unet(
+                        latent_in,
+                        t,
+                        encoder_hidden_states=negative_prompt_embeds,
+                        cross_attention_kwargs=uncond_kwargs,
+                        down_intrablock_additional_residuals=res_uncond,
+                        added_cond_kwargs={"text_embeds": negative_pooled_prompt_embeds, "time_ids": add_time_ids_uncond},
+                        return_dict=False,
+                    )[0]
+                    res_cond = [s.clone() for s in adapter_state]
+                    noise_cond = pipe.unet(
+                        latent_in,
+                        t,
+                        encoder_hidden_states=prompt_embeds,
+                        cross_attention_kwargs=cond_kwargs,
+                        down_intrablock_additional_residuals=res_cond,
+                        added_cond_kwargs={"text_embeds": pooled_prompt_embeds, "time_ids": add_time_ids_cond},
+                        return_dict=False,
+                    )[0]
+                    noise_pred = noise_uncond + guidance * (noise_cond - noise_uncond)
+                else:
+                    res_cond = [s.clone() for s in adapter_state]
+                    noise_pred = pipe.unet(
+                        latent_in,
+                        t,
+                        encoder_hidden_states=prompt_embeds,
+                        cross_attention_kwargs=cond_kwargs,
+                        down_intrablock_additional_residuals=res_cond,
+                        added_cond_kwargs={"text_embeds": pooled_prompt_embeds, "time_ids": add_time_ids_cond},
+                        return_dict=False,
+                    )[0]
+                latents = pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+
+            # Release denoising buffers before VAE decode
+            _snap_peak("stage6_denoise")
+            del ref_hidden_states, cond_kwargs, uncond_kwargs, adapter_state
+            torch.cuda.empty_cache()
+
+            # Stage 7: Decode latents with VAE (fp16-fix safe, sliced + tiled) -> offload VAE back to CPU
+            pipe.vae.to(device=device, dtype=dtype)
+            try:
+                latents_dec = latents / pipe.vae.config.scaling_factor
+                imgs_t = pipe.vae.decode(latents_dec, return_dict=False)[0]
+                out_imgs = pipe.image_processor.postprocess(imgs_t, output_type="pil")
+            finally:
+                pipe.vae.to("cpu")
+                torch.cuda.empty_cache()
+            _snap_peak("stage7_vae_decode")
+            return out_imgs, stage_peaks
 
 
 def _handle_client(conn: socket.socket, state: TextureWorkerState, expected_token: str) -> None:

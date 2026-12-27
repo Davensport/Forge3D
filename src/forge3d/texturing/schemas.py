@@ -536,3 +536,66 @@ class Phase5A2TexturingResult(BaseModel):
     elapsed_seconds: float = 0.0
     peak_rss_mb: float = 0.0
     created_at: str = Field(default_factory=utc_now_iso)
+
+
+# ---------------------------------------------------------------------------
+# Milestone R2-B Universal AI-First Regional Texture Fusion Schemas
+# ---------------------------------------------------------------------------
+
+RegionalMetadataSource = Literal[
+    "assembly_graph",
+    "manual_override",
+    "auto_detected_future",
+    "regional_generated_future",
+]
+
+
+class RegionalDetailSpec(BaseModel):
+    """Asset-agnostic specification for selective high-detail regional fusion over an AI base."""
+
+    region_id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    role_tag: str = "focal_detail"
+    source_kind: RegionalMetadataSource = "assembly_graph"
+    plane_domain: PlaneDomain | None = None
+    box_domain: BoxDomain | None = None
+    camera_domain_id: str = "head"
+    dedicated_view_names: list[str] = Field(default_factory=lambda: ["front", "left", "right"])
+    priority: int = Field(default=50, ge=0, le=100)
+    core_ndotv_min: float = Field(default=0.22, ge=0.05, le=0.85)
+    core_ndotv_full: float = Field(default=0.46, ge=0.10, le=0.95)
+    hf_sigma_px: float = Field(default=4.5, ge=1.0, le=20.0)
+    hf_strength: float = Field(default=0.72, ge=0.0, le=2.0)
+    core_replace_max_weight: float = Field(default=0.92, ge=0.0, le=1.0)
+    protect_metallic_above: float = Field(default=0.35, ge=0.05, le=0.98)
+    preserve_vivid_accent_sat: float = Field(default=0.50, ge=0.15, le=0.95)
+    depth_tolerance_ratio: float = Field(default=0.014, gt=0.001, le=0.15)
+
+
+class RegionalFusionConfig(BaseModel):
+    """Reusable AI-first regional texture fusion configuration (zero asset hardcoding)."""
+
+    regions: list[RegionalDetailSpec] = Field(default_factory=list)
+    enable_local_color_match: bool = True
+    color_match_clusters: int = Field(default=4, ge=1, le=12)
+    match_luma_strength: float = Field(default=0.90, ge=0.0, le=1.0)
+    match_chroma_strength: float = Field(default=0.72, ge=0.0, le=1.0)
+    enable_focal_orm_recovery: bool = True
+    use_marigold_delight: bool = False
+
+
+class RegionalFusionResult(BaseModel):
+    """Result & provenance metrics for an AI-first regional texture fusion pass."""
+
+    schema_version: int = 1
+    uv_proxy_glb_path: str
+    uv_proxy_sha256: str
+    correspondence_ok: bool = True
+    correspondence_detail: str = ""
+    base_resolution: int = 4096
+    regions_processed: list[str] = Field(default_factory=list)
+    shares_pct: dict[str, float] = Field(default_factory=dict)
+    per_region_metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    maps: dict[str, str] = Field(default_factory=dict)
+    elapsed_seconds: float = 0.0
+    created_at: str = Field(default_factory=utc_now_iso)
