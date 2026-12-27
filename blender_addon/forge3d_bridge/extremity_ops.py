@@ -16,7 +16,7 @@ import bmesh
 import bpy
 from mathutils import Euler, Matrix, Vector
 
-from . import geometry_ops
+from . import anatomy_ops, geometry_ops
 
 
 def _ensure_node_tree(mat: bpy.types.Material) -> bpy.types.NodeTree:
@@ -85,6 +85,7 @@ def _trim_distal_extremity_on_obj(
     p_w = float(ext_spec["palm_width"])
     d_len = float(ext_spec["digit_base_length"])
     wr_maj = float(ext_spec["wrist_radius_major"])
+    wr_min = float(ext_spec["wrist_radius_minor"])
 
     if is_foot:
         plane_co = Vector((orig.x, orig.y, orig.z - 0.004))
@@ -141,9 +142,16 @@ def _trim_distal_extremity_on_obj(
             bm.free()
         return removed
 
-    r_cut = max(wr_maj * 1.15, p_w * 0.64)
+    # For HANDS: bisect the wrist cross-section cleanly, then run a topological BFS
+    # flood-fill strictly on the distal side of the wrist plane from the wrist core.
+    # This removes EVERY splayed fingertip/thumb without a tight cylinder leaving
+    # floating outer shards AND without jumping through air to clip hip/thigh/torso.
+    wrist_core_r = max(wr_maj * 1.18, wr_min * 1.35)
+    bisect_r = max(wr_maj * 1.55, p_w * 0.85)
+    max_reach_r = max(p_w * 1.45, (p_len + d_len) * 1.35)
     side_sign = float(ext_spec.get("side_sign", 1.0))
-    max_dist = p_len + d_len * 1.85
+    max_dist = (p_len + d_len * 1.85) * 1.25
+    inward_guard_x = -max(wr_maj * 1.60, p_w * 0.90)
     plane_co = orig - distal * 0.004
 
     bm = bmesh.new()
@@ -157,17 +165,22 @@ def _trim_distal_extremity_on_obj(
         local_verts = []
         local_v_set = set()
         for v in bm.verts:
-            # Never cross inward past inner wrist face onto torso/thigh/hip tunic!
-            if (v.co.x - orig.x) * side_sign < -wr_maj * 1.05:
+            if (v.co.x - orig.x) * side_sign < -wr_maj * 1.25:
                 continue
-            rel = v.co - orig
+            rel = v.co - plane_co
             sd = rel.dot(distal)
-            if sd >= -0.040 and sd <= max_dist:
-                if math.hypot(rel.dot(lateral), rel.dot(dorsal)) <= r_cut:
+            if -0.028 <= sd <= 0.032:
+                if math.hypot(rel.dot(lateral), rel.dot(dorsal)) <= bisect_r:
                     local_verts.append(v)
                     local_v_set.add(v.index)
-        local_edges = [e for e in bm.edges if e.verts[0].index in local_v_set and e.verts[1].index in local_v_set]
-        local_faces = [f for f in bm.faces if all(v.index in local_v_set for v in f.verts)]
+        local_edges = [
+            e for e in bm.edges
+            if e.verts[0].index in local_v_set and e.verts[1].index in local_v_set
+        ]
+        local_faces = [
+            f for f in bm.faces
+            if all(v.index in local_v_set for v in f.verts)
+        ]
 
         geom_local = local_verts + local_edges + local_faces
         if geom_local:
@@ -182,19 +195,100 @@ def _trim_distal_extremity_on_obj(
             )
 
         bm.verts.ensure_lookup_table()
-        to_del = [
-            v for v in bm.verts
-            if (v.co.x - orig.x) * side_sign >= -wr_maj * 1.05
-            and 0.0005 < (v.co - plane_co).dot(distal) <= max_dist
-            and math.hypot((v.co - plane_co).dot(lateral), (v.co - plane_co).dot(dorsal)) <= r_cut * 0.98
-        ]
+        bm.edges.ensure_lookup_table()
+
+        def _is_distal_hand_vert(v: bmesh.types.BMVert) -> bool:
+            if (v.co.x - orig.x) * side_sign < inward_guard_x:
+                return False
+            rel = v.co - plane_co
+            sd = rel.dot(distal)
+            if sd <= 0.0002 or sd > max_dist:
+                return False
+            return math.hypot(rel.dot(lateral), rel.dot(dorsal)) <= max_reach_r
+
+        # Seed BFS from vertices right past the wrist cut plane inside the wrist core
+        visited: set[int] = set()
+        queue: list[bmesh.types.BMVert] = []
+        for v in bm.verts:
+            rel = v.co - plane_co
+            sd = rel.dot(distal)
+            if 0.0002 < sd <= 0.038:
+                if math.hypot(rel.dot(lateral), rel.dot(dorsal)) <= wrist_core_r:
+                    if (v.co.x - orig.x) * side_sign >= -wr_maj * 1.25:
+                        visited.add(v.index)
+                        queue.append(v)
+
+        head = 0
+        while head < len(queue):
+            cur = queue[head]
+            head += 1
+            for e in cur.link_edges:
+                nb = e.other_vert(cur)
+                if nb.index in visited:
+                    continue
+                if _is_distal_hand_vert(nb):
+                    visited.add(nb.index)
+                    queue.append(nb)
+
+        # Also sweep any tiny orphaned hand fragments left completely disconnected
+        # inside the close distal palm/finger box (never reaching torso/thigh).
+        orphan_r = max(p_w * 0.95, wr_maj * 1.50)
+        for v in bm.verts:
+            if v.index in visited:
+                continue
+            rel = v.co - plane_co
+            sd = rel.dot(distal)
+            if 0.0005 < sd <= max_dist * 0.92:
+                if (v.co.x - orig.x) * side_sign >= -wr_maj * 1.05:
+                    if math.hypot(rel.dot(lateral), rel.dot(dorsal)) <= orphan_r:
+                        visited.add(v.index)
+
+        to_del = [v for v in bm.verts if v.index in visited]
         removed = len(to_del)
         if to_del:
             bmesh.ops.delete(bm, geom=to_del, context="VERTS")
+            # Remove only tiny isolated shards created by the cut near the hand,
+            # never deleting the host forearm/body on small synthetic test meshes!
+            bm.verts.ensure_lookup_table()
+            total_v_rem = len(bm.verts)
+            max_shard_v = min(120, int(total_v_rem * 0.05))
+            seen_comp: set[int] = set()
+            shard_del: list[bmesh.types.BMVert] = []
+            if max_shard_v > 0:
+                for v in bm.verts:
+                    if v.index in seen_comp:
+                        continue
+                    rel = v.co - plane_co
+                    sd = rel.dot(distal)
+                    if sd <= -0.02 or sd > max_dist:
+                        continue
+                    if math.hypot(rel.dot(lateral), rel.dot(dorsal)) > max_reach_r:
+                        continue
+                    comp: list[bmesh.types.BMVert] = []
+                    stack = [v]
+                    seen_comp.add(v.index)
+                    while stack:
+                        c = stack.pop()
+                        comp.append(c)
+                        for e in c.link_edges:
+                            nb = e.other_vert(c)
+                            if nb.index not in seen_comp:
+                                seen_comp.add(nb.index)
+                                stack.append(nb)
+                    if len(comp) <= max_shard_v and len(comp) < total_v_rem:
+                        shard_del.extend(comp)
+            if shard_del:
+                bmesh.ops.delete(bm, geom=shard_del, context="VERTS")
+                removed += len(shard_del)
+
             bd_edges = [
                 e for e in bm.edges
                 if e.is_valid and len(e.link_faces) == 1
-                and (0.5 * (e.verts[0].co + e.verts[1].co) - plane_co).length <= r_cut * 0.95
+                and abs((0.5 * (e.verts[0].co + e.verts[1].co) - plane_co).dot(distal)) <= 0.03
+                and math.hypot(
+                    (0.5 * (e.verts[0].co + e.verts[1].co) - plane_co).dot(lateral),
+                    (0.5 * (e.verts[0].co + e.verts[1].co) - plane_co).dot(dorsal),
+                ) <= bisect_r
             ]
             if bd_edges:
                 try:
@@ -217,8 +311,10 @@ def _add_quad_tube(
     *,
     cap_start: bool = True,
     cap_end: bool = True,
+    uv_scale_v: float = 1.0,
 ) -> list[bmesh.types.BMVert]:
-    """Append a smooth quad-loop tube into `bm` and return all created BMVerts."""
+    """Append a smooth UV-mapped quad-loop tube into `bm` and return all created BMVerts."""
+    uv_layer = bm.loops.layers.uv.get("UVMap") or bm.loops.layers.uv.new("UVMap")
     created_v: list[bmesh.types.BMVert] = []
     bm_rings: list[list[bmesh.types.BMVert]] = []
     for rp in rings_pts:
@@ -226,14 +322,21 @@ def _add_quad_tube(
         bm_rings.append(row)
         created_v.extend(row)
     n_seg = len(rings_pts[0])
+    n_rings = max(1, len(bm_rings) - 1)
     for ir in range(len(bm_rings) - 1):
         r0, r1 = bm_rings[ir], bm_rings[ir + 1]
+        v0 = (ir / float(n_rings)) * uv_scale_v
+        v1 = ((ir + 1) / float(n_rings)) * uv_scale_v
         for k in range(n_seg):
             kn = (k + 1) % n_seg
+            u0 = k / float(n_seg)
+            u1 = (k + 1) / float(n_seg)
             try:
                 f = bm.faces.new((r0[k], r0[kn], r1[kn], r1[k]))
                 f.smooth = True
                 f.material_index = mat_idx
+                for lp, uv in zip(f.loops, ((u0, v0), (u1, v0), (u1, v1), (u0, v1))):
+                    lp[uv_layer].uv = uv
             except ValueError:
                 pass
     if cap_start:
@@ -242,10 +345,14 @@ def _add_quad_tube(
         created_v.append(vc0)
         for k in range(n_seg):
             kn = (k + 1) % n_seg
+            u0 = k / float(n_seg)
+            u1 = (k + 1) / float(n_seg)
             try:
                 f = bm.faces.new((bm_rings[0][kn], bm_rings[0][k], vc0))
                 f.smooth = True
                 f.material_index = mat_idx
+                for lp, uv in zip(f.loops, ((u1, 0.0), (u0, 0.0), (0.5 * (u0 + u1), 0.0))):
+                    lp[uv_layer].uv = uv
             except ValueError:
                 pass
     if cap_end:
@@ -254,10 +361,14 @@ def _add_quad_tube(
         created_v.append(vc1)
         for k in range(n_seg):
             kn = (k + 1) % n_seg
+            u0 = k / float(n_seg)
+            u1 = (k + 1) / float(n_seg)
             try:
                 f = bm.faces.new((bm_rings[-1][k], bm_rings[-1][kn], vc1))
                 f.smooth = True
                 f.material_index = mat_idx
+                for lp, uv in zip(f.loops, ((u0, uv_scale_v), (u1, uv_scale_v), (0.5 * (u0 + u1), uv_scale_v))):
+                    lp[uv_layer].uv = uv
             except ValueError:
                 pass
     return created_v
@@ -308,9 +419,9 @@ def _build_palm_or_foot_mesh(
     for il in range(n_len + 1):
         t = il / float(n_len)  # 0 = wrist cuff, 1 = rounded knuckle ridge
         s_dist = s_start + t * (p_len - s_start)
-        # Smooth rounded dome taper at distal knuckle cap (t > 0.78)
-        dome_t = max(0.0, (t - 0.78) / 0.22)
-        dome_scale = math.sqrt(max(0.08, 1.0 - 0.82 * (dome_t ** 2)))
+        # Smooth rounded dome taper at distal knuckle cap (starts earlier at 0.62 for organic silhouette)
+        dome_t = max(0.0, (t - 0.62) / 0.38)
+        dome_scale = math.sqrt(max(0.10, 1.0 - 0.80 * (dome_t ** 2)))
         if is_foot:
             z_top_rel = (1.0 - t * 0.36) * p_t * 0.62
             z_bot_rel = -p_t * 0.44
@@ -323,7 +434,7 @@ def _build_palm_or_foot_mesh(
             else:
                 c_center = orig + distal * s_dist + dorsal * (0.5 * (z_top_rel + z_bot_rel))
                 ht = max(0.012, 0.5 * (z_top_rel - z_bot_rel)) * dome_scale
-            hw = max(wr_min * 0.96, wr_min * 1.08 * (1.0 - t) + (p_w * 0.50) * t) * dome_scale
+            hw = max(wr_min * 0.90, wr_min * 1.02 * (1.0 - t) + (p_w * 0.48) * t) * dome_scale
             ring = []
             for k in range(n_seg):
                 a = 2.0 * math.pi * k / float(n_seg)
@@ -332,22 +443,23 @@ def _build_palm_or_foot_mesh(
                 ring.append(c_center + lateral * (ca * hw) + dorsal * dor_val)
             palm_rings.append(ring)
         else:
-            t_w = math.pow(t, 0.76)
-            hw = (wr_maj * 1.02 * (1.0 - t_w) + (p_w * 0.50) * t_w) * dome_scale
-            ht = (wr_min * 0.96 * (1.0 - t * 0.40) + (p_t * 0.48) * (t * 0.40)) * (0.72 + 0.28 * dome_scale)
+            # Blend smoothly flush from forearm wrist rim (1.0) into muscular rounded palm!
+            t_w = math.pow(t, 0.78)
+            hw = (wr_maj * 1.02 * (1.0 - t_w) + (p_w * 0.48) * t_w) * dome_scale
+            ht = (wr_min * 1.00 * (1.0 - t * 0.36) + (p_t * 0.46) * (t * 0.36)) * (0.78 + 0.22 * dome_scale)
             c_center = orig + distal * s_dist + dorsal * (0.04 * p_t * math.sin(t * math.pi))
             ring = []
             for k in range(n_seg):
                 a = 2.0 * math.pi * k / float(n_seg)
                 ca, sa = math.cos(a), math.sin(a)
-                knuckle_bump = 1.0 + (0.08 * math.cos(ca * 3.0 * math.pi) if (sa > 0.2 and 0.65 < t < 0.90) else 0.0)
-                dor_val = sa * ht * (0.90 if sa < 0 else 1.06) * knuckle_bump
+                knuckle_bump = 1.0 + (0.07 * math.cos(ca * 3.0 * math.pi) if (sa > 0.2 and 0.62 < t < 0.88) else 0.0)
+                dor_val = sa * ht * (0.88 if sa < 0 else 1.04) * knuckle_bump
                 if sa < -0.22 and 0.24 < t < 0.80:
-                    dor_val *= 0.82
+                    dor_val *= 0.80
                 ring.append(c_center + lateral * (ca * hw) + dorsal * dor_val)
             palm_rings.append(ring)
 
-    palm_verts = _add_quad_tube(bm, palm_rings, mat_idx=0, cap_start=True, cap_end=True)
+    palm_verts = _add_quad_tube(bm, palm_rings, mat_idx=0, cap_start=True, cap_end=True, uv_scale_v=0.45)
     # Assign inner palmar pad material to ventral palm faces & bind palm verts smoothly
     for v in palm_verts:
         rel = v.co - orig
@@ -496,7 +608,7 @@ def _build_palm_or_foot_mesh(
                 else:
                     ring_weights.append({d_bone_names[ip]: 1.0})
 
-        d_verts = _add_quad_tube(bm, d_rings, mat_idx=0, cap_start=True, cap_end=True)
+        d_verts = _add_quad_tube(bm, d_rings, mat_idx=0, cap_start=True, cap_end=True, uv_scale_v=1.2)
         # Map created ring verts cleanly to corresponding joint blend weights
         idx_cursor = 0
         for rw in ring_weights:
@@ -515,8 +627,8 @@ def _build_palm_or_foot_mesh(
             claw_len = tot_len * max(0.65, float(d_spec.get("claw_length_ratio", 0.65)))
             claw_curve = math.radians(max(32.0, float(d_spec.get("claw_curve_deg", 36.0))))
             claw_r = r0_base * (1.0 - 0.30) * float(d_spec.get("claw_radius_ratio", 0.90))
-            # Seat claw cleanly at tip slightly down from dorsal skin so zero dorsal polygon notch clips
-            tip_pos = joint_pts[-1] - seg_dirs[-1] * (claw_r * 0.40) - seg_dors[-1] * (claw_r * 0.14)
+            # Seat claw cleanly deeper inside tip & cap base dorsal radius so zero dorsal sliver pokes out!
+            tip_pos = joint_pts[-1] - seg_dirs[-1] * (claw_r * 0.30) - seg_dors[-1] * (claw_r * 0.22)
             c_dir = seg_dirs[-1].copy()
             c_dor = seg_dors[-1].copy()
             c_lat = c_dir.cross(c_dor).normalized()
@@ -533,13 +645,14 @@ def _build_palm_or_foot_mesh(
                     cp = cp + ldir * (claw_len / float(n_c - 1))
                 # Sharp laterally compressed reptilian talon cross-section tapering to fine curved point
                 rad_lat = max(0.0008, claw_r * 0.78 * (1.0 - 0.94 * (s ** 1.1)))
-                rad_dor = max(0.0008, claw_r * 1.08 * (1.0 - 0.94 * (s ** 1.05)))
+                base_dor_cap = min(claw_r * 0.90, r0_base * 0.56)
+                rad_dor = max(0.0008, (base_dor_cap * (1.0 - s) + claw_r * 1.02 * s) * (1.0 - 0.94 * (s ** 1.05)))
                 row = []
                 for k in range(n_cs):
                     a = 2.0 * math.pi * k / float(n_cs)
                     ca, sa = math.cos(a), math.sin(a)
                     # Slightly flatter underside (sa < 0)
-                    row.append(cp + c_lat * (ca * rad_lat) + ldor * (sa * rad_dor * (0.72 if sa < 0 else 1.08)))
+                    row.append(cp + c_lat * (ca * rad_lat) + ldor * (sa * rad_dor * (0.72 if sa < 0 else 1.02)))
                 c_rings.append(row)
             c_verts = _add_quad_tube(bm, c_rings, mat_idx=2, cap_start=True, cap_end=True)
             dist_bn = d_bone_names[-1]
@@ -652,6 +765,9 @@ def _create_extremity_actions(
 
     names: list[str] = []
     for act_name, keys in clips:
+        old_act = bpy.data.actions.get(act_name)
+        if old_act is not None:
+            bpy.data.actions.remove(old_act, do_unlink=True)
         act = bpy.data.actions.new(name=act_name)
         act.use_fake_user = True
         arm_obj.animation_data.action = act
@@ -686,6 +802,9 @@ def reconstruct_extremities(
     """Trim fused stumps and attach articulated separated hands/feet/digits/claws with ExtremityRig."""
     t0 = time.perf_counter()
     geometry_ops.reset_scene()
+    # Clear stale fake-user actions from prior assets run in the same Blender worker
+    for old_act in list(bpy.data.actions):
+        bpy.data.actions.remove(old_act, do_unlink=True)
     src = Path(input_glb_path).resolve()
     if not src.exists():
         raise FileNotFoundError(f"Input mesh not found: {src}")
@@ -988,6 +1107,7 @@ def attach_extremities_to_character_blend(
     extremity_plan_dict: dict[str, Any],
     output_blend_path: str,
     output_glb_path: str,
+    skin_texture_paths: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Attach reconstructed R3-C hands/feet/claws onto an existing facial-rigged character .blend.
 
@@ -1015,10 +1135,28 @@ def attach_extremities_to_character_blend(
     hand_prefixes: list[str] = []
     foot_prefixes: list[str] = []
 
+    tex_p = skin_texture_paths or {}
+    tex_bc = str(tex_p.get("base_color") or "")
+    has_skin_tex = bool(tex_bc) and Path(tex_bc).exists()
+    for m_nm in ("Mat_Mouth_Interior", "Mat_Buccal_Cheek"):
+        m_ex = bpy.data.materials.get(m_nm)
+        if m_ex is not None:
+            m_ex.use_backface_culling = False
+
     for esp in extremities:
         kind = str(esp["kind"])
         trimmed = _trim_distal_extremity_on_obj(base_obj, esp)
-        s_mat = _make_solid_pbr(f"Mat_ExtSkin_{kind}", esp.get("skin_rgb", [62, 82, 98]), roughness=0.56)
+        if has_skin_tex:
+            s_mat = anatomy_ops._make_textured_pbr_material(
+                f"Mat_ExtSkin_{kind}",
+                tex_bc,
+                orm_path=str(tex_p.get("orm") or ""),
+                normal_path=str(tex_p.get("normal_tangent") or ""),
+                normal_strength=0.32,
+                roughness_fallback=0.56,
+            )
+        else:
+            s_mat = _make_solid_pbr(f"Mat_ExtSkin_{kind}", esp.get("skin_rgb", [62, 82, 98]), roughness=0.56)
         p_mat = _make_solid_pbr(f"Mat_ExtPad_{kind}", esp.get("palm_pad_rgb", [112, 102, 90]), roughness=0.68)
         c_mat = _make_solid_pbr("Mat_Claws", esp.get("claw_rgb", [218, 204, 172]), roughness=0.32, coat_weight=0.25)
         obj_e, bspecs, wmap = _build_palm_or_foot_mesh(f"Extremity_{kind}", esp, s_mat, p_mat, c_mat)

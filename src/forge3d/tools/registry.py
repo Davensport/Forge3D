@@ -583,6 +583,7 @@ class AttachExtremitiesToCharacterBlendParams(BaseModel):
     extremity_plan_dict: dict[str, Any]
     output_blend_path: str = Field(min_length=1)
     output_glb_path: str = Field(min_length=1)
+    skin_texture_paths: dict[str, str] | None = None
 
 
 def build_default_tool_registry() -> ToolRegistry:

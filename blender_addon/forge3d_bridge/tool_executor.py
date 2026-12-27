@@ -470,6 +470,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p["extremity_plan_dict"],
         p["output_blend_path"],
         p["output_glb_path"],
+        skin_texture_paths=p.get("skin_texture_paths"),
     ),
     "shutdown": _handle_shutdown,
 }

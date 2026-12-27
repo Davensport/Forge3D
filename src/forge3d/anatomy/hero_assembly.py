@@ -206,6 +206,13 @@ def assemble_complete_character(
         active_blend = facial_blend
 
     # 6. Merge R3-C articulated extremities & unify CharacterRig inside Blender
+    ext_skin_tex: dict[str, str] | None = None
+    if eye_tex.get("eyelid_base_color"):
+        ext_skin_tex = {
+            "base_color": eye_tex["eyelid_base_color"],
+            "orm": eye_tex.get("eyelid_orm", ""),
+            "normal_tangent": eye_tex.get("eyelid_normal_tangent", ""),
+        }
     ext_stats = bridge.execute_tool(
         "attach_extremities_to_character_blend",
         {
@@ -213,6 +220,7 @@ def assemble_complete_character(
             "extremity_plan_dict": extremity_plan.model_dump(mode="json"),
             "output_blend_path": str(hero_blend),
             "output_glb_path": str(hero_glb),
+            "skin_texture_paths": ext_skin_tex,
         },
         timeout=420.0,
     )

@@ -732,11 +732,11 @@ def _carve_curved_mouth_and_oral_cavity(
     mat_idx = len(obj.data.materials)
     obj.data.materials.append(interior_mat)
 
-    # 1. Exterior Curved Lip Seam Cutter — full width to y_corner - 0.015 so cheek behind stays 100% Head!
+    # 1. Exterior Curved Lip Seam Cutter — full width to y_corner - 0.032 so cheek spikes stay uncut!
     slit_cut_hh = max(0.0011, min(0.0016, float(jaw_spec.get("slit_half_height_m", 0.0012)) * 2.5 if float(jaw_spec.get("slit_half_height_m", 0.0012)) < 0.0008 else float(jaw_spec.get("slit_half_height_m", 0.0012))))
     slit_slices: list[tuple[float, float, float, float, float]] = []
     n_slit = 28
-    y_slit_end = y_corner - 0.015
+    y_slit_end = y_corner - 0.032
     for i in range(n_slit):
         t = i / float(n_slit - 1)
         yv = (y_tip - 0.020) + t * (y_slit_end - (y_tip - 0.020))
@@ -1155,7 +1155,7 @@ def _build_internal_anatomy(
         lw = _eval_width_profile(lo_prof, yv, cav_w * 0.40)
         # Always fit strictly inside the narrower jaw so lower gums NEVER poke behind mouth corners!
         base = min(uw, lw) if not is_upper else min(uw, lw * 1.05)
-        inset = lip_wall * (2.05 if is_upper else 2.35)
+        inset = lip_wall * (2.05 if is_upper else 2.80)
         return max(0.008, base - inset)
 
     dental_style = str(int_spec.get("dental_style", "reptilian_conical"))
@@ -1170,14 +1170,14 @@ def _build_internal_anatomy(
     def _arch_point(u_side: float, is_upper: bool) -> tuple[Vector, Vector]:
         abs_u = abs(u_side)
         y_start = y_tip + lip_wall * (2.25 if is_upper else 3.45)
-        y_end = y_corner - (max(0.068, lip_wall * 3.6) if is_upper else max(0.088, lip_wall * 4.5))
+        y_end = y_corner - (max(0.068, lip_wall * 3.6) if is_upper else max(0.110, lip_wall * 5.8))
         y_span = max(0.025, y_end - y_start)
         yv = y_start + (abs_u ** 1.15) * y_span
         hw_max = _safe_inner_hw(yv, is_upper)
         xv = math.copysign(1.0, u_side) * (abs_u ** 0.78) * hw_max if abs_u > 1e-6 else 0.0
         zv_seam = _eval_seam_z(seam_pts, yv)
-        # Position closer to lip opening; lower slightly recessed so zero chin poke & zero protruding rear bar
-        offset_z = (cav_h * 0.14) if is_upper else -(cav_h * 0.21)
+        # Keep lower gums slightly raised and tucked inside jaw wall so zero red gum pokes beneath chin/cheek
+        offset_z = (cav_h * 0.14) if is_upper else -(cav_h * 0.14)
         inward_dir = Vector((-xv, 0.0, 0.0))
         if inward_dir.length > 1e-6:
             inward_dir.normalize()
@@ -1204,10 +1204,10 @@ def _build_internal_anatomy(
             ring = []
             for k in range(n_sec):
                 a = 2.0 * math.pi * k / float(n_sec)
-                r_lat = gum_t * 1.10 * end_taper
-                r_z = gum_t * 1.65 * end_taper
+                r_lat = gum_t * 0.85 * end_taper
+                r_z = gum_t * 1.05 * end_taper
                 # Offset gum flange slightly into palate/mandible floor so roots appear embedded
-                base_shift = up_v * (gum_t * (0.65 if is_up else -0.65)) + in_d * (gum_t * 0.20)
+                base_shift = up_v * (gum_t * (0.35 if is_up else -0.15)) + in_d * (gum_t * 0.55)
                 pos = pt + base_shift + lat_v * (math.cos(a) * r_lat) + up_v * (math.sin(a) * r_z)
                 ring.append(bm_g.verts.new(pos))
             rings.append(ring)
@@ -1970,7 +1970,8 @@ def reconstruct_facial_anatomy(
         coat_weight=0.85,
         specular_ior=0.62,
     )
-    mat_mouth = _make_pbr_solid_material("Mat_Mouth_Interior", jaw_spec.get("mouth_interior_rgb", [88, 30, 34]), roughness=0.42)
+    mat_mouth = _make_pbr_solid_material("Mat_Mouth_Interior", jaw_spec.get("mouth_interior_rgb", [34, 14, 16]), roughness=0.62)
+    mat_mouth.use_backface_culling = False
     mat_gums = _make_pbr_solid_material("Mat_Gums", int_spec.get("gum_rgb", [118, 48, 52]), roughness=0.38)
     mat_teeth = _make_pbr_solid_material("Mat_Teeth", int_spec.get("teeth_rgb", [218, 206, 178]), roughness=0.28, coat_weight=0.25)
     mat_tongue = _make_pbr_solid_material("Mat_Tongue", int_spec.get("tongue_rgb", [142, 54, 58]), roughness=0.34, coat_weight=0.20)
@@ -2034,7 +2035,8 @@ def reconstruct_facial_anatomy(
 
     # Phase D2: Continuous inner-cheek buccal membranes closing side openings during jaw opening
     if bool(jaw_spec.get("enabled", False)) and bool(jaw_spec.get("inner_cheek_membrane_enabled", True)):
-        mat_cheek = _make_pbr_solid_material("Mat_Buccal_Cheek", [42, 16, 18], roughness=0.58)
+        mat_cheek = _make_pbr_solid_material("Mat_Buccal_Cheek", [34, 14, 16], roughness=0.62)
+        mat_cheek.use_backface_culling = False
         cheek_objs = _build_buccal_cheek_folds(jaw_spec, mat_cheek)
         sub_objs.update(cheek_objs)
         mouth_stats["buccal_cheeks"] = list(cheek_objs.keys())
