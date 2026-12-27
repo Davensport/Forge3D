@@ -28,6 +28,7 @@ from forge3d.ui.widgets.components_panel import ComponentsPanel
 from forge3d.ui.widgets.generation_panel import GenerationPanel
 from forge3d.ui.widgets.inspection_panel import InspectionPanel
 from forge3d.ui.widgets.refine_panel import RefineWorkspacePanel
+from forge3d.ui.widgets.workflow_panel import WorkflowPanel
 
 
 class RightPanel(QFrame):
@@ -53,10 +54,12 @@ class RightPanel(QFrame):
         self.tabs = QTabWidget()
         self.tabs.setStyleSheet("QTabBar::tab { padding: 5px 8px; font-size: 8.2pt; }")
         self.generation_panel = GenerationPanel(self.settings)
+        self.workflow_panel = WorkflowPanel(self.settings)
         self.inspection_panel = InspectionPanel()
         self.refine_panel = RefineWorkspacePanel(self.settings)
         self.components_panel = ComponentsPanel(self.settings)
         self.inspection_panel.inspect_blender_clicked.connect(self.inspect_blender_clicked.emit)
+        self.tabs.addTab(self.workflow_panel, "Pipeline")
         self.tabs.addTab(self.generation_panel, "Generate")
         self.tabs.addTab(self._build_workflow_tab(), "Blender")
         self.tabs.addTab(self.inspection_panel, "Inspect")
@@ -226,6 +229,7 @@ class RightPanel(QFrame):
 
     def set_project(self, project: ProjectManager | None) -> None:
         self._project = project
+        self.workflow_panel.set_project(project)
         self.generation_panel.set_project(project)
         self.inspection_panel.set_project(project)
         self.components_panel.set_project(project)

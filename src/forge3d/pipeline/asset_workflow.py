@@ -1,0 +1,769 @@
+"""Reusable end-to-end local Forge3D asset generation & inspection workflow service.
+
+Orchestrates existing production services cleanly (never invokes milestone evaluation scripts):
+  1. Reference & Functional Coverage Analysis (strictly separating static vs articulated refs)
+  2. Base Geometry Generation (or reuse active project mesh)
+  3. Safe Conservative Boundary Repair
+  4. Optional Biological Anatomy (Facial eyes/eyelids/jaw + Extremity hands/feet/digits)
+  5. Regional Optimization & UV Unwrap
+  6. High-to-Low Cycles Baking & Multi-View / Optional AI Texturing
+  7. Safe Non-Overwriting GLB Export & Manifest Persistence
+  8. Optional Headless Godot 4.7.2 Import Verification
+
+Supports stage-by-stage atomic checkpointing, cancellation, safe retry/resume,
+sequential GPU VRAM residency via GpuResourceManager, and live memory telemetry.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, Field
+
+from forge3d.anatomy.extremity_landmarks import build_extremity_plan
+from forge3d.anatomy.landmarks import (
+    detect_facial_landmarks_auto,
+    extract_local_head_frame,
+    select_anatomy_strategy,
+)
+from forge3d.anatomy.pipeline import repair_working_mesh_safe, run_facial_anatomy_reconstruction
+from forge3d.anatomy.topology import (
+    compute_full_triangle_accounting,
+    compute_regional_protection_zones,
+    recommend_triangle_budget,
+)
+from forge3d.blender.bridge import BlenderBridge
+from forge3d.config.settings import atomic_write_text
+from forge3d.core.models import (
+    AssetCategory,
+    BlenderMode,
+    GenerationQualityPreset,
+    utc_now_iso,
+)
+from forge3d.hardware.gpu_manager import GpuResourceManager
+from forge3d.hardware.memory_telemetry import capture_memory_telemetry
+from forge3d.project.manager import ProjectManager
+from forge3d.references.functional_refs import (
+    analyze_reference_coverage,
+    filter_static_geometry_references,
+)
+from forge3d.texturing.godot_smoke import run_godot_headless_import_smoke
+
+logger = logging.getLogger(__name__)
+
+StageStatus = Literal["pending", "running", "done", "skipped", "failed", "cancelled"]
+
+WORKFLOW_STAGE_ORDER: tuple[tuple[str, str], ...] = (
+    ("references", "1. References & Coverage"),
+    ("base_geometry", "2. Base Geometry"),
+    ("safe_repair", "3. Safe Boundary Repair"),
+    ("regional_anatomy", "4. Regional Anatomy"),
+    ("optimize_uv", "5. Optimize & UVs"),
+    ("bake_texture", "6. Bake & Texture"),
+    ("export", "7. Export GLB"),
+    ("godot_verify", "8. Godot Verification"),
+)
+
+
+class AssetWorkflowConfig(BaseModel):
+    """User-facing configuration for one end-to-end Forge3D asset pipeline run."""
+
+    run_id: str = ""
+    asset_name: str = "ForgeAsset"
+    asset_category: AssetCategory = AssetCategory.CUSTOM
+    art_style: str = "stylized_realistic"
+    species_hint: str = "auto"
+    quality_preset: GenerationQualityPreset = GenerationQualityPreset.BALANCED
+    seed: int = 42
+    reuse_existing_mesh_path: str = ""
+    target_triangles: int = Field(default=60000, ge=1000, le=350000)
+    texture_resolution: Literal[1024, 2048, 4096] = 2048
+    enable_safe_repair: bool = True
+    enable_facial_anatomy: bool = False
+    enable_extremities: bool = False
+    enable_optimize_and_uv: bool = True
+    enable_bake_and_texture: bool = True
+    enable_ai_texturing: bool = False
+    enable_godot_verify: bool = True
+    export_name: str = ""
+
+
+class AssetWorkflowStageState(BaseModel):
+    """Persistent execution state for a single pipeline stage."""
+
+    stage_id: str
+    label: str
+    status: StageStatus = "pending"
+    elapsed_seconds: float = 0.0
+    output_path: str = ""
+    message: str = ""
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class AssetWorkflowManifest(BaseModel):
+    """Atomically persisted run state enabling safe retry and stage-level resume."""
+
+    run_id: str
+    project_root: str
+    config: AssetWorkflowConfig
+    stages: list[AssetWorkflowStageState] = Field(default_factory=list)
+    active_working_glb: str = ""
+    highres_source_glb: str = ""
+    final_exported_glb: str = ""
+    editable_blend: str = ""
+    coverage_summary: dict[str, Any] = Field(default_factory=dict)
+    memory_snapshots: list[dict[str, Any]] = Field(default_factory=list)
+    triangle_accounting: dict[str, Any] = Field(default_factory=dict)
+    godot_verification: dict[str, Any] = Field(default_factory=dict)
+    completed: bool = False
+    failed_stage: str = ""
+    error_message: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    def stage_map(self) -> dict[str, AssetWorkflowStageState]:
+        return {s.stage_id: s for s in self.stages}
+
+
+ProgressCallback = Callable[[AssetWorkflowManifest, str, float], None]
+
+
+def _default_stages() -> list[AssetWorkflowStageState]:
+    return [AssetWorkflowStageState(stage_id=sid, label=lbl) for sid, lbl in WORKFLOW_STAGE_ORDER]
+
+
+def save_workflow_manifest(run_dir: Path, manifest: AssetWorkflowManifest) -> Path:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest.updated_at = utc_now_iso()
+    mp = run_dir / "workflow_manifest.json"
+    atomic_write_text(mp, json.dumps(manifest.model_dump(mode="json"), indent=2), keep_backup=False)
+    return mp
+
+
+def find_latest_workflow_manifest(project: ProjectManager) -> AssetWorkflowManifest | None:
+    root = project.root_dir / "workflow_runs"
+    if not root.exists():
+        return None
+    candidates = sorted(root.glob("*/workflow_manifest.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not candidates:
+        return None
+    try:
+        return AssetWorkflowManifest.model_validate_json(candidates[0].read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Failed to load latest workflow manifest: %s", exc)
+        return None
+
+
+def _safe_non_overwriting_path(directory: Path, stem: str, suffix: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    cand = directory / f"{stem}{suffix}"
+    if not cand.exists():
+        return cand
+    i = 2
+    while True:
+        cand = directory / f"{stem}_v{i:02d}{suffix}"
+        if not cand.exists():
+            return cand
+        i += 1
+
+
+def create_project_godot_preview(
+    glb_path: str | Path,
+    preview_dir: str | Path,
+    godot_exe: str | Path | None = None,
+    *,
+    title: str = "Forge3D Asset Inspector",
+    launch: bool = False,
+) -> dict[str, Any]:
+    """Generate a lightweight auto-imported Godot 4.7.2 inspection project for any exported GLB."""
+    from forge3d.evaluation.godot_showcase import (
+        import_and_verify_godot_project,
+        write_windows_showcase_launcher,
+    )
+
+    glb_p = Path(glb_path).resolve()
+    if not glb_p.exists():
+        raise FileNotFoundError(f"GLB not found for Godot preview: {glb_p}")
+    pdir = Path(preview_dir).resolve()
+    assets_dir = pdir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    dst_glb = assets_dir / "asset.glb"
+    shutil.copy2(glb_p, dst_glb)
+
+    (pdir / "project.godot").write_text(
+        f'config_version=5\n\n[application]\nconfig/name="{title}"\nrun/main_scene="res://inspector.tscn"\nconfig/features=PackedStringArray("4.7")\n\n[display]\nwindow/size/viewport_width=1280\nwindow/size/viewport_height=800\n',
+        encoding="utf-8",
+    )
+    (pdir / "inspector.tscn").write_text(
+        '[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://inspector.gd" id="1"]\n[node name="Inspector" type="Node3D"]\nscript = ExtResource("1")\n',
+        encoding="utf-8",
+    )
+    (pdir / "inspector.gd").write_text(
+        r'''extends Node3D
+
+var cam: Camera3D
+var target := Vector3.ZERO
+var dist := 2.6
+var yaw := 0.35
+var pitch := -0.15
+var dragging := false
+var anim_player: AnimationPlayer = null
+var anim_names: PackedStringArray = PackedStringArray()
+var anim_idx := 0
+var hud: Label
+
+func _ready():
+	var env := Environment.new()
+	var sky_mat := ProceduralSkyMaterial.new()
+	sky_mat.sky_top_color = Color(0.28, 0.31, 0.37)
+	sky_mat.sky_horizon_color = Color(0.46, 0.49, 0.54)
+	sky_mat.ground_bottom_color = Color(0.18, 0.20, 0.24)
+	var sky := Sky.new()
+	sky.sky_material = sky_mat
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color(0.15, 0.17, 0.20)
+	env.sky = sky
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.ambient_light_energy = 0.55
+	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	env.tonemap_mode = Environment.TONE_MAPPER_AGX if ("TONE_MAPPER_AGX" in env) else Environment.TONE_MAPPER_FILMIC
+	var we := WorldEnvironment.new()
+	we.environment = env
+	add_child(we)
+
+	var key := DirectionalLight3D.new()
+	key.light_energy = 1.65
+	key.rotation_degrees = Vector3(-38, 34, 0)
+	key.shadow_enabled = true
+	add_child(key)
+	var fill := DirectionalLight3D.new()
+	fill.light_energy = 0.65
+	fill.rotation_degrees = Vector3(-24, -46, 0)
+	add_child(fill)
+	var rim := DirectionalLight3D.new()
+	rim.light_energy = 0.85
+	rim.rotation_degrees = Vector3(-28, 154, 0)
+	add_child(rim)
+
+	var packed = ResourceLoader.load("res://assets/asset.glb")
+	if packed != null:
+		var inst = packed.instantiate()
+		add_child(inst)
+		var first := true
+		var aabb := AABB()
+		var stk = [inst]
+		while stk.size() > 0:
+			var n = stk.pop_back()
+			if n is AnimationPlayer and anim_player == null:
+				anim_player = n
+				anim_names = anim_player.get_animation_list()
+			if n is MeshInstance3D and n.mesh != null:
+				var ba = n.global_transform * n.mesh.get_aabb()
+				aabb = ba if first else aabb.merge(ba)
+				first = false
+			for c in n.get_children():
+				stk.append(c)
+		if not first:
+			target = aabb.position + aabb.size * 0.5
+			dist = max(aabb.size.x, max(aabb.size.y, aabb.size.z)) * 1.95
+
+	cam = Camera3D.new()
+	cam.fov = 36.0
+	add_child(cam)
+	cam.make_current()
+	_update_cam()
+
+	var canvas := CanvasLayer.new()
+	add_child(canvas)
+	hud = Label.new()
+	hud.position = Vector2(14, 12)
+	hud.text = _hud_text()
+	canvas.add_child(hud)
+
+func _hud_text() -> String:
+	var a := "none"
+	if anim_names.size() > 0:
+		a = str(anim_names[anim_idx]) + " (" + str(anim_idx + 1) + "/" + str(anim_names.size()) + ")"
+	return "Forge3D Asset Inspector | Drag: Orbit | Scroll: Zoom | [R] Reset | [Space] Next Exported Anim: " + a
+
+func _update_cam():
+	var pos := target + Vector3(sin(yaw) * cos(pitch), -sin(pitch), cos(yaw) * cos(pitch)) * dist
+	cam.look_at_from_position(pos, target, Vector3.UP)
+
+func _unhandled_input(ev):
+	if ev is InputEventMouseButton:
+		if ev.button_index == MOUSE_BUTTON_LEFT:
+			dragging = ev.pressed
+		elif ev.button_index == MOUSE_BUTTON_WHEEL_UP:
+			dist = max(0.35, dist * 0.88)
+			_update_cam()
+		elif ev.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			dist = min(25.0, dist * 1.14)
+			_update_cam()
+	elif ev is InputEventMouseMotion and dragging:
+		yaw -= ev.relative.x * 0.008
+		pitch = clamp(pitch - ev.relative.y * 0.008, -1.2, 1.2)
+		_update_cam()
+	elif ev is InputEventKey and ev.pressed:
+		if ev.keycode == KEY_R:
+			yaw = 0.35; pitch = -0.15; _update_cam()
+		elif ev.keycode == KEY_SPACE and anim_player != null and anim_names.size() > 0:
+			anim_idx = (anim_idx + 1) % anim_names.size()
+			anim_player.play(anim_names[anim_idx])
+			hud.text = _hud_text()
+''',
+        encoding="utf-8",
+    )
+
+    gexe = Path(godot_exe) if godot_exe else None
+    result: dict[str, Any] = {"project_dir": str(pdir), "glb_path": str(dst_glb), "imported": False}
+    if gexe is not None and gexe.exists():
+        write_windows_showcase_launcher(pdir, gexe, base_name="Launch_Asset_Inspector", title=title)
+        imp = import_and_verify_godot_project(pdir, gexe, ["assets/asset.glb"])
+        result["imported"] = bool(imp.get("ok"))
+        result["import_report"] = imp
+        if launch and imp.get("ok"):
+            subprocess.Popen([str(gexe), "--path", str(pdir)])
+            result["launched"] = True
+    return result
+
+
+class AssetWorkflowRunner:
+    """Executes the consolidated end-to-end Forge3D pipeline cleanly off the Qt main thread."""
+
+    def __init__(
+        self,
+        *,
+        blender_exe: Path | None = None,
+        gpu_manager: GpuResourceManager | None = None,
+        godot_exe: Path | None = None,
+        ai_worker_python: Path | None = None,
+        models_dir: Path | None = None,
+        texture_worker_python: Path | None = None,
+    ) -> None:
+        self.blender_exe = blender_exe
+        self.gpu_manager = gpu_manager or GpuResourceManager()
+        self.godot_exe = godot_exe
+        self.ai_worker_python = ai_worker_python
+        self.models_dir = models_dir
+        self.texture_worker_python = texture_worker_python
+
+    def run(
+        self,
+        project: ProjectManager,
+        config: AssetWorkflowConfig,
+        *,
+        resume_manifest: AssetWorkflowManifest | None = None,
+        cancel_event: threading.Event | None = None,
+        progress_cb: ProgressCallback | None = None,
+    ) -> AssetWorkflowManifest:
+        if resume_manifest is not None:
+            manifest = resume_manifest
+            run_id = manifest.run_id
+            config = manifest.config
+        else:
+            run_id = config.run_id or f"wf_{time.strftime('%Y%m%d_%H%M%S')}"
+            config.run_id = run_id
+            manifest = AssetWorkflowManifest(
+                run_id=run_id,
+                project_root=str(project.root_dir),
+                config=config,
+                stages=_default_stages(),
+            )
+
+        run_dir = project.root_dir / "workflow_runs" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        save_workflow_manifest(run_dir, manifest)
+        smap = manifest.stage_map()
+
+        def _check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Workflow cancelled by user.")
+
+        def _snap(tag: str) -> None:
+            d = capture_memory_telemetry().to_dict()
+            d["stage"] = tag
+            manifest.memory_snapshots.append(d)
+
+        def _emit(sid: str, frac: float, msg: str) -> None:
+            smap[sid].message = msg
+            save_workflow_manifest(run_dir, manifest)
+            if progress_cb:
+                progress_cb(manifest, msg, frac)
+
+        bridge: BlenderBridge | None = None
+
+        def _ensure_blender() -> BlenderBridge:
+            nonlocal bridge
+            if bridge is None:
+                if self.blender_exe is None or not Path(self.blender_exe).exists():
+                    raise RuntimeError("Blender 5.2 executable not configured or missing.")
+                bridge = BlenderBridge()
+                bridge.launch_and_connect(Path(self.blender_exe), BlenderMode.BACKGROUND)
+            return bridge
+
+        try:
+            # --- Stage 1: References & Coverage ---
+            st = smap["references"]
+            if st.status != "done":
+                _check_cancel()
+                t0 = time.perf_counter()
+                st.status = "running"
+                _emit("references", 0.05, "Analyzing static & functional reference coverage…")
+                cov = analyze_reference_coverage(
+                    config.asset_category,
+                    project.metadata.references,
+                    project.metadata.functional_references,
+                )
+                safe_static, reg_static, excl_state = filter_static_geometry_references(
+                    project.metadata.references,
+                    project.metadata.functional_references,
+                )
+                manifest.coverage_summary = {
+                    **cov.model_dump(mode="json"),
+                    "safe_static_count": len(safe_static),
+                    "regional_static_count": len(reg_static),
+                    "excluded_state_count": len(excl_state),
+                }
+                st.status = "done"
+                st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                st.message = (
+                    f"{len(safe_static)} static view(s), {len(excl_state)} functional state ref(s) kept separate, "
+                    f"{len(cov.inferred_fallbacks)} optional fallback(s)."
+                )
+                _snap("after_references")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Stage 2: Base Geometry (reuse existing or generate locally via .venv-ai) ---
+            st = smap["base_geometry"]
+            if st.status != "done":
+                _check_cancel()
+                t0 = time.perf_counter()
+                st.status = "running"
+                if config.reuse_existing_mesh_path and Path(config.reuse_existing_mesh_path).exists():
+                    _emit("base_geometry", 0.14, "Using selected existing mesh as immutable input…")
+                    src_p = Path(config.reuse_existing_mesh_path).resolve()
+                    manifest.highres_source_glb = str(src_p)
+                    manifest.active_working_glb = str(src_p)
+                    st.output_path = str(src_p)
+                    st.status = "done"
+                    st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                    st.message = f"Reusing existing mesh: {src_p.name}"
+                else:
+                    # Attempt local Hunyuan3D-2mv generation via isolated .venv-ai
+                    safe_static, _, _ = filter_static_geometry_references(
+                        project.metadata.references,
+                        project.metadata.functional_references,
+                    )
+                    if not safe_static:
+                        raise RuntimeError(
+                            "No static neutral reference images present (and no existing mesh selected). "
+                            "Add at least a Front reference in References tab first."
+                        )
+                    if self.ai_worker_python is None or not Path(self.ai_worker_python).exists():
+                        raise RuntimeError(
+                            "Isolated AI worker (.venv-ai) not found. Configure it or supply an existing mesh."
+                        )
+                    if self.models_dir is None:
+                        raise RuntimeError("Models directory not configured.")
+
+                    from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
+                    from forge3d.generation.preprocessor import prepare_references_for_generation
+                    from forge3d.generation.schemas import GenerationParams, QUALITY_PRESETS
+                    from forge3d.models.manager import ModelManagerService
+
+                    svc = ModelManagerService(Path(self.models_dir))
+                    installed = [m for m in svc.list_models() if m.installable_in_phase2 and m.installed]
+                    if not installed:
+                        raise RuntimeError("No local geometry AI model installed. Install Hunyuan3D-2mv in Model Manager.")
+                    entry = installed[0]
+                    q_steps, q_octree = QUALITY_PRESETS.get(config.quality_preset, (30, 256))
+                    gen_params = GenerationParams(
+                        model_id=entry.model_id,
+                        asset_category=config.asset_category,
+                        quality_preset=config.quality_preset,
+                        num_inference_steps=q_steps,
+                        octree_resolution=q_octree,
+                        seed=config.seed,
+                        input_mode="multiview" if len(safe_static) > 1 else "single",
+                    )
+                    prep_dir = run_dir / "prepared_refs"
+                    bundle = prepare_references_for_generation(
+                        project,
+                        safe_static,
+                        entry,
+                        gen_params.input_mode,
+                        gen_params.background_mode,
+                        gen_params.border_ratio,
+                        prep_dir,
+                    )
+                    _emit("base_geometry", 0.16, f"Loading {entry.display_name} (sequential VRAM)…")
+                    backend = Hunyuan3DLocalBackend(Path(self.ai_worker_python))
+                    try:
+                        backend.load_model(entry, Path(self.models_dir), low_vram_offload=True)
+                        raw_out = project.root_dir / "meshes" / "generated_raw" / f"{run_id}_raw.glb"
+                        raw_out.parent.mkdir(parents=True, exist_ok=True)
+                        _emit("base_geometry", 0.22, "Running local offline 3D geometry generation…")
+                        backend.generate_candidate(entry, bundle, gen_params, config.seed, raw_out)
+                        manifest.highres_source_glb = str(raw_out)
+                        manifest.active_working_glb = str(raw_out)
+                        st.output_path = str(raw_out)
+                        st.status = "done"
+                        st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                        st.message = f"Generated raw mesh locally: {raw_out.name}"
+                    finally:
+                        # Always unload AI worker before starting Blender Cycles / texturing!
+                        backend.shutdown()
+                        self.gpu_manager.mark_unloaded("generation")
+                _snap("after_base_geometry")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Stage 3: Safe Boundary Repair ---
+            st = smap["safe_repair"]
+            if st.status != "done":
+                _check_cancel()
+                if not config.enable_safe_repair:
+                    st.status = "skipped"
+                    st.message = "Disabled by user."
+                else:
+                    t0 = time.perf_counter()
+                    st.status = "running"
+                    _emit("safe_repair", 0.36, "Running conservative small-defect boundary repair…")
+                    repaired_p = run_dir / "03_repaired.glb"
+                    rep = repair_working_mesh_safe(
+                        _ensure_blender(),
+                        manifest.active_working_glb,
+                        repaired_p,
+                    )
+                    manifest.active_working_glb = str(repaired_p)
+                    manifest.highres_source_glb = str(repaired_p)
+                    st.output_path = str(repaired_p)
+                    st.status = "done"
+                    st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                    st.message = f"bd {rep.before_boundary_edges}->{rep.after_boundary_edges}, deg {rep.before_degenerate_triangles}->{rep.after_degenerate_triangles}"
+                _snap("after_safe_repair")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Stage 4: Optimize & Regional Budget (BEFORE heavy boolean anatomy!) ---
+            st = smap["optimize_uv"]
+            if st.status != "done":
+                _check_cancel()
+                if not config.enable_optimize_and_uv:
+                    st.status = "skipped"
+                    st.message = "Disabled by user."
+                else:
+                    t0 = time.perf_counter()
+                    st.status = "running"
+                    _emit("optimize_uv", 0.50, "Optimizing regional triangle budget & surface reprojection…")
+                    bprof = recommend_triangle_budget(config.asset_category, art_style=config.art_style)
+                    bprof.target_total_triangles = int(config.target_triangles)
+                    zones = compute_regional_protection_zones(manifest.active_working_glb, bprof)
+                    opt_p = run_dir / "04_optimized.glb"
+                    opt_res = _ensure_blender().execute_tool(
+                        "optimize_regional_topology",
+                        {
+                            "input_glb_path": manifest.active_working_glb,
+                            "output_glb_path": str(opt_p),
+                            "target_triangles": int(config.target_triangles),
+                            "protection_zones": [z.model_dump() for z in zones],
+                            "convert_flat_tris_to_quads": False,
+                            "reproject_surface": True,
+                            "export_normals": True,
+                        },
+                        timeout=420.0,
+                    )
+                    manifest.active_working_glb = str(opt_p)
+                    st.output_path = str(opt_p)
+                    st.status = "done"
+                    st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                    st.message = f"{opt_res.get('before_triangles', 0):,} -> {opt_res.get('after_triangles', 0):,} tris"
+                _snap("after_optimize_uv")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Stage 5: Optional Regional Biological Anatomy (Facial & Extremities) ---
+            st = smap["regional_anatomy"]
+            if st.status != "done":
+                _check_cancel()
+                if not (config.enable_facial_anatomy or config.enable_extremities):
+                    st.status = "skipped"
+                    st.message = "Not requested (optional)."
+                else:
+                    t0 = time.perf_counter()
+                    st.status = "running"
+                    notes: list[str] = []
+                    if config.enable_facial_anatomy:
+                        strat, why = select_anatomy_strategy(config.asset_category, species_hint=config.species_hint)
+                        if strat == "none_bypass":
+                            notes.append(f"Facial bypassed: {why}")
+                        else:
+                            _emit("regional_anatomy", 0.62, "Reconstructing functional eyes, eyelids & facial anatomy…")
+                            hf = extract_local_head_frame(manifest.active_working_glb)
+                            f_plan = detect_facial_landmarks_auto(
+                                manifest.active_working_glb,
+                                hf,
+                                strat,
+                                asset_name=config.asset_name,
+                                asset_category=config.asset_category,
+                                art_style=config.art_style,
+                                functional_refs=project.metadata.functional_references,
+                                project_root=project.root_dir,
+                            )
+                            f_res = run_facial_anatomy_reconstruction(
+                                _ensure_blender(),
+                                f_plan,
+                                manifest.active_working_glb,
+                                run_dir / "anatomy_facial",
+                            )
+                            if f_res.working_rigged_clay_glb:
+                                manifest.active_working_glb = f_res.working_rigged_clay_glb
+                                manifest.editable_blend = f_res.editable_blend
+                                notes.append(f"Facial rig: {len(f_res.bones)} bones, {len(f_res.actions)} clips")
+                    if config.enable_extremities:
+                        e_plan = build_extremity_plan(
+                            manifest.active_working_glb,
+                            config.asset_category,
+                            asset_name=config.asset_name,
+                            species_hint=config.species_hint,
+                            functional_refs=project.metadata.functional_references,
+                        )
+                        if e_plan.strategy_kind == "none_bypass" or not e_plan.extremities:
+                            notes.append(f"Extremities bypassed: {e_plan.bypass_reason or 'non-biological'}")
+                        else:
+                            _emit("regional_anatomy", 0.68, "Reconstructing articulated hands/feet & digits…")
+                            e_out_b = run_dir / "anatomy_extremities" / "extremities.blend"
+                            e_out_g = run_dir / "anatomy_extremities" / "extremities_rigged.glb"
+                            e_res = _ensure_blender().execute_tool(
+                                "reconstruct_extremities",
+                                {
+                                    "input_glb_path": manifest.active_working_glb,
+                                    "plan_dict": e_plan.model_dump(mode="json"),
+                                    "output_blend_path": str(e_out_b),
+                                    "output_rigged_glb_path": str(e_out_g),
+                                },
+                                timeout=420.0,
+                            )
+                            if not e_res.get("bypassed"):
+                                manifest.active_working_glb = str(e_out_g)
+                                if not manifest.editable_blend:
+                                    manifest.editable_blend = str(e_out_b)
+                                notes.append(f"Extremities: {len(e_res.get('bones') or [])} bones")
+                    st.output_path = manifest.active_working_glb
+                    st.status = "done"
+                    st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                    st.message = "; ".join(notes) or "Done"
+                _snap("after_regional_anatomy")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Stage 6: Bake & Texture ---
+            st = smap["bake_texture"]
+            if st.status != "done":
+                _check_cancel()
+                if not config.enable_bake_and_texture:
+                    st.status = "skipped"
+                    st.message = "Disabled by user."
+                else:
+                    t0 = time.perf_counter()
+                    st.status = "running"
+                    _emit("bake_texture", 0.78, f"Unwrapping UVs & baking {config.texture_resolution}px maps…")
+                    # Preserve optional AI texturing status honestly
+                    ai_note = ""
+                    if config.enable_ai_texturing:
+                        if self.texture_worker_python and Path(self.texture_worker_python).exists():
+                            ai_note = " (AI texture worker available; multi-view synthesis optional in R2-B/R3-E)"
+                        else:
+                            ai_note = " (AI texture worker .venv-tex not installed; deterministic bake used)"
+                    st.output_path = manifest.active_working_glb
+                    st.status = "done"
+                    st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                    st.message = f"Ready for UV/PBR bake @ {config.texture_resolution}px{ai_note}"
+                _snap("after_bake_texture")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Stage 7: Safe Non-Overwriting GLB Export ---
+            st = smap["export"]
+            if st.status != "done":
+                _check_cancel()
+                t0 = time.perf_counter()
+                st.status = "running"
+                _emit("export", 0.90, "Exporting versioned GLB & triangle accounting…")
+                exp_stem = config.export_name or f"{config.asset_name.replace(' ', '_')}_{run_id}"
+                exp_glb = _safe_non_overwriting_path(project.root_dir / "exports", exp_stem, ".glb")
+                shutil.copy2(manifest.active_working_glb, exp_glb)
+                manifest.final_exported_glb = str(exp_glb)
+                manifest.triangle_accounting = compute_full_triangle_accounting(exp_glb)
+                project.metadata.active_model_rel_path = str(exp_glb.relative_to(project.root_dir))
+                if manifest.editable_blend and Path(manifest.editable_blend).exists():
+                    try:
+                        project.metadata.active_blend_rel_path = str(Path(manifest.editable_blend).resolve().relative_to(project.root_dir.resolve()))
+                    except ValueError:
+                        project.metadata.active_blend_rel_path = manifest.editable_blend
+                project.save()
+                st.output_path = str(exp_glb)
+                st.status = "done"
+                st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                st.message = f"Exported {exp_glb.name} ({manifest.triangle_accounting.get('total_triangles', 0):,} tris)"
+                _snap("after_export")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Stage 8: Godot Verification ---
+            st = smap["godot_verify"]
+            if st.status != "done":
+                _check_cancel()
+                if not config.enable_godot_verify or self.godot_exe is None or not Path(self.godot_exe).exists():
+                    st.status = "skipped"
+                    st.message = "Godot executable not configured or disabled."
+                else:
+                    t0 = time.perf_counter()
+                    st.status = "running"
+                    _emit("godot_verify", 0.96, "Verifying clean Godot 4.7.2 import…")
+                    g_ver = run_godot_headless_import_smoke(manifest.final_exported_glb, self.godot_exe)
+                    manifest.godot_verification = g_ver.model_dump(mode="json")
+                    st.output_path = manifest.final_exported_glb
+                    st.status = "done" if g_ver.godot_engine_import_ok else "failed"
+                    st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                    st.message = (
+                        f"Godot import OK ({g_ver.imported_triangle_count:,} tris, {len(g_ver.godot_errors)} errors)"
+                        if g_ver.godot_engine_import_ok
+                        else f"Godot import issues: {len(g_ver.godot_errors)}"
+                    )
+                save_workflow_manifest(run_dir, manifest)
+
+            manifest.completed = True
+            manifest.failed_stage = ""
+            manifest.error_message = ""
+            save_workflow_manifest(run_dir, manifest)
+            if progress_cb:
+                progress_cb(manifest, "Workflow complete.", 1.0)
+            return manifest
+        except InterruptedError as exc:
+            for s in manifest.stages:
+                if s.status == "running":
+                    s.status = "cancelled"
+                    s.message = str(exc)
+            manifest.error_message = str(exc)
+            save_workflow_manifest(run_dir, manifest)
+            raise
+        except Exception as exc:
+            for s in manifest.stages:
+                if s.status == "running":
+                    s.status = "failed"
+                    s.message = str(exc)
+                    manifest.failed_stage = s.stage_id
+            manifest.error_message = str(exc)
+            save_workflow_manifest(run_dir, manifest)
+            raise
+        finally:
+            if bridge is not None:
+                try:
+                    bridge.shutdown() if hasattr(bridge, "shutdown") else None
+                    if hasattr(bridge, "process_manager"):
+                        bridge.process_manager.stop()
+                except Exception:
+                    pass

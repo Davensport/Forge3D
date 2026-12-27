@@ -33,6 +33,11 @@ from forge3d.core.models import (
     ReferenceSlotType,
 )
 from forge3d.project.manager import ProjectManager
+from forge3d.references.functional_refs import (
+    analyze_reference_coverage,
+    import_functional_reference,
+    remove_functional_reference,
+)
 from forge3d.references.processor import (
     check_reference_consistency,
     import_reference_file,
@@ -272,6 +277,71 @@ class LeftPanel(QFrame):
 
         self.ref_scroll = _ResponsiveRefScrollArea(cards)
         v.addWidget(self.ref_scroll, 1)
+
+        # Compact collapsible optional Regional & Functional State Refs drawer
+        self.func_toggle_btn = QPushButton("▸ Regional & State Refs (Optional)")
+        self.func_toggle_btn.setCheckable(True)
+        self.func_toggle_btn.setChecked(False)
+        self.func_toggle_btn.setStyleSheet("text-align: left; font-weight: 600; font-size: 8pt;")
+        self.func_toggle_btn.toggled.connect(self._on_toggle_func_drawer)
+        v.addWidget(self.func_toggle_btn)
+
+        self.func_drawer = QFrame()
+        self.func_drawer.setObjectName("card")
+        self.func_drawer.setVisible(False)
+        fd = QVBoxLayout(self.func_drawer)
+        fd.setContentsMargins(6, 5, 6, 5)
+        fd.setSpacing(4)
+
+        fd_note = QLabel("Optional close-ups & articulated states (kept separate from static multi-view gen).")
+        fd_note.setObjectName("muted")
+        fd_note.setWordWrap(True)
+        fd.addWidget(fd_note)
+
+        row_sel = QHBoxLayout()
+        self.func_region_combo = QComboBox()
+        for r_lbl in ("head", "eyes", "mouth", "hands", "feet", "armor", "mechanism", "interior"):
+            self.func_region_combo.addItem(r_lbl, r_lbl)
+        self.func_state_combo = QComboBox()
+        for st_lbl in (
+            "eye_closeup",
+            "eyes_closed",
+            "mouth_open",
+            "mouth_interior",
+            "teeth_tongue",
+            "hand_palm",
+            "hand_back",
+            "foot_detail",
+            "armor_accessory",
+            "mechanical_open",
+            "mechanical_closed",
+            "internal_cutaway",
+        ):
+            self.func_state_combo.addItem(st_lbl, st_lbl)
+        row_sel.addWidget(self.func_region_combo, 1)
+        row_sel.addWidget(self.func_state_combo, 1)
+        fd.addLayout(row_sel)
+
+        row_btn = QHBoxLayout()
+        b_add_f = QPushButton("Load Ref…")
+        b_rm_f = QPushButton("Remove")
+        b_add_f.setObjectName("cardBtn")
+        b_rm_f.setObjectName("cardBtn")
+        b_add_f.clicked.connect(self._on_add_functional_ref)
+        b_rm_f.clicked.connect(self._on_remove_functional_ref)
+        row_btn.addWidget(b_add_f)
+        row_btn.addWidget(b_rm_f)
+        fd.addLayout(row_btn)
+
+        self.func_cov_lbl = QLabel("Coverage: —")
+        self.func_cov_lbl.setObjectName("secondary")
+        self.func_cov_lbl.setWordWrap(True)
+        fd.addWidget(self.func_cov_lbl)
+
+        self.func_list = QListWidget()
+        self.func_list.setMaximumHeight(92)
+        fd.addWidget(self.func_list)
+        v.addWidget(self.func_drawer)
         return wrapper
 
     def _build_assets_tab(self) -> QWidget:
@@ -371,6 +441,58 @@ class LeftPanel(QFrame):
             self.warnings_lbl.setVisible(True)
         else:
             self.warnings_lbl.setVisible(False)
+        self.refresh_functional_references()
+
+    def _on_toggle_func_drawer(self, checked: bool) -> None:
+        self.func_drawer.setVisible(checked)
+        self.func_toggle_btn.setText(
+            ("▾ " if checked else "▸ ") + "Regional & State Refs (Optional)"
+        )
+
+    def refresh_functional_references(self) -> None:
+        self.func_list.clear()
+        if self._project is None:
+            self.func_cov_lbl.setText("Coverage: open a project")
+            return
+        frefs = self._project.metadata.functional_references
+        cov = analyze_reference_coverage(
+            self._project.metadata.asset_category,
+            self._project.metadata.references,
+            frefs,
+        )
+        self.func_cov_lbl.setText(
+            f"Added: {len(frefs)} | Optional inferred fallbacks: {len(cov.inferred_fallbacks)}"
+        )
+        for item in frefs:
+            li = QListWidgetItem(f"{item.region_tag}:{item.state_tag} [{item.source_kind}] {item.source_filename}")
+            li.setData(Qt.ItemDataRole.UserRole, item.id)
+            self.func_list.addItem(li)
+
+    def _on_add_functional_ref(self) -> None:
+        if self._project is None:
+            QMessageBox.information(self, "No Project", "Create or open a project first.")
+            return
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Select Regional / State Reference", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not p:
+            return
+        reg = str(self.func_region_combo.currentData() or "head")
+        st = str(self.func_state_combo.currentData() or "eye_closeup")
+        import_functional_reference(self._project, p, region_tag=reg, state_tag=st)  # type: ignore[arg-type]
+        self.refresh_functional_references()
+        self.references_changed.emit()
+
+    def _on_remove_functional_ref(self) -> None:
+        if self._project is None:
+            return
+        cur = self.func_list.currentItem()
+        if cur is None:
+            return
+        rid = str(cur.data(Qt.ItemDataRole.UserRole) or "")
+        if rid and remove_functional_reference(self._project, rid):
+            self.refresh_functional_references()
+            self.references_changed.emit()
 
     def refresh_assets(self) -> None:
         self.assets_list.clear()

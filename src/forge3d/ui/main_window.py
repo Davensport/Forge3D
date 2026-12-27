@@ -485,6 +485,14 @@ class MainWindow(QMainWindow):
         self.viewport_panel.viewport.model_loaded.connect(self.right_panel.update_mesh_stats)
 
         rp = self.right_panel
+        wp = rp.workflow_panel
+        wp.run_workflow_requested.connect(self.start_asset_workflow)
+        wp.resume_workflow_requested.connect(self.resume_asset_workflow)
+        wp.cancel_workflow_requested.connect(self.cancel_asset_workflow)
+        wp.load_in_viewport_requested.connect(self._load_asset_path)
+        wp.inspect_in_godot_requested.connect(self._inspect_glb_in_godot)
+        wp.open_in_blender_requested.connect(self._open_file_in_live_blender)
+        wp.open_exports_requested.connect(self._open_project_exports_dir)
         rp.launch_live_clicked.connect(lambda: self.launch_blender(BlenderMode.LIVE))
         rp.launch_bg_clicked.connect(lambda: self.launch_blender(BlenderMode.BACKGROUND))
         rp.run_potion_demo_clicked.connect(self.run_potion_bottle_demo)
@@ -2828,6 +2836,143 @@ class MainWindow(QMainWindow):
             )
 
         self._run_bg_task("Export Modular GLB", _work, _ok, lambda e, tb: self._show_error("Export Failed", RuntimeError(e), tb))
+
+    # ------------------------------------------------------------------
+    # End-to-End Consolidated Asset Workflow (`Pipeline` tab)
+    # ------------------------------------------------------------------
+    def _build_workflow_runner(self):
+        from forge3d.pipeline.asset_workflow import AssetWorkflowRunner
+
+        root_dir = Path(__file__).resolve().parents[3]
+        bl_exe = Path(self.settings.blender_executable) if self.settings.blender_executable else None
+        if bl_exe is None or not bl_exe.exists():
+            from forge3d.blender.detector import detect_blender_installations
+
+            insts = detect_blender_installations()
+            bl_exe = Path(insts[0].executable) if insts else None
+        godot_exe = Path(self.settings.godot_executable) if getattr(self.settings, "godot_executable", "") else None
+        if godot_exe is None or not godot_exe.exists():
+            from forge3d.evaluation.godot_showcase import GODOT_DEFAULT_EXE
+
+            godot_exe = GODOT_DEFAULT_EXE if GODOT_DEFAULT_EXE.exists() else None
+        ai_py = root_dir / ".venv-ai" / "Scripts" / "python.exe"
+        tex_py = root_dir / ".venv-tex" / "Scripts" / "python.exe"
+        return AssetWorkflowRunner(
+            blender_exe=bl_exe,
+            gpu_manager=self.gpu_manager,
+            godot_exe=godot_exe,
+            ai_worker_python=ai_py if ai_py.exists() else None,
+            models_dir=Path(self.settings.models_dir) if self.settings.models_dir else None,
+            texture_worker_python=tex_py if tex_py.exists() else None,
+        )
+
+    def start_asset_workflow(self, cfg) -> None:
+        self._launch_asset_workflow(cfg, resume_manifest=None)
+
+    def resume_asset_workflow(self, manifest) -> None:
+        self._launch_asset_workflow(manifest.config, resume_manifest=manifest)
+
+    def _launch_asset_workflow(self, cfg, resume_manifest=None) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project before running the workflow.")
+            return
+        wp = self.right_panel.workflow_panel
+        proj = self.project
+        cancel_ev = threading.Event()
+        self._workflow_cancel_event = cancel_ev
+        wp.set_running(True)
+        wp.set_status_message("Starting local workflow…", 0.02)
+
+        def _work():
+            runner = self._build_workflow_runner()
+            return runner.run(
+                proj,
+                cfg,
+                resume_manifest=resume_manifest,
+                cancel_event=cancel_ev,
+                progress_cb=lambda m, msg, frac: QTimer.singleShot(
+                    0, lambda m=m, msg=msg, frac=frac: (wp.apply_manifest(m, frac), wp.set_status_message(msg, frac))
+                ),
+            )
+
+        def _ok(manifest) -> None:
+            wp.set_running(False)
+            wp.apply_manifest(manifest, 1.0)
+            self.left_panel.refresh_assets()
+            if manifest.final_exported_glb and Path(manifest.final_exported_glb).exists():
+                self._load_asset_path(manifest.final_exported_glb)
+            self.statusBar().showMessage(f"Workflow completed: {Path(manifest.final_exported_glb).name}", 6000)
+
+        def _err(err_msg: str, tb: str) -> None:
+            wp.set_running(False)
+            from forge3d.pipeline.asset_workflow import find_latest_workflow_manifest
+
+            lm = find_latest_workflow_manifest(proj)
+            if lm is not None:
+                wp.apply_manifest(lm)
+            if "cancelled" not in err_msg.lower():
+                self._show_error("Workflow Stopped", RuntimeError(err_msg), tb)
+
+        self._run_bg_task("End-to-End Asset Workflow", _work, _ok, _err)
+
+    def cancel_asset_workflow(self) -> None:
+        ev = getattr(self, "_workflow_cancel_event", None)
+        if ev is not None:
+            ev.set()
+            self.statusBar().showMessage("Cancelling workflow at next stage boundary…", 4000)
+
+    def _inspect_glb_in_godot(self, glb_path: str) -> None:
+        if self.project is None:
+            return
+        from forge3d.evaluation.godot_showcase import GODOT_DEFAULT_EXE
+        from forge3d.pipeline.asset_workflow import create_project_godot_preview
+
+        gexe = Path(self.settings.godot_executable) if getattr(self.settings, "godot_executable", "") else GODOT_DEFAULT_EXE
+        if not gexe.exists():
+            QMessageBox.information(self, "Godot Not Found", f"Configure Godot 4.7.2 in Settings (checked {gexe}).")
+            return
+        preview_dir = self.project.root_dir / "exports" / "godot_preview"
+        self.statusBar().showMessage("Preparing auto-imported Godot 4.7.2 inspector…", 5000)
+
+        def _work():
+            return create_project_godot_preview(glb_path, preview_dir, gexe, launch=True)
+
+        def _ok(res: dict[str, Any]) -> None:
+            if res.get("launched"):
+                self.statusBar().showMessage("Godot 4.7.2 Inspector launched.", 5000)
+            else:
+                self._show_error("Godot Inspector Failed", RuntimeError(str(res.get("import_report") or res)))
+
+        self._run_bg_task("Launch Godot Inspector", _work, _ok, lambda e, tb: self._show_error("Godot Inspector Failed", RuntimeError(e), tb))
+
+    def _open_file_in_live_blender(self, file_path: str) -> None:
+        bl_exe = Path(self.settings.blender_executable) if self.settings.blender_executable else None
+        if bl_exe is None or not bl_exe.exists():
+            from forge3d.blender.detector import detect_blender_installations
+
+            insts = detect_blender_installations()
+            bl_exe = Path(insts[0].executable) if insts else None
+        if bl_exe is None:
+            QMessageBox.information(self, "Blender Not Found", "Configure Blender 5.2 in Settings first.")
+            return
+        import subprocess
+
+        p = Path(file_path).resolve()
+        if p.suffix.lower() == ".blend":
+            subprocess.Popen([str(bl_exe), str(p)])
+        else:
+            self.launch_blender(BlenderMode.LIVE)
+            self._import_candidate_into_blender(str(p))
+
+    def _open_project_exports_dir(self) -> None:
+        if self.project is None:
+            return
+        exp_dir = self.project.root_dir / "exports"
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        import os
+
+        if hasattr(os, "startfile"):
+            os.startfile(str(exp_dir))  # type: ignore[attr-defined]
 
     def _show_error(self, title: str, exc: Exception, tb_text: str = "") -> None:
         logger.error("%s: %s\n%s", title, exc, tb_text or traceback.format_exc())
