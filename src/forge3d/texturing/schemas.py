@@ -401,6 +401,34 @@ class MaterialZoneSpec(BaseModel):
     priority: int = Field(default=10, ge=0, le=100)
 
 
+MaterialStyleMode = Literal["stylized", "realistic"]
+AoPolicy = Literal["full_baked", "reference_projected", "blend_custom", "none"]
+AssetMaterialHint = Literal[
+    "auto",
+    "organic_character",
+    "organic_creature",
+    "hard_surface_prop",
+    "architecture",
+    "vegetation",
+]
+
+
+class StylizedMaterialConfig(BaseModel):
+    """Reusable, asset-agnostic style & AO policy configuration for PBR synthesis."""
+
+    style_mode: MaterialStyleMode = "stylized"
+    ao_policy: AoPolicy = "reference_projected"
+    ao_observed_strength: float = Field(default=0.22, ge=0.0, le=1.0)
+    ao_unseen_strength: float = Field(default=0.65, ge=0.0, le=1.0)
+    ao_floor: float = Field(default=0.58, ge=0.0, le=1.0)
+    normal_strength: float = Field(default=0.78, ge=0.0, le=2.0)
+    shadow_lift_floor_l: float = Field(default=16.0, ge=0.0, le=45.0)
+    max_metallic_cap: float = Field(default=0.88, ge=0.0, le=1.0)
+    min_dielectric_roughness: float = Field(default=0.44, ge=0.05, le=0.95)
+    enable_auto_zone_inference: bool = True
+    asset_hint: AssetMaterialHint = "auto"
+
+
 class MaterialZoneConfig(BaseModel):
     """Editable collection of material zones for an asset or component."""
 
@@ -413,6 +441,7 @@ class MaterialZoneConfig(BaseModel):
     specular_invariant_metals: bool = True
     metal_luma_weight: float = Field(default=0.45, ge=0.1, le=1.0)
     pbr_boundary_feather_sigma: float = Field(default=1.2, ge=0.0, le=4.0)
+    style_config: StylizedMaterialConfig | None = None
 
 
 class ProjectionConfig(BaseModel):
@@ -445,6 +474,17 @@ class ProjectionConfig(BaseModel):
     use_edge_aware_registration: bool = True
     use_analytical_uv_raster: bool = True
     occluder_objects: list[str] = Field(default_factory=list)
+    # R1 primary-reference preservation & constrained DIS optical flow
+    primary_view_name: str = "front"
+    primary_view_preservation: bool = False
+    primary_ownership_min_ndotv: float = Field(default=0.28, ge=0.05, le=0.85)
+    primary_transition_width: float = Field(default=0.14, ge=0.02, le=0.45)
+    primary_disagreement_reject_de: float = Field(default=14.0, ge=3.0, le=60.0)
+    seam_gradient_avoidance: float = Field(default=0.35, ge=0.0, le=1.0)
+    enable_dis_flow_registration: bool = False
+    dis_flow_max_px: float = Field(default=10.0, ge=1.0, le=32.0)
+    dis_flow_max_fb_err_px: float = Field(default=2.5, ge=0.5, le=10.0)
+    dis_flow_min_jacobian: float = Field(default=0.40, ge=0.1, le=0.9)
 
 
 class TexturingCoverageMetrics(BaseModel):
@@ -476,6 +516,9 @@ class ComponentTexturingResult(BaseModel):
     coverage: TexturingCoverageMetrics = Field(default_factory=TexturingCoverageMetrics)
     zone_pixel_shares_pct: dict[str, float] = Field(default_factory=dict)
     zone_config_path: str = ""
+    normal_strength_used: float = 1.0
+    ao_policy_used: str = "full_baked"
+    style_mode_used: str = "realistic"
     elapsed_seconds: float = 0.0
     reused_cached_component: bool = False
 

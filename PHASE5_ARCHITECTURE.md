@@ -1,6 +1,13 @@
 # Forge3D Phase 5 Architecture — High-to-Low Baking, UV Generation, Reference-Based Texturing, PBR Materials & Initial Game-Ready Asset Preparation
 
-> **Status**: **Milestones 5A.1–5A.2 Complete & Verified — Milestones 5A.3–5A.4 Pending User Approval**  
+> **Post-Audit Reconciliation Notice (2026-12-27 — R0)**: Pending milestones originally listed below have been re-sequenced per the approved revised roadmap in [`ROADMAP.md`](ROADMAP.md) and [`FORGE3D_TECHNICAL_AUDIT.md`](FORGE3D_TECHNICAL_AUDIT.md):
+> - **5A.1–5A.2.1** → Completed & preserved as historical baseline (`c115733`, `9e386e1`, `61df7b8`).
+> - **5A.3** (Interactive Texture Studio UI) → **Deferred to R7** (Decision D9).
+> - **5A.4** (AI Delighting / MV-Adapter) → **R2 Comparison Plan** ([`R2_AI_TEXTURING_PREP.md`](R2_AI_TEXTURING_PREP.md), installs pending approval).
+> - **4.5C** (Component Libraries / Decomposition) → **R6**.
+> - **5B–9** → **R3–R8+**.
+>
+> **Status**: **Milestones 5A.1–5A.2.1 Complete & Verified — R1 Completed — R2 Prep Only (Installs Pending User Approval)**  
 > **Baseline Commit**: `80a5831` (plan `de9701d`; Milestone 5A.1 `c115733`; Milestone 5A.2 verified 2026-12-27)  
 > **Date**: 2026-12-27  
 > **Target Hardware**: Windows 11 Home 10.0.26300 · NVIDIA RTX 4070 Ti SUPER (16,376 MiB VRAM, CC 8.9, Driver 595.79, CUDA Driver 13.2) · AMD Ryzen 9 7900X (12c/24t) · 32 GB DDR5 RAM (`31.1 GB` usable) · Blender 5.2.3 LTS (Cycles **OPTIX & CUDA** verified)  

@@ -13,7 +13,246 @@ import cv2
 import numpy as np
 
 from forge3d.texturing.presets import get_preset
-from forge3d.texturing.schemas import MaterialZoneConfig, MaterialZoneSpec, PlaneDomain
+from forge3d.texturing.schemas import MaterialZoneConfig, MaterialZoneSpec, PlaneDomain, StylizedMaterialConfig
+
+
+def apply_ao_policy(
+    ao_map: np.ndarray,
+    provenance: np.ndarray | None,
+    island_mask: np.ndarray,
+    style_config: StylizedMaterialConfig | None,
+) -> np.ndarray:
+    """Apply configurable AO policy avoiding double-darkening on reference-projected texels."""
+    ao_raw = np.clip(ao_map.astype(np.float32), 0.0, 1.0)
+    if style_config is None or style_config.ao_policy == "full_baked":
+        return ao_raw
+    if style_config.ao_policy == "none":
+        return np.ones_like(ao_raw, dtype=np.float32)
+
+    obs_s = float(style_config.ao_observed_strength)
+    unseen_s = float(style_config.ao_unseen_strength)
+    floor_v = float(style_config.ao_floor)
+    ao_obs = np.maximum(floor_v, 1.0 - obs_s * (1.0 - ao_raw))
+    ao_unseen = np.maximum(floor_v * 0.72, 1.0 - unseen_s * (1.0 - ao_raw))
+
+    if provenance is None:
+        return np.where(island_mask, ao_obs, ao_raw).astype(np.float32)
+
+    is_obs = ((provenance >= 1) & (provenance <= 3)).astype(np.float32)
+    # Feather AO strength across observed <-> unseen borders so no seam appears
+    w_obs = cv2.GaussianBlur(is_obs, (0, 0), sigmaX=2.2, sigmaY=2.2)
+    out = w_obs * ao_obs + (1.0 - w_obs) * ao_unseen
+    return np.where(island_mask, np.clip(out, 0.0, 1.0), ao_raw).astype(np.float32)
+
+
+def _classify_cluster_preset(
+    *,
+    hsv_mean: tuple[float, float, float],
+    area_frac: float,
+    curv_mean: float,
+    luma_std: float,
+    asset_hint: str,
+) -> tuple[str, str, tuple[int, int, int]]:
+    """Classify a single color/geometry cluster into a universal PBR preset (zero hardcoded boxes).
+
+    hsv_mean uses OpenCV float HSV: H in [0..360], S in [0..1], V in [0..1].
+    """
+    h, s, v = hsv_mean
+
+    if asset_hint == "hard_surface_prop":
+        # Golden-yellow rivets, brass handles, trim & lock plates
+        if (26.0 <= h <= 62.0) and s >= 0.28 and v >= 0.42 and (area_frac <= 0.28 or curv_mean >= 0.505):
+            return "polished_metal", "Brass/Gold Hardware", (245, 206, 68)
+        # Vivid teal/cyan gemstone or latch accent
+        if (145.0 <= h <= 200.0) and s >= 0.32 and area_frac <= 0.08:
+            return "glass_eye_wet", "Gem/Accent", (52, 204, 196)
+        # Dark cool navy/slate/charcoal structural painted bands -> matte painted_metal (NEVER black chrome!)
+        if ((180.0 <= h <= 265.0) and v <= 0.48) or (s <= 0.22 and v <= 0.36):
+            return "painted_metal", "Painted Metal Band (Matte)", (72, 108, 152)
+        # Broad warm browns/ochres -> timber/wood
+        return "wood", "Wood Planks", (178, 118, 66)
+
+    if asset_hint == "organic_character":
+        if (32.0 <= h <= 60.0) and s >= 0.26 and v >= 0.46 and area_frac <= 0.06:
+            return "polished_metal", "Brass Buckle/Hardware", (245, 208, 66)
+        if (145.0 <= h <= 215.0) and s >= 0.12 and v <= 0.58:
+            return "cloth_fabric", "Cool Cloth/Scarf", (64, 148, 138)
+        if (6.0 <= h <= 34.0) and 0.16 <= s <= 0.56 and 0.44 <= v <= 0.88:
+            return "human_skin", "Skin", (236, 182, 148)
+        if v <= 0.28 and s <= 0.38:
+            if h >= 12.0 and h <= 38.0 and s >= 0.18:
+                return "hair_fur", "Dark Hair/Beard", (96, 62, 42)
+            return "cloth_fabric", "Dark Cloth/Trousers", (88, 92, 106)
+        if (10.0 <= h <= 38.0) and s >= 0.22 and 0.22 <= v <= 0.54:
+            return "leather", "Leather Gear", (146, 94, 58)
+        return "cloth_fabric", "Fabric/Sleeves", (192, 174, 140)
+
+    if asset_hint == "organic_creature":
+        # Tiny vivid orange/amber eye accents
+        if (10.0 <= h <= 38.0) and s >= 0.58 and v >= 0.50 and area_frac <= 0.03:
+            return "glass_eye_wet", "Glossy Eye", (255, 136, 24)
+        # Small golden buckles/rivets
+        if (34.0 <= h <= 60.0) and s >= 0.28 and v >= 0.48 and area_frac <= 0.05:
+            return "polished_metal", "Gold Buckle", (245, 208, 66)
+        # Copper/bronze armor (saturated warm midtone with elevated luma contrast/curvature)
+        if (6.0 <= h <= 36.0) and s >= 0.30 and 0.24 <= v <= 0.88 and area_frac <= 0.20:
+            if curv_mean >= 0.49 or luma_std >= 0.05:
+                return "weathered_metal", "Copper/Bronze Armor", (218, 112, 60)
+        # Cool blue/slate scales
+        if 175.0 <= h <= 255.0:
+            return "reptilian_scales", "Blue-Slate Scales", (64, 108, 168)
+        # Cream/ivory underbelly, horns & claws
+        if v >= 0.50 and s <= 0.38:
+            return "horn_bone", "Cream/Ivory", (228, 214, 180)
+        # Dark warm leather harness/straps
+        if (8.0 <= h <= 36.0) and v <= 0.42:
+            return "leather", "Leather Straps", (132, 86, 52)
+        return "reptilian_scales", "Scales", (78, 118, 168)
+
+    if asset_hint == "vegetation":
+        if 65.0 <= h <= 165.0 and s >= 0.18:
+            return "leaves_vegetation", "Foliage", (84, 168, 76)
+        return "wood", "Bark/Wood", (132, 92, 64)
+
+    if asset_hint == "architecture":
+        if (28.0 <= h <= 58.0) and s >= 0.30 and v >= 0.45 and area_frac <= 0.12:
+            return "polished_metal", "Metal Trim", (220, 184, 96)
+        if (185.0 <= h <= 255.0) and v <= 0.42:
+            return "painted_metal", "Painted Metal", (76, 108, 148)
+        if (12.0 <= h <= 42.0) and s >= 0.25:
+            return "wood", "Wood", (168, 112, 68)
+        return "stone_concrete", "Stone/Masonry", (148, 152, 158)
+
+    # Generic auto fallback: hue/saturation/value heuristics with restrained metallic assignment
+    if (30.0 <= h <= 58.0) and s >= 0.30 and v >= 0.48 and area_frac <= 0.08:
+        return "polished_metal", "Metal Accent", (236, 198, 72)
+    if 65.0 <= h <= 160.0 and s >= 0.25:
+        return "leaves_vegetation", "Foliage", (84, 168, 76)
+    if 185.0 <= h <= 255.0 and v <= 0.42:
+        return "painted_metal", "Dark Painted Surface", (74, 112, 154)
+    if 10.0 <= h <= 40.0 and s >= 0.24 and v <= 0.48:
+        return "leather", "Dark Organic/Leather", (138, 88, 56)
+    return "stone_concrete", "Default Matte", (148, 152, 160)
+
+
+def auto_infer_material_zones(
+    albedo_f32: np.ndarray,
+    island_mask: np.ndarray,
+    *,
+    curvature_map: np.ndarray | None = None,
+    provenance: np.ndarray | None = None,
+    style_config: StylizedMaterialConfig | None = None,
+    num_clusters: int = 8,
+    min_region_px: int = 48,
+) -> tuple[np.ndarray, MaterialZoneConfig]:
+    """Unsupervised Lab k-means material-zone inference (ZERO hardcoded per-asset boxes/RGB tables)."""
+    sc = style_config or StylizedMaterialConfig()
+    h, w = island_mask.shape
+    zone_idx = np.full((h, w), -1, dtype=np.int32)
+    default_preset = {
+        "hard_surface_prop": "wood",
+        "organic_character": "cloth_fabric",
+        "organic_creature": "reptilian_scales",
+        "vegetation": "leaves_vegetation",
+        "architecture": "stone_concrete",
+    }.get(sc.asset_hint, "stone_concrete")
+    cfg = MaterialZoneConfig(
+        asset_name=f"auto_{sc.asset_hint}",
+        default_preset_id=default_preset,
+        zones=[],
+        style_config=sc,
+        min_region_px=min_region_px,
+        pbr_boundary_feather_sigma=1.5,
+    )
+    if not island_mask.any():
+        return zone_idx, cfg
+
+    alb_u8 = np.clip(np.round(np.clip(albedo_f32, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+    alb_sm = cv2.bilateralFilter(alb_u8, d=5, sigmaColor=24.0, sigmaSpace=5.0)
+    lab = cv2.cvtColor(alb_sm.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    hsv = cv2.cvtColor(alb_sm.astype(np.float32) / 255.0, cv2.COLOR_RGB2HSV)
+
+    # Focus k-means on observed texels when available so procedural fill doesn't dominate clusters
+    obs_mask = island_mask & (provenance >= 1) & (provenance <= 3) if provenance is not None else island_mask
+    if int(np.sum(obs_mask)) < 500:
+        obs_mask = island_mask
+    ys_o, xs_o = np.nonzero(obs_mask)
+    stride = max(1, len(ys_o) // 24000)
+    feats = lab[ys_o[::stride], xs_o[::stride]].astype(np.float32)
+    k = max(2, min(int(num_clusters), len(feats) // 32))
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.5)
+    cv2.setRNGSeed(42)
+    _, _, centers = cv2.kmeans(feats, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+
+    # Assign all island pixels to nearest Lab cluster center (fast vectorized)
+    iy, ix = np.nonzero(island_mask)
+    pix_lab = lab[iy, ix]  # (N, 3)
+    dists = np.empty((len(iy), k), dtype=np.float32)
+    for ci in range(k):
+        dists[:, ci] = np.linalg.norm(pix_lab - centers[ci][None, :], axis=1)
+    lbl_flat = np.argmin(dists, axis=1).astype(np.int32)
+    zone_idx[iy, ix] = lbl_flat
+
+    n_isl = max(1, int(np.sum(island_mask)))
+    zones: list[MaterialZoneSpec] = []
+    for ci in range(k):
+        cm = island_mask & (zone_idx == ci)
+        cnt = int(np.sum(cm))
+        area_f = cnt / float(n_isl)
+        if cnt > 0:
+            ch = float(np.median(hsv[cm, 0]))
+            cs = float(np.median(hsv[cm, 1]))
+            cv_val = float(np.median(hsv[cm, 2]))
+            l_std = float(np.std(lab[cm, 0]) / 100.0)
+            c_mean = float(np.mean(curvature_map[cm])) if curvature_map is not None else 0.5
+        else:
+            ch, cs, cv_val, l_std, c_mean = 0.0, 0.0, 0.5, 0.0, 0.5
+        preset_id, label, disp_rgb = _classify_cluster_preset(
+            hsv_mean=(ch, cs, cv_val),
+            area_frac=area_f,
+            curv_mean=c_mean,
+            luma_std=l_std,
+            asset_hint=sc.asset_hint,
+        )
+        # Convert representative Lab center back to RGB for documentation/UI swatch
+        c_rgb = np.clip(np.round(cv2.cvtColor(centers[ci : ci + 1][None, :, :], cv2.COLOR_LAB2RGB)[0, 0] * 255.0), 0, 255).astype(int).tolist()
+        zones.append(
+            MaterialZoneSpec(
+                zone_id=f"auto_c{ci}_{preset_id}",
+                label=f"{label} (c{ci})",
+                preset_id=preset_id,
+                color_prototypes_rgb=[c_rgb],
+                display_color_rgb=list(disp_rgb),
+                priority=20,
+            )
+        )
+
+    # Procedural interior override (unseen wood interior stays wood, never metallic!)
+    if provenance is not None and sc.asset_hint == "hard_surface_prop":
+        proc_m = island_mask & (provenance == 6)
+        if proc_m.any():
+            proc_zi = len(zones)
+            zone_idx[proc_m] = proc_zi
+            zones.append(
+                MaterialZoneSpec(
+                    zone_id="auto_procedural_interior",
+                    label="Procedural Interior Wood",
+                    preset_id="wood",
+                    require_unseen_only=True,
+                    unseen_fill_strategy="procedural_wood",
+                    display_color_rgb=[168, 98, 202],
+                    priority=80,
+                )
+            )
+
+    cfg.zones = zones
+    # Light majority-vote cleanup removes isolated 1-2px speckle without erasing small accents
+    if min_region_px > 0 and island_mask.any():
+        z_u8 = np.where(island_mask & (zone_idx >= 0), zone_idx + 1, 0).astype(np.uint8)
+        med = cv2.medianBlur(z_u8, 3)
+        rep = island_mask & (med > 0)
+        zone_idx[rep] = med[rep].astype(np.int32) - 1
+    return zone_idx, cfg
 
 # Distinct RGB palette for provenance diagnostic map (0..6)
 PROVENANCE_COLORS_RGB: dict[int, tuple[int, int, int]] = {
@@ -231,7 +470,24 @@ def synthesize_pbr_maps(
     """
     h, w = island_mask.shape
     alb = np.clip(albedo_f32.astype(np.float32), 0.0, 1.0).copy()
-    default_preset = get_preset(zone_config.default_preset_id)
+    sc = zone_config.style_config
+    style_mode = sc.style_mode if sc is not None else "realistic"
+
+    # Soft-knee stylized shadow floor lift: rescues crushed dark cloth/scales without washing out midtones!
+    if sc is not None and sc.style_mode == "stylized" and sc.shadow_lift_floor_l > 0.0 and island_mask.any():
+        lab_alb = cv2.cvtColor(alb, cv2.COLOR_RGB2LAB)
+        L = lab_alb[:, :, 0]
+        floor_l = float(sc.shadow_lift_floor_l)
+        knee = floor_l * 2.2
+        in_knee = island_mask & (L < knee)
+        if in_knee.any():
+            # Smooth Hermite lift: strongest near L=0, tapers to exact 0 at L=knee
+            t = np.clip(L[in_knee] / max(1e-4, knee), 0.0, 1.0)
+            lift = (1.0 - t) ** 2 * floor_l * 0.65
+            lab_alb[:, :, 0][in_knee] = np.clip(L[in_knee] + lift, 0.0, 100.0)
+            alb = np.clip(cv2.cvtColor(lab_alb, cv2.COLOR_LAB2RGB), 0.0, 1.0)
+
+    default_preset = get_preset(zone_config.default_preset_id, style_mode=style_mode)
 
     rough = np.full((h, w), default_preset.roughness_base, dtype=np.float32)
     metal = np.full((h, w), default_preset.metallic_base, dtype=np.float32)
@@ -252,11 +508,21 @@ def synthesize_pbr_maps(
         zone_shares[z.zone_id] = round(100.0 * cnt / n_isl, 2)
         if cnt == 0:
             continue
-        preset = get_preset(z.preset_id)
-        rough[zm] = float(np.clip(preset.roughness_base + z.roughness_offset, 0.03, 1.0))
-        r_min[zm] = float(np.clip(preset.roughness_min + z.roughness_offset, 0.03, 1.0))
-        r_max[zm] = float(np.clip(preset.roughness_max + z.roughness_offset, 0.03, 1.0))
-        metal[zm] = float(preset.metallic_base if z.metallic_override is None else z.metallic_override)
+        preset = get_preset(z.preset_id, style_mode=style_mode)
+        eff_r_base = float(np.clip(preset.roughness_base + z.roughness_offset, 0.03, 1.0))
+        eff_r_min = float(np.clip(preset.roughness_min + z.roughness_offset, 0.03, 1.0))
+        eff_r_max = float(np.clip(preset.roughness_max + z.roughness_offset, 0.03, 1.0))
+        eff_m = float(preset.metallic_base if z.metallic_override is None else z.metallic_override)
+        if sc is not None and sc.style_mode == "stylized":
+            if eff_m < 0.35 and z.preset_id != "glass_eye_wet":
+                eff_r_min = max(eff_r_min, float(sc.min_dielectric_roughness))
+                eff_r_base = max(eff_r_base, eff_r_min)
+                eff_r_max = max(eff_r_max, eff_r_base)
+            eff_m = min(eff_m, float(sc.max_metallic_cap))
+        rough[zm] = eff_r_base
+        r_min[zm] = eff_r_min
+        r_max[zm] = eff_r_max
+        metal[zm] = eff_m
         curv_g[zm] = float(preset.curvature_roughness_gain)
         cav_g[zm] = float(preset.cavity_roughness_gain)
         zones_viz[zm] = tuple(int(c) for c in z.display_color_rgb[:3])
@@ -298,7 +564,12 @@ def synthesize_pbr_maps(
         metal_s = cv2.GaussianBlur(metal * mf, (0, 0), sigmaX=fsig, sigmaY=fsig) / denom
         rough = np.where(island_mask, np.clip(rough_s, 0.03, 1.0), rough)
         metal = np.where(island_mask, np.clip(metal_s, 0.0, 1.0), metal)
-    ao_c = np.clip(ao_map.astype(np.float32), 0.0, 1.0)
+    ao_c = apply_ao_policy(ao_map, provenance, island_mask, sc)
+    # Pin tiny glossy eye zones to AO=1.0 so bright iris/pupil colors never crush in sockets
+    if sc is not None and len(zone_config.zones) > 0:
+        for zi, z in enumerate(zone_config.zones):
+            if z.preset_id == "glass_eye_wet":
+                ao_c[island_mask & (zone_idx == zi)] = 1.0
 
     ao_u8 = np.clip(np.round(ao_c * 255.0), 0, 255).astype(np.uint8)
     rough_u8 = np.clip(np.round(rough * 255.0), 0, 255).astype(np.uint8)

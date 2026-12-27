@@ -345,21 +345,36 @@ class Phase5A2Pipeline:
         )
 
         # 4. Final material-zone classification & PBR texture synthesis
-        zone_idx_final, _ = classify_material_zones(
-            albedo_full,
-            island_mask,
-            pos_ws,
-            nrm_ws,
-            zone_config,
-            component_name=component_name,
-            ao_map=ao_map,
-            provenance=prov_full,
-        )
+        from forge3d.texturing.materials import auto_infer_material_zones
+
+        sc = zone_config.style_config
+        eff_zone_cfg = zone_config
+        has_color_zones = any(bool(z.color_prototypes_rgb) or bool(z.spatial_bounds) or bool(z.plane_domains) for z in zone_config.zones)
+        if sc is not None and sc.enable_auto_zone_inference and not has_color_zones:
+            zone_idx_final, eff_zone_cfg = auto_infer_material_zones(
+                albedo_full,
+                island_mask,
+                curvature_map=curv_map,
+                provenance=prov_full,
+                style_config=sc,
+                min_region_px=max(24, int(zone_config.min_region_px)),
+            )
+        else:
+            zone_idx_final, _ = classify_material_zones(
+                albedo_full,
+                island_mask,
+                pos_ws,
+                nrm_ws,
+                zone_config,
+                component_name=component_name,
+                ao_map=ao_map,
+                provenance=prov_full,
+            )
         pbr = synthesize_pbr_maps(
             albedo_full,
             island_mask,
             zone_idx_final,
-            zone_config,
+            eff_zone_cfg,
             ao_map=ao_map,
             curvature_map=curv_map,
             cavity_map=cav_map,
@@ -390,7 +405,7 @@ class Phase5A2Pipeline:
             "confidence": _save_png(conf_dil, out_dir / "confidence.png"),
         }
         zone_cfg_path = out_dir / "zone_config.json"
-        atomic_write_text(zone_cfg_path, json.dumps(zone_config.model_dump(mode="json"), indent=2), keep_backup=False)
+        atomic_write_text(zone_cfg_path, json.dumps(eff_zone_cfg.model_dump(mode="json"), indent=2), keep_backup=False)
 
         excl_meta = proj["registration"].pop("_meta_excluded_behind_attachment_px", {"count": 0})
         cov_metrics = compute_texturing_coverage_metrics(
@@ -429,6 +444,9 @@ class Phase5A2Pipeline:
             coverage=cov_metrics,
             zone_pixel_shares_pct=pbr["zone_pixel_shares_pct"],
             zone_config_path=str(zone_cfg_path),
+            normal_strength_used=float(sc.normal_strength) if sc is not None else 1.0,
+            ao_policy_used=str(sc.ao_policy) if sc is not None else "full_baked",
+            style_mode_used=str(sc.style_mode) if sc is not None else "realistic",
             elapsed_seconds=round(time.perf_counter() - t0, 3),
         )
 

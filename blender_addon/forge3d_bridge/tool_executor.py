@@ -357,6 +357,11 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         file_prefix=str(p.get("file_prefix", "")),
         transparent_bg=bool(p.get("transparent_bg", False)),
         include_calibration_swatches=bool(p.get("include_calibration_swatches", False)),
+        normal_strength=float(p.get("normal_strength", 1.0)),
+        ao_preview_strength=float(p.get("ao_preview_strength", 0.0)),
+        use_normal_map=bool(p.get("use_normal_map", True)),
+        use_orm_map=bool(p.get("use_orm_map", True)),
+        specular_ior_level=float(p.get("specular_ior_level", 0.5)),
     ),
     "export_exr_to_raw_f32": lambda p: texture_ops.export_exr_to_raw_f32(
         p["exr_path"],

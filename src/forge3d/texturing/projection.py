@@ -325,6 +325,115 @@ def register_reference_to_render_silhouette(
     )
 
 
+def register_dis_optical_flow(
+    ref_rgb_u8: np.ndarray,
+    ref_fg_mask: np.ndarray,
+    depth_f32: np.ndarray,
+    sil_mask: np.ndarray,
+    reg: RegistrationResult,
+    *,
+    work_res: int = 384,
+    max_flow_px: float = 10.0,
+    max_fb_err_px: float = 2.5,
+    min_jacobian: float = 0.40,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute guarded, low-frequency DIS optical flow aligning affine-warped ref to render.
+
+    Returns ``(flow_dx, flow_dy, certainty)`` in render-pixel units at ``sil_mask.shape``.
+    Zeroes flow wherever forward-backward error exceeds ``max_fb_err_px``, outside the
+    eroded silhouette overlap, or where Jacobian determinant indicates folding/tearing.
+    """
+    sh, sw = sil_mask.shape
+    zero_dx = np.zeros((sh, sw), dtype=np.float32)
+    zero_dy = np.zeros((sh, sw), dtype=np.float32)
+    zero_cert = np.zeros((sh, sw), dtype=np.float32)
+    if not hasattr(cv2, "DISOpticalFlow_create"):
+        return zero_dx, zero_dy, zero_cert
+
+    ws = float(work_res) / max(1.0, float(sw))
+    hs = float(work_res) / max(1.0, float(sh))
+
+    # Build affine matrix mapping reference -> work_res render grid
+    tx = reg.sil_center_xy[0] * ws + (reg.offset_x - reg.ref_center_xy[0]) * reg.scale_x * ws
+    ty = reg.sil_center_xy[1] * hs + (reg.offset_y - reg.ref_center_xy[1]) * reg.scale_y * hs
+    M = np.array([[reg.scale_x * ws, 0.0, tx], [0.0, reg.scale_y * hs, ty]], dtype=np.float32)
+
+    ref_gray = cv2.cvtColor(ref_rgb_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    ref_gx = cv2.Sobel(ref_gray, cv2.CV_32F, 1, 0, ksize=3)
+    ref_gy = cv2.Sobel(ref_gray, cv2.CV_32F, 0, 1, ksize=3)
+    ref_edge = np.sqrt(ref_gx * ref_gx + ref_gy * ref_gy)
+    ref_p95 = float(np.percentile(ref_edge[ref_fg_mask], 95)) if ref_fg_mask.any() else 1.0
+    ref_cue = np.clip(0.55 * ref_gray + 0.45 * np.clip(ref_edge / max(1e-4, ref_p95), 0.0, 1.0), 0.0, 1.0)
+    ref_w = cv2.warpAffine(ref_cue, M, (work_res, work_res), flags=cv2.INTER_LINEAR, borderValue=0.0)
+    rfg_w = cv2.warpAffine(ref_fg_mask.astype(np.uint8), M, (work_res, work_res), flags=cv2.INTER_NEAREST, borderValue=0) > 0
+
+    # Target geometry cue from depth relief + normalized depth edges
+    z_ds = cv2.resize(depth_f32.astype(np.float32), (work_res, work_res), interpolation=cv2.INTER_LINEAR)
+    sil_ds = cv2.resize(sil_mask.astype(np.uint8), (work_res, work_res), interpolation=cv2.INTER_NEAREST) > 0
+    z_gx = cv2.Sobel(z_ds, cv2.CV_32F, 1, 0, ksize=3)
+    z_gy = cv2.Sobel(z_ds, cv2.CV_32F, 0, 1, ksize=3)
+    z_grad = np.sqrt(z_gx * z_gx + z_gy * z_gy)
+    z_valid = sil_ds & np.isfinite(z_ds)
+    if not z_valid.any():
+        return zero_dx, zero_dy, zero_cert
+    z_p95 = float(np.percentile(z_grad[z_valid], 95)) if z_valid.any() else 1.0
+    z_nrm_edge = np.clip(z_grad / max(1e-4, z_p95), 0.0, 1.0)
+    z_lo, z_hi = np.percentile(z_ds[z_valid], [5, 95])
+    z_relief = np.clip(1.0 - (z_ds - z_lo) / max(1e-4, z_hi - z_lo), 0.0, 1.0)
+    tgt_cue = np.where(sil_ds, 0.50 * z_relief + 0.50 * z_nrm_edge, 0.0)
+
+    overlap = cv2.erode((sil_ds & rfg_w).astype(np.uint8), np.ones((11, 11), dtype=np.uint8), iterations=1) > 0
+    if int(np.sum(overlap)) < 256:
+        return zero_dx, zero_dy, zero_cert
+
+    tgt_u8 = np.clip(np.round(tgt_cue * 255.0), 0, 255).astype(np.uint8)
+    ref_u8 = np.clip(np.round(ref_w * 255.0), 0, 255).astype(np.uint8)
+
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    dis.setFinestScale(2)
+    flow_fwd = dis.calc(tgt_u8, ref_u8, None)  # maps tgt -> ref
+    flow_bwd = dis.calc(ref_u8, tgt_u8, None)  # maps ref -> tgt
+
+    # Forward-backward round-trip consistency check
+    yy, xx = np.mgrid[0:work_res, 0:work_res].astype(np.float32)
+    rx_m = np.clip(xx + flow_fwd[:, :, 0], 0.0, float(work_res - 1))
+    ry_m = np.clip(yy + flow_fwd[:, :, 1], 0.0, float(work_res - 1))
+    bwd_s = cv2.remap(flow_bwd, rx_m, ry_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    fb_err = np.linalg.norm(flow_fwd + bwd_s, axis=2)
+
+    # Low-frequency Gaussian smoothing ensures strictly gentle elastic alignment (no feature tearing!)
+    fx = cv2.GaussianBlur(flow_fwd[:, :, 0], (0, 0), sigmaX=5.0, sigmaY=5.0)
+    fy = cv2.GaussianBlur(flow_fwd[:, :, 1], (0, 0), sigmaX=5.0, sigmaY=5.0)
+
+    # Clamp displacement magnitude in work_res units
+    work_max = float(max_flow_px) * ws
+    mag = np.sqrt(fx * fx + fy * fy)
+    scale_cl = np.where(mag > work_max, work_max / np.maximum(mag, 1e-6), 1.0)
+    fx *= scale_cl
+    fy *= scale_cl
+
+    # Jacobian determinant guard prevents any folding/inversion across unrelated features
+    dfx_dx = np.gradient(fx, axis=1)
+    dfx_dy = np.gradient(fx, axis=0)
+    dfy_dx = np.gradient(fy, axis=1)
+    dfy_dy = np.gradient(fy, axis=0)
+    jac = (1.0 + dfx_dx) * (1.0 + dfy_dy) - dfx_dy * dfy_dx
+
+    work_fb = float(max_fb_err_px) * ws
+    good = overlap & (fb_err <= work_fb) & (jac >= float(min_jacobian))
+    cert_w = np.where(good, np.clip(1.0 - fb_err / max(1e-4, work_fb), 0.0, 1.0), 0.0).astype(np.float32)
+    # Feather certainty smoothly at boundaries
+    cert_w = cv2.GaussianBlur(cert_w, (0, 0), sigmaX=3.0, sigmaY=3.0) * overlap.astype(np.float32)
+    fx *= cert_w
+    fy *= cert_w
+
+    # Upsample to full render pixel coordinates
+    fdx_full = cv2.resize(fx, (sw, sh), interpolation=cv2.INTER_LINEAR) / max(1e-6, ws)
+    fdy_full = cv2.resize(fy, (sw, sh), interpolation=cv2.INTER_LINEAR) / max(1e-6, hs)
+    cert_full = np.clip(cv2.resize(cert_w, (sw, sh), interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
+    return fdx_full.astype(np.float32), fdy_full.astype(np.float32), cert_full.astype(np.float32)
+
+
 def _eval_domain_mask(
     pos_ws: np.ndarray,
     valid_mask: np.ndarray,
@@ -545,6 +654,31 @@ def _project_domain_views(
             else:
                 occ_dil_mask = occ_raw > 0
 
+        # Optional constrained DIS optical flow warp (strict FB consistency + Jacobian guards)
+        flow_dx_map: np.ndarray | None = None
+        flow_dy_map: np.ndarray | None = None
+        flow_cert_map: np.ndarray | None = None
+        if bool(getattr(config, "enable_dis_flow_registration", False)):
+            flow_dx_map, flow_dy_map, flow_cert_map = register_dis_optical_flow(
+                ref_rgb_u8,
+                ref_fg,
+                z_buf,
+                sil_mask,
+                reg,
+                max_flow_px=float(getattr(config, "dis_flow_max_px", 10.0)),
+                max_fb_err_px=float(getattr(config, "dis_flow_max_fb_err_px", 2.5)),
+                min_jacobian=float(getattr(config, "dis_flow_min_jacobian", 0.40)),
+            )
+            reg_info[f"{vspec.domain_id}:{vname}"]["dis_flow_mean_cert"] = round(float(np.mean(flow_cert_map[sil_mask])) if sil_mask.any() else 0.0, 4)
+
+        # Normalized feature-edge gradient map for primary-view seam avoidance
+        gray_p = cv2.cvtColor(ref_rgb_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        gx_p = cv2.Sobel(gray_p, cv2.CV_32F, 1, 0, ksize=3)
+        gy_p = cv2.Sobel(gray_p, cv2.CV_32F, 0, 1, ksize=3)
+        grad_p = np.sqrt(gx_p * gx_p + gy_p * gy_p)
+        gp95 = float(np.percentile(grad_p[ref_fg], 95)) if ref_fg.any() else 1.0
+        feat_grad_norm = np.clip(grad_p / max(1e-4, gp95), 0.0, 1.0)
+
         dist_to_fg, nn_idx = _nearest_interior_map(ref_eroded)
 
         # Transform world positions into Blender camera space (camera looks down -Z, +X right, +Y up)
@@ -583,10 +717,15 @@ def _project_domain_views(
             # Downweight pixels right on a depth discontinuity edge
             edge_w[vi] = np.where(zg > depth_grad_tol, 0.25, 1.0)
 
-        # Map rendered ortho pixel -> registered reference pixel
+        # Map rendered ortho pixel -> registered reference pixel (+ optional guarded DIS flow offset)
         rh, rw = ref_rgb_f.shape[:2]
-        rx = reg.ref_center_xy[0] + (sx - reg.sil_center_xy[0]) / max(1e-5, reg.scale_x) - reg.offset_x
-        ry = reg.ref_center_xy[1] + (sy - reg.sil_center_xy[1]) / max(1e-5, reg.scale_y) - reg.offset_y
+        sx_warped = sx
+        sy_warped = sy
+        if flow_dx_map is not None and flow_dy_map is not None:
+            sx_warped = sx + flow_dx_map[np.clip(syi, 0, res - 1), np.clip(sxi, 0, res - 1)]
+            sy_warped = sy + flow_dy_map[np.clip(syi, 0, res - 1), np.clip(sxi, 0, res - 1)]
+        rx = reg.ref_center_xy[0] + (sx_warped - reg.sil_center_xy[0]) / max(1e-5, reg.scale_x) - reg.offset_x
+        ry = reg.ref_center_xy[1] + (sy_warped - reg.sil_center_xy[1]) / max(1e-5, reg.scale_y) - reg.offset_y
         rxi = np.clip(np.round(rx).astype(np.int32), 0, rw - 1)
         ryi = np.clip(np.round(ry).astype(np.int32), 0, rh - 1)
         in_ref_bounds = (rx >= 0.0) & (rx <= rw - 1.0) & (ry >= 0.0) & (ry <= rh - 1.0)
@@ -617,6 +756,10 @@ def _project_domain_views(
             ry_k[use_snap] = sy_nn
 
         sampled_rgb = _sample_bilinear_rgb(ref_rgb_f, rx_k, ry_k)
+        sampled_grad = feat_grad_norm[
+            np.clip(np.round(ry_k).astype(np.int32), 0, rh - 1),
+            np.clip(np.round(rx_k).astype(np.int32), 0, rw - 1),
+        ].astype(np.float32)
         ang_w = np.power(np.clip(ndotv[kept_px_idx], 0.0, 1.0), float(config.angle_power))
         snap_w = np.where(use_snap, np.exp(-d_fg[keep_local] / 2.5) * 0.14, 1.0).astype(np.float32)
         w_k = (ang_w * edge_w[kept_px_idx] * snap_w * float(vspec.weight_multiplier)).astype(np.float32)
@@ -636,6 +779,9 @@ def _project_domain_views(
                 "weight": w_k,
                 "score": score_k,
                 "ndotv": ndotv[kept_px_idx].astype(np.float32),
+                "use_snap": use_snap.astype(bool),
+                "edge_w": edge_w[kept_px_idx].astype(np.float32),
+                "feat_grad": sampled_grad,
             }
         )
 
@@ -688,15 +834,47 @@ def _project_domain_views(
         de = np.linalg.norm(lab_v - best_lab[pi], axis=1)
         max_de[pi] = np.maximum(max_de[pi], de)
 
-    # Choose dominant-view softmax partitioning (NEVER average inconsistent facial features!)
+    # Choose primary-reference-preserving dominant-view partitioning (NEVER average inconsistent facial features!)
     # or legacy smooth disagreement-sharpened weighted average.
     proj_mode = getattr(config, "projection_mode", "weighted_average")
     if proj_mode == "dominant_view":
+        use_prim = bool(getattr(config, "primary_view_preservation", False))
+        prim_name = str(getattr(config, "primary_view_name", "front"))
+        prim_min_nd = float(getattr(config, "primary_ownership_min_ndotv", 0.28))
+        prim_tw = max(0.02, float(getattr(config, "primary_transition_width", 0.14)))
+        prim_rej_de = float(getattr(config, "primary_disagreement_reject_de", 14.0))
+        seam_avoid = float(getattr(config, "seam_gradient_avoidance", 0.35))
+
+        prim_conf_full = np.zeros(n_px, dtype=np.float32)
+        prim_nd_full = np.zeros(n_px, dtype=np.float32)
+        prim_lab_full = np.full((n_px, 3), np.nan, dtype=np.float32)
+        if use_prim:
+            prim_vs = next((v for v in per_view_samples if v["view_name"] == prim_name), None)
+            if prim_vs is not None:
+                ppi = prim_vs["px_idx"]
+                pnd = prim_vs["ndotv"]
+                t_own = np.clip((pnd - (prim_min_nd - prim_tw)) / prim_tw, 0.0, 1.0)
+                base_own = t_own * t_own * (3.0 - 2.0 * t_own)
+                # Slightly extend primary ownership across high-gradient landmarks (eyes/brows/lips/hairline)
+                # so view seams land on smoother adjacent skin/hair rather than bisecting facial features!
+                fg_boost = np.where(pnd >= max(0.12, prim_min_nd - prim_tw * 1.4), seam_avoid * prim_vs["feat_grad"], 0.0)
+                p_conf = np.clip(base_own + fg_boost, 0.0, 1.0)
+                # Never let snapped silhouette-border pixels lock out a clean secondary view!
+                p_conf = np.where(prim_vs["use_snap"], 0.0, p_conf)
+                p_conf = np.where(prim_vs["edge_w"] < 0.5, p_conf * 0.55, p_conf)
+                prim_conf_full[ppi] = p_conf.astype(np.float32)
+                prim_nd_full[ppi] = pnd
+                prim_lab_full[ppi] = cv2.cvtColor(prim_vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
+
         best_sc = np.full(n_px, -1.0, dtype=np.float32)
         best_lab_d = np.zeros((n_px, 3), dtype=np.float32)
         for vs in per_view_samples:
             pi = vs["px_idx"]
-            sc = vs["score"]
+            sc = vs["score"].copy()
+            if use_prim and vs["view_name"] == prim_name:
+                sc = np.where(prim_conf_full[pi] > 0.0, np.maximum(sc, 0.5 + 2.0 * prim_conf_full[pi]), sc)
+            elif use_prim:
+                sc = sc * (1.0 - 0.85 * prim_conf_full[pi])
             lab_v = cv2.cvtColor(vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
             higher = sc > best_sc[pi]
             hi_pi = pi[higher]
@@ -709,7 +887,13 @@ def _project_domain_views(
         disagree = np.zeros(n_px, dtype=bool)
         for vs in per_view_samples:
             pi = vs["px_idx"]
-            sc = vs["score"]
+            sc = vs["score"].copy()
+            is_prim_view = use_prim and (vs["view_name"] == prim_name)
+            if is_prim_view:
+                sc = np.where(prim_conf_full[pi] > 0.0, np.maximum(sc, 0.5 + 2.0 * prim_conf_full[pi]), sc)
+            elif use_prim:
+                sc = sc * (1.0 - 0.85 * prim_conf_full[pi])
+
             lab_v = cv2.cvtColor(vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
             de = np.linalg.norm(lab_v - best_lab_d[pi], axis=1)
             is_dom = sc >= best_sc[pi] * 0.9999
@@ -717,12 +901,27 @@ def _project_domain_views(
             band_w = (band_t * band_t * (3.0 - 2.0 * band_t)).astype(np.float32)
             agree_w = (1.0 / (1.0 + np.exp(np.clip((de - max_sec_de) / 4.0, -10.0, 10.0)))).astype(np.float32)
             disagree[pi] |= (de > max_sec_de) & (band_w > 0.05)
+
             # Dominant ALWAYS keeps weight 1.0; secondary smoothly fades across transition band & ΔE agreement
             wk = np.where(
                 is_dom,
                 1.0,
                 np.exp(np.clip(sharp * (sc - best_sc[pi]), -20.0, 0.0)) * band_w * agree_w,
             ).astype(np.float32)
+
+            # Primary-reference disagreement rejection: if primary sees this texel cleanly AND
+            # a secondary view disagrees sharply (e.g., side skin on front hair!), suppress secondary.
+            if use_prim and not is_prim_view:
+                p_here = prim_conf_full[pi]
+                p_vis = (prim_nd_full[pi] >= 0.14) & np.isfinite(prim_lab_full[pi, 0])
+                p_de = np.where(p_vis, np.linalg.norm(lab_v - np.nan_to_num(prim_lab_full[pi]), axis=1), 0.0)
+                rej_w = np.where(
+                    p_vis,
+                    1.0 / (1.0 + np.exp(np.clip((p_de - prim_rej_de) / 3.0, -10.0, 10.0))),
+                    1.0,
+                ).astype(np.float32)
+                wk = wk * (1.0 - p_here) * rej_w
+
             acc_rgb[pi] += vs["rgb"] * wk[:, None]
             acc_w[pi] += wk
             acc_cnt[pi] = np.minimum(255, acc_cnt[pi] + (wk > 0.08).astype(np.uint8))

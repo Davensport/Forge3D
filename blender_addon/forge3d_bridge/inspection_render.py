@@ -207,6 +207,12 @@ def _view_pose(view_name: str, target: Vector, dist: float) -> tuple[Vector, tup
         return Vector((tx + dist * 0.62, ty + dist * 0.68, tz + dist * 0.36)), None
     if view_name == "rear_right_3q":
         return Vector((tx - dist * 0.62, ty + dist * 0.68, tz + dist * 0.36)), None
+    if view_name == "elevated_3q":
+        return Vector((tx + dist * 0.52, ty - dist * 0.62, tz + dist * 0.60)), None
+    if view_name == "low_angle_3q":
+        return Vector((tx - dist * 0.54, ty - dist * 0.72, tz - dist * 0.24)), None
+    if view_name == "gameplay_distance":
+        return Vector((tx + dist * 0.58, ty - dist * 0.72, tz + dist * 0.38)), None
     raise ValueError(f"Unsupported inspection view: {view_name}")
 
 

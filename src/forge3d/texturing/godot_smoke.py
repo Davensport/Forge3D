@@ -145,6 +145,8 @@ func _init():
 	var has_uvs = false
 	var has_normals = false
 	var has_tangents = false
+	var normal_scales = []
+	var ao_light_affects = []
 	var stack = [inst]
 	while stack.size() > 0:
 		var node = stack.pop_back()
@@ -183,6 +185,8 @@ func _init():
 							mats_metallic += 1
 						if mat.ao_enabled and mat.ao_texture != null:
 							mats_ao += 1
+						normal_scales.append(snappedf(mat.normal_scale, 0.001))
+						ao_light_affects.append(snappedf(mat.ao_light_affect, 0.001))
 		for ch in node.get_children():
 			stack.append(ch)
 	inst.free()
@@ -202,6 +206,8 @@ func _init():
 		"has_uvs": has_uvs,
 		"has_normals": has_normals,
 		"has_tangents": has_tangents,
+		"normal_scales": normal_scales,
+		"ao_light_affects": ao_light_affects,
 	}
 	print("FORGE3D_GODOT_JSON:" + JSON.stringify(out))
 	quit(0)
@@ -234,22 +240,26 @@ func _ready():
 	var env = Environment.new()
 	var neutral_mode = bool(cfg.get("neutral_calibrated", false))
 	if neutral_mode:
-		# Calibrated neutral inspection studio matched to Blender neutral_calibrated (#3A3E46 backdrop)
+		# Calibrated neutral inspection studio matched to Blender neutral_calibrated (#3A3E46 backdrop + sky IBL + AgX!)
+		# Matched energies verified directly against Blender EEVEE foreground & 4-sphere swatch luminance.
 		var sky_mat = ProceduralSkyMaterial.new()
-		sky_mat.sky_top_color = Color(0.28, 0.31, 0.36, 1.0)
-		sky_mat.sky_horizon_color = Color(0.42, 0.44, 0.48, 1.0)
-		sky_mat.ground_horizon_color = Color(0.24, 0.26, 0.29, 1.0)
-		sky_mat.ground_bottom_color = Color(0.14, 0.15, 0.18, 1.0)
+		sky_mat.sky_top_color = Color(0.42, 0.44, 0.48, 1.0)
+		sky_mat.sky_horizon_color = Color(0.52, 0.54, 0.58, 1.0)
+		sky_mat.ground_horizon_color = Color(0.34, 0.36, 0.40, 1.0)
+		sky_mat.ground_bottom_color = Color(0.24, 0.26, 0.29, 1.0)
+		sky_mat.sky_energy_multiplier = 0.82
+		sky_mat.ground_energy_multiplier = 0.72
 		var sky = Sky.new()
 		sky.sky_material = sky_mat
 		env.background_mode = Environment.BG_COLOR
 		env.background_color = Color(0.227, 0.243, 0.275, 1.0)
 		env.sky = sky
-		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-		env.ambient_light_color = Color(0.92, 0.94, 0.98, 1.0)
-		env.ambient_light_energy = 0.24
-		env.tonemap_mode = Environment.TONE_MAPPER_ACES
-		env.tonemap_exposure = 0.80
+		env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+		env.ambient_light_sky_contribution = 1.0
+		env.ambient_light_energy = 0.48
+		env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+		env.tonemap_mode = Environment.TONE_MAPPER_AGX if ("TONE_MAPPER_AGX" in env) else Environment.TONE_MAPPER_FILMIC
+		env.tonemap_exposure = 0.76
 	else:
 		env.background_mode = Environment.BG_COLOR
 		env.background_color = Color(0.11, 0.12, 0.15, 1.0)
@@ -262,24 +272,24 @@ func _ready():
 	we.environment = env
 	add_child(we)
 
-	# 3-point sculptural lighting (calibrated irradiance in neutral_calibrated mode)
+	# 3-point sculptural lighting (calibrated irradiance & angles matched to Blender neutral_calibrated)
 	var key = DirectionalLight3D.new()
-	key.light_energy = 0.80 if neutral_mode else 1.85
+	key.light_energy = 0.92 if neutral_mode else 1.85
 	key.light_color = Color(1.0, 0.99, 0.98) if neutral_mode else Color(1.0, 0.98, 0.95)
-	key.rotation_degrees = Vector3(-42.0, 32.0, 0.0)
+	key.rotation_degrees = Vector3(-34.0, 32.0, 0.0) if neutral_mode else Vector3(-42.0, 32.0, 0.0)
 	key.shadow_enabled = true
 	add_child(key)
 
 	var fill = DirectionalLight3D.new()
-	fill.light_energy = 0.28 if neutral_mode else 0.78
-	fill.light_color = Color(0.98, 0.99, 1.0) if neutral_mode else Color(0.88, 0.93, 1.0)
-	fill.rotation_degrees = Vector3(-30.0, -45.0, 0.0)
+	fill.light_energy = 0.40 if neutral_mode else 0.78
+	fill.light_color = Color(0.96, 0.98, 1.0) if neutral_mode else Color(0.88, 0.93, 1.0)
+	fill.rotation_degrees = Vector3(-28.0, -45.0, 0.0) if neutral_mode else Vector3(-30.0, -45.0, 0.0)
 	add_child(fill)
 
 	var rim = DirectionalLight3D.new()
-	rim.light_energy = 0.24 if neutral_mode else 0.95
+	rim.light_energy = 0.34 if neutral_mode else 0.95
 	rim.light_color = Color(0.99, 0.99, 1.0) if neutral_mode else Color(0.95, 0.97, 1.0)
-	rim.rotation_degrees = Vector3(-24.0, 152.0, 0.0)
+	rim.rotation_degrees = Vector3(-26.0, 152.0, 0.0) if neutral_mode else Vector3(-24.0, 152.0, 0.0)
 	add_child(rim)
 
 	var packed = ResourceLoader.load("res://asset.glb")
@@ -392,6 +402,16 @@ func _place_camera(vspec):
 		eye = t + Vector3(d * 0.62, d * 0.30, d * 0.72)
 	elif vname == "front_right_3q":
 		eye = t + Vector3(-d * 0.62, d * 0.30, d * 0.72)
+	elif vname == "rear_left_3q":
+		eye = t + Vector3(d * 0.62, d * 0.30, -d * 0.72)
+	elif vname == "rear_right_3q":
+		eye = t + Vector3(-d * 0.62, d * 0.30, -d * 0.72)
+	elif vname == "elevated_3q":
+		eye = t + Vector3(d * 0.52, d * 0.60, d * 0.62)
+	elif vname == "low_angle_3q":
+		eye = t + Vector3(-d * 0.54, -d * 0.24, d * 0.72)
+	elif vname == "gameplay_distance":
+		eye = t + Vector3(d * 1.10, d * 0.68, d * 1.38)
 	elif vname == "closeup":
 		eye = t + Vector3(d * 0.25, d * 0.12, d * 0.92)
 	elif vname == "interior":

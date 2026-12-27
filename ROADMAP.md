@@ -1,5 +1,71 @@
 # Forge3D Development Roadmap
 
+> **Post-Audit Alignment (2026-12-27 — R0)**: Following the independent technical audit ([`FORGE3D_TECHNICAL_AUDIT.md`](FORGE3D_TECHNICAL_AUDIT.md), commit `1e6f4df`), Forge3D adopted **Strategy B** (permissive-first AI-assisted texturing + templates + regional geometry + unified novel-view evaluation). **Phases 1–5A.2.1 below are preserved intact as completed history.** New work follows the **Revised Post-Audit Roadmap (R0–R8+)** below.
+
+---
+
+## Long-Term Universal Product Objective *(Approved Direction)*
+
+Forge3D aims to let a user upload **one or more reference images** and automatically produce high-quality, optimized, textured, game-ready 3D assets (with optional artist-directed refinement throughout):
+
+1. Automatic reference analysis.
+2. Intelligent asset decomposition.
+3. Automatic component identification and segmentation.
+4. Complete base geometry generation.
+5. Independent high-resolution regional generation.
+6. Anatomical reconstruction where appropriate (templates for hands/fingers/eyes/heads).
+7. Automatic component fitting and assembly.
+8. AI-assisted coherent texturing.
+9. Physically appropriate material generation.
+10. Automatic visual and geometric quality evaluation.
+11. Mesh optimization and topology preparation.
+12. UV generation and texture baking.
+13. LOD and collision generation.
+14. Future rigging and animation preparation.
+15. Godot-compatible export.
+16. Optional artist-directed refinement throughout.
+
+**Supported Universal Asset Categories (Zero Character-Specific Core Assumptions):**
+Humans · Creatures · Animals · Props · Weapons · Armor · Architecture · Furniture · Vehicles · Vegetation · Modular Equipment · Custom Objects.
+
+---
+
+## Approved Architectural Decisions (D1–D11)
+
+| ID | Decision | Status | Summary |
+| --- | --- | :---: | --- |
+| **D1** | Overall Strategy | Approved | Strategy B, starting with high-value no-download wins from Strategy A (R1) |
+| **D2** | Licensing | Approved | Retain existing `Hunyuan3D-2mv`; prefer permissive licenses for new additions; do not deepen Tencent exposure without explicit review |
+| **D3** | Additional Downloads | Approved (Gated) | R2 prep only during R1; actual downloads/installs require separate explicit user approval |
+| **D4** | Python Environments | Approved | Keep desktop `.venv` on Python `3.13`; allow per-worker isolated pinned Python (`3.10`/`3.11`) for future AI workers |
+| **D5** | Existing Refinement / VLM | Approved | Freeze new feature development on Phase 4 refinement engine & Phase 3E VLM inspection (maintain & bug-fix only; do not delete) |
+| **D6** | Evaluation & Stopping Rule | Approved | Unified evaluation harness (`scripts/forge3d_eval.py`), compact PNG sheets, novel-view testing, reusable stage cache, two-strikes rule, preserve 4-tier testing |
+| **D7** | Anatomical Templates | Approved | Reusable CC0 / permissive / in-house templates for hands, fingers, eyes, heads |
+| **D8** | Reference Preservation | Approved | Primary-reference preservation, confidence-aware secondary integration, provenance separation (original / corrected / inferred / procedural / AI) |
+| **D9** | Texture Studio UI | Approved | Defer interactive Texture Studio UI (old 5A.3) until after R3 hero Drake milestone (→ **R7**) |
+| **D10** | Advanced Technologies | Approved | Defer Strategy C (`TRELLIS.2`, `Hunyuan-2.1 PBR`, `SAM 3D Body`) until evidence justifies per asset category |
+| **D11** | Generalization Testing | Approved | Test unfamiliar holdout assets (hard-surface, architecture, vegetation, weapons) in **R5** |
+
+---
+
+## Revised Post-Audit Roadmap (R0–R8+) & Reconciliation
+
+| Milestone | Status | Scope | Reconciles Previous Plan |
+| --- | :---: | --- | --- |
+| **R0** — Architectural Alignment & Efficiency | **Implemented (2026-12-27)** | Update docs/roadmap, freeze Phase 4/3E features (D5), document D1–D11, Python per-worker policy (D4), two-strikes rule (D6) | Replaces pending `5A.3 → 5A.4 → 4.5C → 5B` order |
+| **R1** — Existing Pipeline Corrections & Unified Evaluation | **Implemented (2026-12-27)** | Lighting/AO policy, controlled A–F ablation, primary-view projection + guarded DIS flow, reusable stylized material mode + unsupervised auto-zones, depth-aware occluder mask, procedural eye socket analysis/test, Scout hand diagnostics, calibrated Blender↔Godot AgX + Sky-IBL parity, `scripts/forge3d_eval.py`, stage caching, `GodotShowcase_R1` | High-value Strategy A no-download subset |
+| **R2** — AI-Assisted Texturing Comparison (Drake V0–V4) | **Prepared Only** *(Installs Pending Approval)* | Research & comparison plan in [`R2_AI_TEXTURING_PREP.md`](R2_AI_TEXTURING_PREP.md) + `ai_worker_interface.py`. Post-approval: compare V0 (5A.2.1), V1 (R1), V2 (Marigold-IID Lighting/Appearance), V3 (MV-Adapter SDXL pure-Diffusers or opt. Hunyuan-Paint 2.0), V4 (Hybrid) | Replaces optional `5A.4` |
+| **R3** — End-to-End Hero-Quality Drake | Proposed | Winning R2 texturer + learned delight/PBR + Drake neck/eye reconstruction + creature hands + QuadriFlow retopo + seam UVs/texel density + Godot import preset | Pulls hero asset quality ahead of UI |
+| **R4** — Scout Anatomy, Facial Geometry & Template Hands | Proposed | Base-head wrap, open eye sockets + eyeballs, 5-finger template hands (D7), Rigify rig + deformation stress test | Former Phase 6 + humanoid slice of Phase 7 |
+| **R5** — Generalization Across Unfamiliar Categories | Proposed | 3+ unseen holdout assets (hard-surface vehicle/architecture, vegetation, weapons) with zero per-asset code (D11) | Eliminates 3-asset overfitting |
+| **R6** — Intelligent Automated Asset Decomposition | Proposed | SAM 2.1/3 + VLM part naming, 3D lifting, procedural hard-surface (Geometry Nodes), shared `ComponentLibrary` | Former Phase `4.5C` + automated decomposition |
+| **R7** — Interactive Texture Studio UI | Proposed *(Deferred by D9)* | OpenGL 3.3 Core PBR viewport (`sampler2D` GGX), channel/coverage/provenance/zone modes, live editing, `Forge3D_Textured` sync | Former Phase `5A.3` |
+| **R8+** — Rigging, Optimization, Strategy C & Packaging | Proposed *(Deferred by D10)* | `UniRig` non-humanoid rigging, LOD/collision export, overnight autonomous mode, conditional Strategy C backends (`TRELLIS.2`, `Hunyuan-2.1`, `SAM 3D Body`), Windows installer | Former Phases `5B`, `7`, `8`, `9` |
+
+---
+
+## Completed Historical Milestones (Phases 1–5A.2.1)
+
 ## Phase 1 — Foundation & Blender Integration *(Complete & Verified)*
 - [x] Environment inspection & documentation baseline
 - [x] Isolated Python 3.13 virtual environment & PySide6 desktop shell

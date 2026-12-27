@@ -9,7 +9,7 @@
 | NVIDIA Driver | 595.79 (CUDA Driver Version 13.2) |
 | CPU | AMD Ryzen 9 7900X (12 cores / 24 threads) |
 | System RAM | 31.1 GB usable (32 GB DDR5) |
-| Storage Free | `C:` 176.03 GB, `D:` 863.59 GB, `H:` 1,856.15 GB |
+| Storage Free | `C:` 162.4 GB, `D:` 831.7 GB, `H:` 1,833.6 GB *(re-verified 2026-12-27)* |
 | Blender | Blender 5.2.3 LTS (`C:\Program Files\Blender Foundation\Blender 5.2\blender.exe`) |
 | Blender Python | 3.13.13 |
 | Desktop Python | 3.13.3 (`C:\Users\Dylan\AppData\Local\Programs\Python\Python313\python.exe`) |
@@ -83,4 +83,16 @@ Verified installed on this host (Python 3.13.3, **4.83 GiB** disk usage; desktop
 | **Qwen3-VL 4B Instruct (GGUF Q8_0)** *(Compact)* | `Qwen/Qwen3-VL-4B-Instruct-GGUF` | Q8_0 LLM + F16 `mmproj` | **4.77 GiB** (`5,116,586,400` B) | ~6.0–7.0 GiB | Apache 2.0 | Supported via `llama.cpp` CUDA 12.4 |
 | **Qwen3-VL 4B Instruct (BF16)** *(Alt Backend)* | `Qwen/Qwen3-VL-4B-Instruct` | BF16 safetensors | **8.28 GiB** | ~9.5–11.0 GiB | Apache 2.0 | Supported via optional `.venv-vision` |
 | **Qwen3-VL 8B Instruct (FP8)** *(Rejected on Win)* | `Qwen/Qwen3-VL-8B-Instruct-FP8` | FineGrainedFP8 | 9.88 GiB | ~10.6 GiB | Apache 2.0 | **Rejected**: requires `triton` + online Hub kernel download (breaks strict offline Windows isolation) |
-| **llama.cpp Runtime (CUDA 12.4 Win x64)** | `ggml-org/llama.cpp` (`b13718`) | Prebuilt zips (`llama` + `cudart`) | **747.5 MiB** (`783,847,008` B) | — | MIT *(+CUDA EULA)* | Verified compatible with RTX 4070 Ti SUPER (CC 8.9, CUDA Driver 13.2) |
+| `llama.cpp Runtime (CUDA 12.4 Win x64)` | `ggml-org/llama.cpp` (`b13718`) | Prebuilt zips (`llama` + `cudart`) | **747.5 MiB** (`783,847,008` B) | — | MIT *(+CUDA EULA)* | Verified compatible with RTX 4070 Ti SUPER (CC 8.9, CUDA Driver 13.2) |
+
+## 7. Proposed R2 AI Texturing Stack *(NOT Installed — Pending Explicit User Approval)*
+
+See [`R2_AI_TEXTURING_PREP.md`](R2_AI_TEXTURING_PREP.md) for full verified technical analysis, VRAM/RAM budgets, compiler requirements, and licensing.
+
+| Tier | Candidate | Purpose | Est. Download | License | Status |
+| --- | --- | --- | ---: | --- | --- |
+| **R2-A** *(Recommended)* | `prs-eth/marigold-iid-lighting-v1-1` | Intrinsic albedo / shading / residual delighting | ~`2.0–2.5 GB` | Open RAIL++-M | Not installed |
+| **R2-A** *(Recommended)* | `prs-eth/marigold-iid-appearance-v1-1` | Learned albedo / roughness / metallic estimation | ~`2.0–2.5 GB` | Open RAIL++-M | Not installed |
+| **R2-A** *(Recommended)* | `huanngzh/mv-adapter` (`ig2mv_sdxl`, pure-Diffusers, **no `nvdiffrast`**) + SDXL base + fp16-fix VAE | Geometry-conditioned multi-view synthesis | ~`10.8 GB` | Apache-2.0 + Open RAIL++-M | Not installed |
+| **R2-B** *(Optional)* | `Stable-X/yoso-delight-v0-4-base` | Specular glare removal fallback | ~`3.3 GB` | Apache-2.0 | Not installed |
+| **R2-C** *(Optional)* | `tencent/Hunyuan3D-2` (`hunyuan3d-paint-v2-0` + CUDA Toolkit 12.6) | Mesh-conditioned texture painting | ~`8.6 GB` (+ toolkit) | Tencent Community *(EU/UK/KR excl.)* | Not installed |

@@ -283,11 +283,19 @@ def complete_unseen_surfaces(
 
     # 1. Explicit procedural interior zones (e.g. Treasure Chest interior & lid underside)
     #    Applied ONLY on unobserved texels so observed exterior artwork is never overwritten!
+    #    Excludes dark cool/metallic bands when harmonizing base wood color, and softly feathers boundary.
     if zone_config is not None:
         ext_obs = observed_mask & island_mask
-        base_wood_rgb = (0.36, 0.22, 0.12)
+        base_wood_rgb = (0.48, 0.30, 0.18)
         if ext_obs.any():
-            med = np.median(albedo_f32[ext_obs], axis=0)
+            obs_rgb = albedo_f32[ext_obs]
+            obs_hsv = cv2.cvtColor(np.clip(obs_rgb, 0.0, 1.0)[None, :, :], cv2.COLOR_RGB2HSV)[0]
+            # Filter warm timber pixels (H 8..46 deg, V > 0.25) so dark navy metal bands never tint wood!
+            warm_wood = (obs_hsv[:, 0] >= 8.0) & (obs_hsv[:, 0] <= 46.0) & (obs_hsv[:, 2] >= 0.25) & (obs_hsv[:, 1] >= 0.18)
+            if int(np.sum(warm_wood)) >= 120:
+                med = np.median(obs_rgb[warm_wood], axis=0)
+            else:
+                med = np.median(obs_rgb, axis=0)
             base_wood_rgb = (float(med[0]), float(med[1]), float(med[2]))
         for z in zone_config.zones:
             if z.unseen_fill_strategy == "procedural_wood":
@@ -302,15 +310,24 @@ def complete_unseen_surfaces(
                                 & (pos_ws[:, :, 2] >= sb.bounds_min[2]) & (pos_ws[:, :, 2] <= sb.bounds_max[2])
                             )
                         unseen_z &= sp_mask
-                    if z.base_color_fallback_rgb:
-                        bw = tuple(float(c) / 255.0 for c in z.base_color_fallback_rgb[:3])
-                    else:
-                        bw = base_wood_rgb
+                    bw = base_wood_rgb if z.base_color_fallback_rgb is None else tuple(
+                        0.55 * base_wood_rgb[i] + 0.45 * (float(z.base_color_fallback_rgb[i]) / 255.0)
+                        for i in range(3)
+                    )
                     if unseen_z.any():
                         wood = _synthesize_procedural_wood(
                             pos_ws, nrm_ws, unseen_z, bw, ao_map=ao_map, bbox_diag=bbox_diag
                         )
-                        out[unseen_z] = wood[unseen_z]
+                        # Feather seamlessly along UV borders adjacent to observed wood texels
+                        if filled_mask.any():
+                            dist_obs = cv2.distanceTransform((~filled_mask).astype(np.uint8), cv2.DIST_L2, 3)
+                            feather = np.clip(dist_obs / 10.0, 0.0, 1.0)
+                            # Blend observed border via blurred fill near seam
+                            obs_blur = _pull_push_fill(out, filled_mask, unseen_z)
+                            blended_w = obs_blur * (1.0 - feather[:, :, None]) + wood * feather[:, :, None]
+                            out[unseen_z] = blended_w[unseen_z]
+                        else:
+                            out[unseen_z] = wood[unseen_z]
                         prov[unseen_z] = 6  # procedural_material
                         filled_mask |= unseen_z
 

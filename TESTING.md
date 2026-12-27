@@ -40,6 +40,14 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase5a1_blender_integration.py` | `blender` | 2 real Blender 5.2 + Godot 4.7.2 tests: continuous feature-weighted `DECIMATE`, `xatlas` + Smart UV fallback, Cycles `CUDA` 7-map high-to-low bake (`normal_tangent`, `ao`, `curvature`, `cavity`, `component_id`, `position_ws.exr`, `normal_ws.exr`), OpenGL `Y+` verification, rigid 2-part isolated bake, and live headless Godot 4.7.2 import smoke |
 | `tests/test_phase5a2_unit.py` | unit | 7 tests: 13 universal PBR presets calibration, specular glare delighting preserving cream/ivory pigment, bounded AO crevice lift, synthetic depth-buffered occlusion + zero background bleed + dedicated plane-domain precedence, 3×3×3 asymmetry guard blocking unmatched armor mirroring, procedural wood interior + editable zone overrides + packed `ORM`, and 1px-border vs interior missed-ray audit |
 | `tests/test_phase5a2_blender_integration.py` | `blender` | 1 real Blender 5.2 + Godot 4.7.2 test: `render_projection_views` raw `.f32` View-Z depth buffer, `export_textured_pbr_glb` single shared packed `ORM` image, `render_texture_proof_views` `pbr_shaded` (`dramatic_rim`), and live headless Godot 4.7.2 import verifying all 5 PBR channels (`albedo`, `normal`, `roughness`, `metallic`, `ao`, `0` errors) |
+| `tests/test_r1_texturing_and_eval.py` | unit | 8 tests: stylized vs realistic PBR presets, AO policy double-darkening guard, unsupervised `auto_infer_material_zones` (matte painted bands, zero black chrome), guarded DIS optical flow, procedural eye textures & non-destructive attachment, hand mitten & eye-socket diagnostics, stage-cache key invalidation, and `TextureAiBackendAdapter` `GpuResourceManager` coordination |
+| `tests/test_r1_blender_godot_integration.py` | `blender` | 2 real Blender 5.2 + Godot 4.7.2 tests: depth-aware `occluder_mask` proving front occluder does NOT mask back wall, and `normal_strength` export + Godot AgX + Sky-IBL parity smoke |
+
+### Unified Visual Evaluation Harness (`scripts/forge3d_eval.py`)
+```powershell
+# Reuses immutable masters, cached proxies/UVs/bakes & produces 5 compact PNG sheets + JSON metrics
+.\.venv\Scripts\python.exe scripts\forge3d_eval.py --assets drake,scout,chest --tag r1_v01
+```
 
 ## 2. Permanent 4-Tier Testing Efficiency Workflow
 

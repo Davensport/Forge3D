@@ -1501,11 +1501,12 @@ def _setup_studio_lights(
 
     created: list[bpy.types.Object] = []
     if lighting_env == "neutral_calibrated":
-        # Calibrated neutral inspection studio matched to Godot 4.7.2 ACES neutral rig
+        # Calibrated soft neutral studio rig matched to Godot 4.7.2 AgX neutral sky-IBL rig.
+        # Lower key elevation (34 deg) and wider angular diameter soften brow/socket shadows.
         rig = (
-            (2.25, (44.0, 0.0, 32.0), (1.0, 0.99, 0.98)),   # Key
-            (0.82, (48.0, 0.0, -45.0), (0.98, 0.99, 1.0)),  # Soft fill
-            (0.65, (66.0, 0.0, 152.0), (0.99, 0.99, 1.0)),  # Rim separation
+            (1.45, (56.0, 0.0, 32.0), (1.0, 0.99, 0.98)),   # Soft Key (~34 deg elev)
+            (0.68, (62.0, 0.0, -45.0), (0.96, 0.98, 1.0)),  # Soft Fill (~28 deg elev)
+            (0.55, (64.0, 0.0, 152.0), (0.99, 0.99, 1.0)),  # Rim separation (~26 deg elev)
         )
     elif lighting_env == "warm_outdoor":
         # Golden key sun + cool sky hemisphere fill + warm ground bounce
@@ -1531,7 +1532,10 @@ def _setup_studio_lights(
         ldata = bpy.data.lights.new(name=f"_FP_Light_{lighting_env}_{idx}", type="SUN")
         ldata.energy = float(energy)
         ldata.color = col
-        ldata.angle = math.radians(14.0 if idx == 0 else 32.0)
+        if lighting_env == "neutral_calibrated":
+            ldata.angle = math.radians(22.0 if idx == 0 else (40.0 if idx == 1 else 30.0))
+        else:
+            ldata.angle = math.radians(14.0 if idx == 0 else 32.0)
         lobj = bpy.data.objects.new(name=f"_FP_Light_{lighting_env}_{idx}", object_data=ldata)
         lobj.rotation_euler = tuple(math.radians(a) for a in rot_deg)
         scene.collection.objects.link(lobj)
@@ -1596,6 +1600,11 @@ def _make_full_pbr_material(
     orm_path: str = "",
     emission_path: str = "",
     preview_multiply_ao: bool = False,
+    ao_preview_strength: float = 0.0,
+    normal_strength: float = 1.0,
+    use_normal_map: bool = True,
+    use_orm_map: bool = True,
+    specular_ior_level: float = 0.5,
 ) -> bpy.types.Material:
     """Build Blender 5.2 Principled BSDF + glTF Material Output (shared packed ORM R=AO G=Rough B=Metal)."""
     mat = bpy.data.materials.new(name=name)
@@ -1604,12 +1613,14 @@ def _make_full_pbr_material(
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
     if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.5
+        bsdf.inputs["Specular IOR Level"].default_value = float(specular_ior_level)
+    bsdf.inputs["Roughness"].default_value = 0.65
+    bsdf.inputs["Metallic"].default_value = 0.0
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
 
     im_base = _load_image_cs(base_color_path, "sRGB")
-    im_norm = _load_image_cs(normal_path, "Non-Color")
-    im_orm = _load_image_cs(orm_path, "Non-Color")
+    im_norm = _load_image_cs(normal_path, "Non-Color") if use_normal_map else None
+    im_orm = _load_image_cs(orm_path, "Non-Color") if use_orm_map else None
     im_emit = _load_image_cs(emission_path, "sRGB")
 
     tex_base = None
@@ -1631,7 +1642,7 @@ def _make_full_pbr_material(
         nt.links.new(sep_orm.outputs["Green"], bsdf.inputs["Roughness"])
         nt.links.new(sep_orm.outputs["Blue"], bsdf.inputs["Metallic"])
 
-        if not preview_multiply_ao:
+        if not preview_multiply_ao and ao_preview_strength <= 0.0:
             # Exact node group required for Blender 5.2 glTF 2.0 packed ORM occlusionTexture export!
             grp = _get_or_create_gltf_output_group()
             gn = nt.nodes.new("ShaderNodeGroup")
@@ -1639,12 +1650,13 @@ def _make_full_pbr_material(
             gn.location = (0, -240)
             nt.links.new(sep_orm.outputs["Red"], gn.inputs["Occlusion"])
 
+    eff_ao_fac = float(ao_preview_strength) if ao_preview_strength > 0.0 else (0.65 if preview_multiply_ao else 0.0)
     if tex_base is not None:
-        if preview_multiply_ao and sep_orm is not None:
+        if eff_ao_fac > 0.0 and sep_orm is not None:
             mix = nt.nodes.new("ShaderNodeMix")
             mix.data_type = "RGBA"
             mix.blend_type = "MULTIPLY"
-            mix.inputs["Factor"].default_value = 0.65
+            mix.inputs["Factor"].default_value = max(0.0, min(1.0, eff_ao_fac))
             nt.links.new(tex_base.outputs["Color"], mix.inputs[6])
             nt.links.new(sep_orm.outputs["Red"], mix.inputs[7])
             nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
@@ -1659,7 +1671,7 @@ def _make_full_pbr_material(
         tex_n.location = (-600, -380)
         nrm = nt.nodes.new("ShaderNodeNormalMap")
         nrm.space = "TANGENT"
-        nrm.inputs["Strength"].default_value = 1.0
+        nrm.inputs["Strength"].default_value = float(normal_strength)
         nrm.location = (-280, -380)
         nt.links.new(tex_n.outputs["Color"], nrm.inputs["Color"])
         nt.links.new(nrm.outputs["Normal"], bsdf.inputs["Normal"])
@@ -2050,7 +2062,9 @@ def render_projection_views(
         sil_png_paths[vname] = str(sil_path)
         occ_mask_path_str = ""
         if occ_meshes:
-            # Render exact orthographic silhouette of mounted removable attachment(s) from same camera!
+            # Render exact orthographic View-Z depth & silhouette of mounted removable attachment(s)
+            # from the EXACT same camera, and mask ONLY where the attachment is actually in front
+            # of the host surface (prevents front attachments from punching ghost holes on back walls!).
             prev_hide = {o: o.hide_render for o in all_meshes}
             for o in all_meshes:
                 o.hide_render = True
@@ -2066,6 +2080,7 @@ def render_projection_views(
             bpy.ops.render.render(write_still=True)
             occ_png = out_dir / f"occluder_mask_{vname}.png"
             o_img = bpy.data.images.load(str(occ_exr_tmp), check_existing=False)
+            depth_eps = 0.005 * extent
             try:
                 ow, oh = int(o_img.size[0]), int(o_img.size[1])
                 obuf = array.array("f", [0.0]) * (ow * oh * 4)
@@ -2074,7 +2089,10 @@ def render_projection_views(
                 try:
                     osb = array.array("f", [0.0]) * (ow * oh * 4)
                     for i in range(0, ow * oh * 4, 4):
-                        m = 1.0 if obuf[i + 3] > 0.5 else 0.0
+                        occ_hit = obuf[i + 3] > 0.5
+                        host_hit = buf[i + 3] > 0.5
+                        # Mask ONLY when occluder hits AND host is empty or strictly behind occluder
+                        m = 1.0 if (occ_hit and ((not host_hit) or (obuf[i] < buf[i] + depth_eps))) else 0.0
                         osb[i] = m; osb[i + 1] = m; osb[i + 2] = m; osb[i + 3] = 1.0
                     osil.pixels.foreach_set(osb)
                     scene.render.image_settings.file_format = "PNG"
@@ -2189,6 +2207,9 @@ def export_textured_pbr_glb(
             orm_path=tex_spec.get("orm", ""),
             emission_path=tex_spec.get("emission", ""),
             preview_multiply_ao=False,
+            ao_preview_strength=0.0,
+            normal_strength=float(tex_spec.get("normal_strength", 1.0)),
+            specular_ior_level=float(tex_spec.get("specular_ior_level", 0.5)),
         )
         obj.data.materials.clear()
         obj.data.materials.append(mat)
@@ -2251,6 +2272,11 @@ def render_texture_proof_views(
     transparent_bg: bool = False,
     bg_color: tuple[float, float, float] = (0.11, 0.12, 0.14),
     include_calibration_swatches: bool = False,
+    normal_strength: float = 1.0,
+    ao_preview_strength: float = 0.0,
+    use_normal_map: bool = True,
+    use_orm_map: bool = True,
+    specular_ior_level: float = 0.5,
 ) -> dict[str, Any]:
     """Render high-contrast frozen-camera studio proof views & macro close-ups."""
     t0 = time.perf_counter()
@@ -2332,9 +2358,10 @@ def render_texture_proof_views(
             o.data.materials.clear()
             o.data.materials.append(mat)
     elif mode == "pbr_shaded":
-        # Match glTF/Godot PBR shader behavior: do NOT heavily multiply AO over Base Color!
-        # (Use 0.0 in neutral_calibrated mode so dark scales, leather & hair never get crushed.)
-        use_ao_mult = (lighting_env != "neutral_calibrated")
+        # Match glTF/Godot PBR shader behavior: respect explicit ao_preview_strength & ablation flags.
+        # In neutral_calibrated mode, default ao_preview_strength=0.0 avoids double-darkening base color;
+        # callers pass ao_preview_strength>0.0 explicitly for controlled lighting/AO ablations.
+        use_ao_mult = (lighting_env != "neutral_calibrated") and (ao_preview_strength <= 0.0) and use_orm_map
         for idx, o in enumerate(meshes):
             md = _lookup_obj_maps(o.name)
             mat = _make_full_pbr_material(
@@ -2344,6 +2371,11 @@ def render_texture_proof_views(
                 orm_path=md.get("orm", orm_map_path),
                 emission_path=md.get("emission", emission_map_path),
                 preview_multiply_ao=use_ao_mult,
+                ao_preview_strength=float(ao_preview_strength),
+                normal_strength=float(md.get("normal_strength", normal_strength)),
+                use_normal_map=bool(use_normal_map),
+                use_orm_map=bool(use_orm_map),
+                specular_ior_level=float(md.get("specular_ior_level", specular_ior_level)),
             )
             o.data.materials.clear()
             o.data.materials.append(mat)
@@ -2377,9 +2409,34 @@ def render_texture_proof_views(
     bg = next((n for n in wnt.nodes if n.type == "BACKGROUND"), None)
     if bg is not None:
         if lighting_env == "neutral_calibrated":
-            # Linear equivalent of #3A3E46 matching Godot neutral calibrated backdrop
-            bg.inputs["Color"].default_value = (0.042, 0.048, 0.061, 1.0)
-            bg.inputs["Strength"].default_value = 0.72
+            # Two-branch world shader matched to Godot 4.7.2 neutral sky-IBL studio:
+            # - Camera rays see flat neutral #3A3E46 backdrop (linear ~0.044, 0.049, 0.060)
+            # - Diffuse/glossy rays see a soft neutral sky dome for metallic reflections & ambient fill!
+            wnt.nodes.clear()
+            wout = wnt.nodes.new("ShaderNodeOutputWorld")
+            mix_sh = wnt.nodes.new("ShaderNodeMixShader")
+            lp = wnt.nodes.new("ShaderNodeLightPath")
+            bg_cam = wnt.nodes.new("ShaderNodeBackground")
+            bg_cam.inputs["Color"].default_value = (0.042, 0.048, 0.061, 1.0)
+            bg_cam.inputs["Strength"].default_value = 1.0
+            bg_env = wnt.nodes.new("ShaderNodeBackground")
+            bg_env.inputs["Strength"].default_value = 0.85
+            tc = wnt.nodes.new("ShaderNodeTexCoord")
+            sep = wnt.nodes.new("ShaderNodeSeparateXYZ")
+            ramp = wnt.nodes.new("ShaderNodeValToRGB")
+            ramp.color_ramp.elements[0].position = 0.0
+            ramp.color_ramp.elements[0].color = (0.14, 0.15, 0.18, 1.0)
+            ramp.color_ramp.elements[1].position = 0.50
+            ramp.color_ramp.elements[1].color = (0.52, 0.55, 0.60, 1.0)
+            top_el = ramp.color_ramp.elements.new(1.0)
+            top_el.color = (0.36, 0.39, 0.44, 1.0)
+            wnt.links.new(tc.outputs["Generated"], sep.inputs["Vector"])
+            wnt.links.new(sep.outputs["Z"], ramp.inputs["Fac"])
+            wnt.links.new(ramp.outputs["Color"], bg_env.inputs["Color"])
+            wnt.links.new(lp.outputs["Is Camera Ray"], mix_sh.inputs["Fac"])
+            wnt.links.new(bg_env.outputs["Background"], mix_sh.inputs[1])
+            wnt.links.new(bg_cam.outputs["Background"], mix_sh.inputs[2])
+            wnt.links.new(mix_sh.outputs["Shader"], wout.inputs["Surface"])
         elif lighting_env == "warm_outdoor" and mode == "pbr_shaded":
             bg.inputs["Color"].default_value = (0.36, 0.44, 0.56, 1.0)
             bg.inputs["Strength"].default_value = 0.42
@@ -2422,7 +2479,7 @@ def render_texture_proof_views(
             cam_obj.rotation_euler = euler
         else:
             cam_obj.rotation_euler = (center - pos).to_track_quat("-Z", "Y").to_euler()
-        cam_data.ortho_scale = extent * 1.18
+        cam_data.ortho_scale = extent * (2.15 if vname == "gameplay_distance" else 1.18)
         out_png = out_dir / f"{prefix}{mode}_{vname}.png"
         scene.render.filepath = str(out_png)
         bpy.ops.render.render(write_still=True)

@@ -449,7 +449,7 @@ class RenderTextureProofViewsParams(BaseModel):
     emission_map_path: str = ""
     overlay_map_path: str = ""
     lighting_env: Literal["neutral_calibrated", "neutral_studio", "warm_outdoor", "dramatic_rim"] = "neutral_studio"
-    per_object_maps: dict[str, dict[str, str]] | None = None
+    per_object_maps: dict[str, dict[str, Any]] | None = None
     closeup_regions: list[dict[str, Any]] | None = None
     articulation_overrides: dict[str, Any] | None = None
     fixed_bbox_min: list[float] | None = None
@@ -457,6 +457,11 @@ class RenderTextureProofViewsParams(BaseModel):
     file_prefix: str = ""
     transparent_bg: bool = False
     include_calibration_swatches: bool = False
+    normal_strength: float = Field(default=1.0, ge=0.0, le=2.0)
+    ao_preview_strength: float = Field(default=0.0, ge=0.0, le=1.0)
+    use_normal_map: bool = True
+    use_orm_map: bool = True
+    specular_ior_level: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
 class ExportExrToRawF32Params(BaseModel):
@@ -480,7 +485,7 @@ class RenderProjectionViewsParams(BaseModel):
 class ExportTexturedPbrGlbParams(BaseModel):
     uv_proxy_glb_path: str
     output_glb_path: str
-    per_object_textures: dict[str, dict[str, str]]
+    per_object_textures: dict[str, dict[str, Any]]
     export_format: Literal["GLB", "GLTF_SEPARATE"] = "GLB"
     articulation_overrides: dict[str, Any] | None = None
 
