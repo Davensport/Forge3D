@@ -378,6 +378,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         keep_primary_island_only=bool(p.get("keep_primary_island_only", False)),
         occluder_objects=p.get("occluder_objects"),
         padding_factor=float(p.get("padding_factor", 1.12)),
+        include_pos_normal_maps=bool(p.get("include_pos_normal_maps", False)),
     ),
     "export_textured_pbr_glb": lambda p: texture_ops.export_textured_pbr_glb(
         p["uv_proxy_glb_path"],

@@ -1,9 +1,11 @@
 # Python
 .venv/
 .venv-ai/
+.venv-tex/
 .venv-vision/
 venv/
 venv-ai/
+venv-tex/
 venv-vision/
 llama_cpp_bin/
 __pycache__/

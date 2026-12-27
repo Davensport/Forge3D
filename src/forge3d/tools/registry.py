@@ -480,6 +480,7 @@ class RenderProjectionViewsParams(BaseModel):
     keep_primary_island_only: bool = False
     occluder_objects: list[str] | None = None
     padding_factor: float = Field(default=1.12, ge=1.0, le=2.0)
+    include_pos_normal_maps: bool = False
 
 
 class ExportTexturedPbrGlbParams(BaseModel):

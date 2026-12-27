@@ -1135,7 +1135,27 @@ func _apply_camera() -> void:
 """,
         encoding="utf-8",
     )
-    return {"showcase_dir": str(SHOWCASE_R1_DIR), "assets": copies}
+    return {
+        "showcase_dir": str(SHOWCASE_R1_DIR),
+        "assets": copies,
+        **__import__(
+            "forge3d.evaluation.godot_showcase",
+            fromlist=["write_windows_showcase_launcher", "import_and_verify_godot_project"],
+        ).write_windows_showcase_launcher(
+            SHOWCASE_R1_DIR,
+            GODOT_EXE_DEFAULT,
+            base_name="Launch_R1_Showcase",
+            title="Forge3D R1 Stylized PBR Showcase",
+        ),
+        "import_verification": __import__(
+            "forge3d.evaluation.godot_showcase",
+            fromlist=["import_and_verify_godot_project"],
+        ).import_and_verify_godot_project(
+            SHOWCASE_R1_DIR,
+            GODOT_EXE_DEFAULT,
+            [f"assets/{Path(p).name}" for p in copies.values()],
+        ),
+    }
 
 
 def run_evaluation(cfg: EvalConfig) -> dict[str, Any]:

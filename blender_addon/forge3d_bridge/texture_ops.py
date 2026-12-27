@@ -1864,6 +1864,7 @@ def render_projection_views(
     keep_primary_island_only: bool = False,
     occluder_objects: list[str] | None = None,
     padding_factor: float = 1.12,
+    include_pos_normal_maps: bool = False,
 ) -> dict[str, Any]:
     """Render exact float32 orthographic View-Z depth (.f32), binary silhouettes, and cameras.json."""
     t0 = time.perf_counter()
@@ -1941,9 +1942,10 @@ def render_projection_views(
             mn.x = min(mn.x, wc.x); mn.y = min(mn.y, wc.y); mn.z = min(mn.z, wc.z)
             mx.x = max(mx.x, wc.x); mx.y = max(mx.y, wc.y); mx.z = max(mx.z, wc.z)
     center = (mn + mx) * 0.5
+    half_max = max(abs(mx.x - center.x), abs(mx.y - center.y), abs(mx.z - center.z), 1e-4)
     extent = max(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z, 0.05)
-    dist = extent * 2.5
-    ortho_scale = extent * float(padding_factor)
+    dist = max(extent, 2.0 * half_max) * 2.5
+    ortho_scale = (2.0 * half_max * float(padding_factor)) if include_pos_normal_maps else (extent * float(padding_factor))
 
     # Build linear View-Z Depth emission shader (outputs EXACT metric depth in Red channel; 0.0 on miss via world!)
     depth_mat = bpy.data.materials.new("_ProjDepthMat")
@@ -1959,6 +1961,49 @@ def render_projection_views(
     dnt.links.new(cam_data_node.outputs["View Z Depth"], comb.inputs["Blue"])
     dnt.links.new(comb.outputs["Color"], dem.inputs["Color"])
     dnt.links.new(dem.outputs["Emission"], dout.inputs["Surface"])
+
+    pos_mat = None
+    nrm_mat = None
+    if include_pos_normal_maps:
+        # Normalized object-centered position: ((pos - center) / (2 * half_max)) + 0.5 -> [0, 1]
+        pos_mat = bpy.data.materials.new("_ProjPosNormMat")
+        pnt = _ensure_node_tree(pos_mat)
+        pnt.nodes.clear()
+        pout = pnt.nodes.new("ShaderNodeOutputMaterial")
+        pem = pnt.nodes.new("ShaderNodeEmission")
+        pgeom = pnt.nodes.new("ShaderNodeNewGeometry")
+        psub = pnt.nodes.new("ShaderNodeVectorMath")
+        psub.operation = "SUBTRACT"
+        psub.inputs[1].default_value = (float(center.x), float(center.y), float(center.z))
+        pmul = pnt.nodes.new("ShaderNodeVectorMath")
+        pmul.operation = "SCALE"
+        pmul.inputs["Scale"].default_value = 1.0 / (2.0 * float(half_max))
+        padd = pnt.nodes.new("ShaderNodeVectorMath")
+        padd.operation = "ADD"
+        padd.inputs[1].default_value = (0.5, 0.5, 0.5)
+        pnt.links.new(pgeom.outputs["Position"], psub.inputs[0])
+        pnt.links.new(psub.outputs["Vector"], pmul.inputs[0])
+        pnt.links.new(pmul.outputs["Vector"], padd.inputs[0])
+        pnt.links.new(padd.outputs["Vector"], pem.inputs["Color"])
+        pnt.links.new(pem.outputs["Emission"], pout.inputs["Surface"])
+
+        # World-space normal: normal * 0.5 + 0.5 -> [0, 1] (matches MV-Adapter official encoding!)
+        nrm_mat = bpy.data.materials.new("_ProjNormalMat")
+        nnt = _ensure_node_tree(nrm_mat)
+        nnt.nodes.clear()
+        nout = nnt.nodes.new("ShaderNodeOutputMaterial")
+        nem = nnt.nodes.new("ShaderNodeEmission")
+        ngeom = nnt.nodes.new("ShaderNodeNewGeometry")
+        nmul = nnt.nodes.new("ShaderNodeVectorMath")
+        nmul.operation = "SCALE"
+        nmul.inputs["Scale"].default_value = 0.5
+        nadd = nnt.nodes.new("ShaderNodeVectorMath")
+        nadd.operation = "ADD"
+        nadd.inputs[1].default_value = (0.5, 0.5, 0.5)
+        nnt.links.new(ngeom.outputs["Normal"], nmul.inputs[0])
+        nnt.links.new(nmul.outputs["Vector"], nadd.inputs[0])
+        nnt.links.new(nadd.outputs["Vector"], nem.inputs["Color"])
+        nnt.links.new(nem.outputs["Emission"], nout.inputs["Surface"])
 
     for obj in active_meshes:
         obj.data.materials.clear()
@@ -2111,6 +2156,46 @@ def render_projection_views(
             for o, h_state in prev_hide.items():
                 o.hide_render = h_state
 
+        pos_png_str = ""
+        nrm_png_str = ""
+        if include_pos_normal_maps and pos_mat is not None and nrm_mat is not None:
+            # Render opaque neutral-gray 0.5 background matching MV-Adapter's official conditioning tensor
+            prev_trans = scene.render.film_transparent
+            prev_bg_c = tuple(bg.inputs["Color"].default_value) if bg is not None else (0.0, 0.0, 0.0, 1.0)
+            prev_bg_s = float(bg.inputs["Strength"].default_value) if bg is not None else 0.0
+            try:
+                scene.render.film_transparent = False
+                if bg is not None:
+                    bg.inputs["Color"].default_value = (0.5, 0.5, 0.5, 1.0)
+                    bg.inputs["Strength"].default_value = 1.0
+                scene.render.image_settings.file_format = "PNG"
+                scene.render.image_settings.color_depth = "8"
+                scene.render.image_settings.color_mode = "RGB"
+
+                for obj in active_meshes:
+                    obj.data.materials.clear()
+                    obj.data.materials.append(pos_mat)
+                pos_out = out_dir / f"pos_{vname}.png"
+                scene.render.filepath = str(pos_out)
+                bpy.ops.render.render(write_still=True)
+                pos_png_str = str(pos_out)
+
+                for obj in active_meshes:
+                    obj.data.materials.clear()
+                    obj.data.materials.append(nrm_mat)
+                nrm_out = out_dir / f"normal_{vname}.png"
+                scene.render.filepath = str(nrm_out)
+                bpy.ops.render.render(write_still=True)
+                nrm_png_str = str(nrm_out)
+            finally:
+                scene.render.film_transparent = prev_trans
+                if bg is not None:
+                    bg.inputs["Color"].default_value = prev_bg_c
+                    bg.inputs["Strength"].default_value = prev_bg_s
+                for obj in active_meshes:
+                    obj.data.materials.clear()
+                    obj.data.materials.append(depth_mat)
+
         cameras_meta[vname] = {
             "view_name": vname,
             "resolution": int(resolution),
@@ -2122,6 +2207,8 @@ def render_projection_views(
             "depth_f32_path": str(f32_path),
             "silhouette_png_path": str(sil_path),
             "occluder_mask_png_path": occ_mask_path_str,
+            "pos_png_path": pos_png_str,
+            "normal_png_path": nrm_png_str,
             "origin": "bottom_left",
         }
 

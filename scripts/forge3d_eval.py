@@ -18,6 +18,7 @@ from forge3d.evaluation.harness import EvalConfig, run_evaluation
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Forge3D Unified Asset Evaluation Harness")
+    ap.add_argument("--mode", default="r1", choices=["r1", "r2_drake"], help="Evaluation mode")
     ap.add_argument("--assets", default="drake,scout,chest", help="Comma-separated assets: drake,scout,chest")
     ap.add_argument("--tag", default="r1_v01", help="Versioned derived output tag")
     ap.add_argument("--baseline", default="phase5a2_1_v01", help="Baseline milestone folder for comparisons")
@@ -25,7 +26,13 @@ def main() -> int:
     ap.add_argument("--engines", default="blender,godot", help="Comma-separated: blender,godot")
     ap.add_argument("--no-cache", action="store_true", help="Disable stage-level cache reuse")
     ap.add_argument("--enable-dis-flow", action="store_true", help="Enable DIS optical flow for main projection outputs")
+    ap.add_argument("--blind-seed", type=int, default=20261227, help="Seed for randomized blind A-E candidate mapping")
     args = ap.parse_args()
+
+    if args.mode == "r2_drake":
+        from forge3d.evaluation.r2_drake_eval import run_r2_drake_evaluation
+        summary = run_r2_drake_evaluation(tag=args.tag, blind_seed=args.blind_seed)
+        return 0 if summary.get("immutable_hashes_intact", False) else 2
 
     assets = [a.strip().lower() for a in args.assets.split(",") if a.strip()]
     stages = {"ablation", "texture", "render", "godot", "sheets", "showcase"} if args.stages.strip().lower() == "all" else {s.strip().lower() for s in args.stages.split(",") if s.strip()}

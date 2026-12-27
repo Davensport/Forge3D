@@ -62,6 +62,21 @@ Verified installed on this host (Python 3.13.3, **4.83 GiB** disk usage; desktop
 
 > **Model weights are NOT yet downloaded.** See [MODEL_SETUP.md](MODEL_SETUP.md) for exact `tencent/Hunyuan3D-2mv` file manifests (`4.59 GiB`), SHA-256 checksums, and license details.
 
+## 4b. Milestone R2-A Isolated Texture AI Worker Environment (`d:\Forge3D\.venv-tex`)
+
+Verified installed on this host (Python `3.13.3`, PyTorch `2.14.1+cu126`; `.venv` and `.venv-ai` untouched; **zero `nvdiffrast`, zero `cvcuda`, zero CUDA Toolkit**):
+
+| Package / Model | Version / Size | License | Purpose |
+| --- | --- | --- | --- |
+| `torch` / `torchvision` | `2.14.1+cu126` / `0.29.1+cu126` | BSD-3 | CUDA 12.6 GPU inference |
+| `diffusers` / `transformers` / `accelerate` | `0.43.0` / `5.27.1` / `1.16.0` | Apache 2.0 | `MarigoldIntrinsicsPipeline`, SDXL backbone, safetensors loading |
+| `mvadapter` (pure-Python `--no-deps`) | `0.1.0` | MIT | `MVAdapterI2MVSDXLPipeline`, `DecoupledMVRowColSelfAttnProcessor2_0`, `ShiftSNRScheduler` |
+| `marigold-iid-lighting-v1-1` (`H:\Forge3D\Models\`) | `2.404 GiB` fp16 | CreativeML Open RAIL++-M | Intrinsic Albedo, Shading, Residual decomposition |
+| `marigold-iid-appearance-v1-1` (`H:\Forge3D\Models\`) | `2.404 GiB` fp16 *(0.790 GiB deduped)* | CreativeML Open RAIL++-M | Intrinsic Albedo, Roughness, Metallicity estimation |
+| `mv-adapter-ig2mv-sdxl` (`H:\Forge3D\Models\`) | `3.355 GiB` | Apache 2.0 | Geometry-conditioned 6-view SDXL adapter |
+| `sdxl-base-1-0` (`H:\Forge3D\Models\`) | `6.309 GiB` minimal fp16 | CreativeML Open RAIL++-M | SDXL base backbone (skips onnx/flax/openvino/fp32/stock vae) |
+| `sdxl-vae-fp16-fix` (`H:\Forge3D\Models\`) | `0.312 GiB` | MIT | Numerically stable FP16 SDXL VAE |
+
 ## 5. Additional Researched Local AI Candidates (Catalog Only)
 
 | Candidate | Repository | Views | Est. VRAM | License | Windows Notes |

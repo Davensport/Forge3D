@@ -199,6 +199,12 @@ def _view_pose(view_name: str, target: Vector, dist: float) -> tuple[Vector, tup
         return Vector((tx, ty, tz + dist)), (0.0, 0.0, 0.0)
     if view_name == "bottom":
         return Vector((tx, ty, tz - dist)), (math.radians(180.0), 0.0, 0.0)
+    if view_name == "mvadapter_top":
+        # Matches huanngzh/MV-Adapter camera.py (elev=+89.99, az=+90): right=-X, up=-Y (front)
+        return Vector((tx, ty, tz + dist)), (0.0, 0.0, math.pi)
+    if view_name == "mvadapter_bottom":
+        # Matches huanngzh/MV-Adapter camera.py (elev=-89.99, az=+90): right=-X, up=+Y (back)
+        return Vector((tx, ty, tz - dist)), (math.pi, 0.0, math.pi)
     if view_name == "front_left_3q":
         return Vector((tx + dist * 0.62, ty - dist * 0.68, tz + dist * 0.36)), None
     if view_name == "front_right_3q":

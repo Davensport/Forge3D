@@ -1,0 +1,16 @@
+# Isolated pure-Python AI texturing worker dependencies (.venv-tex, Python 3.13 + CUDA 12.6).
+# Strictly NO nvdiffrast, NO cvcuda, NO pymeshlab, NO open3d, NO gradio, NO spandrel.
+# PyTorch + torchvision CUDA 12.6 are installed separately via setup_tex_venv.ps1.
+diffusers>=0.43.0
+transformers>=4.48.0
+accelerate>=1.0.0
+safetensors>=0.4.5
+huggingface-hub>=0.27.0
+einops>=0.7.0
+omegaconf>=2.3.0
+pillow>=10.4.0
+opencv-python>=4.10.0
+numpy>=2.0.0
+psutil>=6.0.0
+pyyaml>=6.0.0
+scipy>=1.14.0

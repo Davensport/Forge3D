@@ -8,13 +8,13 @@ This file documents the invariants, architecture, commands, and workflows that A
 
 **Forge3D** is a local, offline-first, AI-assisted 3D asset creation studio for **Windows 11**, built with **PySide6**, an **OpenGL 3.3 Core** viewport, an authenticated **Blender 5.2 LTS** IPC bridge, isolated local **Hunyuan3D-2mv** image-to-3D generation, and Phase 3 geometry/silhouette inspection & local VLM infrastructure.
 
-- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection — **feature-frozen per D5**), Phase 4 Milestones 4A–4D (`2015bba` — **feature-frozen per D5**), Phase 4.5 Milestones 4.5A–4.5B.2 (`80a5831`), Phase 5 Milestones **5A.1** (`c115733`), **5A.2** (`9e386e1`), **5A.2.1** (`61df7b8`), independent audit (`1e6f4df`), **R0** (architectural alignment), **R1** (lighting/AO policy, primary-view projection + guarded DIS flow, reusable stylized material mode + unsupervised auto-zones, depth-aware occluder mask, procedural eye/hand diagnostics, calibrated Blender↔Godot 4.7.2 AgX + Sky-IBL parity, unified `scripts/forge3d_eval.py`, stage cache, `GodotShowcase_R1`), and **R2 Technical Preparation** (`R2_AI_TEXTURING_PREP.md` + `ai_worker_interface.py`) are complete.
-- **Active Gate**: **R0 + R1 + R2-Prep Complete** — awaiting user visual review of `H:\Forge3D\Evaluation\r1_v01\sheets\*.png` and explicit approval for R2-A model downloads/installations before beginning R2 AI-assisted comparisons (V2–V4).
-- **Scope Rule**: Do **not** download models/runtimes, install packages/CUDA Toolkits, extend frozen Phase 4 / Phase 3E features (D5), or start R2 integration / R3–R7 (Texture Studio UI is deferred to R7 per D9) unless the user explicitly approves.
+- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection — **feature-frozen per D5**), Phase 4 Milestones 4A–4D (`2015bba` — **feature-frozen per D5**), Phase 4.5 Milestones 4.5A–4.5B.2 (`80a5831`), Phase 5 Milestones **5A.1** (`c115733`), **5A.2** (`9e386e1`), **5A.2.1** (`61df7b8`), independent audit (`1e6f4df`), **R0** (architectural alignment), **R1** (lighting/AO policy, primary-view projection + guarded DIS flow, reusable stylized material mode + unsupervised auto-zones, depth-aware occluder mask, procedural eye/hand diagnostics, calibrated Blender↔Godot 4.7.2 AgX + Sky-IBL parity, unified `scripts/forge3d_eval.py`, stage cache, `GodotShowcase_R1`), and **R2-A** (isolated `.venv-tex`, 5 SHA-256-verified models in `H:\Forge3D\Models\`, pure-Python Marigold-IID Lighting/Appearance + MV-Adapter IG2MV SDXL adapters w/ zero `nvdiffrast`/`cvcuda`, Drake V0–V4 blind & technical evaluation, Godot showcase auto-import fix + `GodotShowcase_R2`) are complete.
+- **Active Gate**: **R2-A Complete** — awaiting user **blind** visual review of `H:\Forge3D\Evaluation\r2_v01\blind\*.png` and `H:\Forge3D\GodotShowcase_R2\` (separate answer key at `H:\Forge3D\Evaluation\r2_v01\technical\R2_ANSWER_KEY_AND_TECHNICAL_REPORT.md`) before selecting the winning texture pipeline for R2-B/R3.
+- **Scope Rule**: Do **not** download additional unapproved models/runtimes, install CUDA Toolkits / `nvdiffrast` / `cvcuda`, extend frozen Phase 4 / Phase 3E features (D5), or start R2-B/R2-C/R3–R7 (Texture Studio UI deferred to R7 per D9) unless the user explicitly approves.
 
 ---
 
-## 2. Three-Environment Isolation (Strict Rule)
+## 2. Four-Environment Isolation (Strict Rule)
 
 Never mix dependencies across environments:
 
@@ -22,7 +22,7 @@ Never mix dependencies across environments:
 | --- | --- | --- | --- |
 | **Desktop Orchestrator** | `.venv` | **3.13** *(do NOT use 3.15)* | PySide6 UI, PyOpenGL, OpenCV/Pillow, Trimesh, NumPy, Pydantic v2, SQLite, psutil, **`xatlas 0.0.11` (MIT)**, pytest. Keep free of PyTorch/CUDA. |
 | **AI Generation Worker** | `.venv-ai` | **3.13** *(per-worker pinned 3.10/3.11 allowed for future AI workers per D4)* | Isolated PyTorch `2.14.1+cu126` + `hy3dgen v2.0.2` (`--no-deps`) + `diffusers 0.43.0`. Runs `src/forge3d/generation/worker_server.py`. |
-| **Texture AI Worker** *(future R2)* | `.venv-tex` *(planned, D4)* | **3.11 or 3.13** | Future isolated worker conforming to `src/forge3d/texturing/ai_worker_interface.py` (NOT created yet). |
+| **Texture AI Worker** *(R2-A)* | `.venv-tex` | **3.13** | Isolated PyTorch `2.14.1+cu126` + `diffusers 0.43.0` + `transformers 5.27.1` + pure-Python `mvadapter 0.1.0` (`--no-deps`, zero `nvdiffrast`/`cvcuda`). Runs `src/forge3d/texturing/texture_worker_server.py`. |
 | **Vision Worker** *(optional)* | `.venv-vision` | **3.13** | Optional isolated Transformers Qwen3-VL worker (`src/forge3d/vision/vision_worker_server.py`). |
 | **Blender Runtime** | Blender 5.2.3 LTS | Bundled 3.13 | Runs `blender_addon/forge3d_bridge/`. **MUST import only Python stdlib, `bpy`, `bmesh`, and `mathutils`** — zero third-party pip packages. |
 
