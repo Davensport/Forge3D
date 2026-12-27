@@ -569,11 +569,21 @@ def run_chest(bridge: BlenderBridge, gpu_mgr: GpuResourceManager) -> dict[str, A
         print(f"    - {c.component_name}: cov={c.coverage_pct:.2f}% misses={c.missed_ray_pixels}", flush=True)
 
     # Also build optimized original-lock swap test verifying box/lid hashes remain untouched!
-    box_lid_hashes_before = {
-        c.component_name: compute_file_sha256(Path(c.maps["normal_tangent"]))
-        for c in bake_res.components
-        if "003" in c.component_name and "Extracted" in c.component_name or "004" in c.component_name
-    }
+    # Match stable object/component names (Root_Treasure_Chest_45B, Chest_Lid) across ALL baked maps.
+    def _box_lid_all_map_hashes() -> dict[str, dict[str, str]]:
+        out: dict[str, dict[str, str]] = {}
+        for c in bake_res.components:
+            cname = c.component_name.lower()
+            if "root_treasure_chest" in cname or "chest_lid" in cname:
+                out[c.component_name] = {
+                    mk: compute_file_sha256(Path(mp))
+                    for mk, mp in sorted(c.maps.items())
+                    if Path(mp).exists()
+                }
+        return out
+
+    box_lid_hashes_before = _box_lid_all_map_hashes()
+    assert len(box_lid_hashes_before) == 2, f"Expected box+lid components, got {list(box_lid_hashes_before)}"
     swap_p_cfg = ProxyConfig(
         target_triangles=11200,
         per_object_targets={"TrimmedBase.001": 5500, "Extracted": 4200, "Extracted.001": 1500},
@@ -582,12 +592,12 @@ def run_chest(bridge: BlenderBridge, gpu_mgr: GpuResourceManager) -> dict[str, A
     )
     swap_p_res = generate_versioned_proxy(bridge, swap_master, out_root / "proxies/chest_orig_lock_swap", swap_p_cfg, proxy_name="chest_orig_lock_swap")
     swap_uv_res = unwrap_proxy_with_xatlas(swap_p_res.output_glb_path, out_root / "uv_orig_lock_swap", uv_cfg, output_name="chest_swap_uv", fallback_bridge=bridge)
-    box_lid_hashes_after = {
-        c.component_name: compute_file_sha256(Path(c.maps["normal_tangent"]))
-        for c in bake_res.components
-        if "003" in c.component_name and "Extracted" in c.component_name or "004" in c.component_name
-    }
-    swap_preserves_box_lid = (box_lid_hashes_before == box_lid_hashes_after and len(box_lid_hashes_before) > 0)
+    box_lid_hashes_after = _box_lid_all_map_hashes()
+    swap_preserves_box_lid = (
+        len(box_lid_hashes_before) == 2
+        and all(len(v) > 0 for v in box_lid_hashes_before.values())
+        and box_lid_hashes_before == box_lid_hashes_after
+    )
 
     _record_texture_set_db(
         proj,

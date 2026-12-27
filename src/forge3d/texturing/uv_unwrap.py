@@ -498,3 +498,79 @@ def unwrap_proxy_with_xatlas(
         keep_backup=False,
     )
     return res
+
+
+def audit_uv_overlap_classification(
+    uv_glb_path: str | Path,
+    *,
+    grid_sz: int = 1024,
+) -> dict[str, Any]:
+    """Classify UV overlap raster hits into sub-pixel seam/edge quantization vs true interior overlaps."""
+    src = Path(uv_glb_path).resolve()
+    scene = trimesh.load(str(src), force="scene", process=False)
+    if not isinstance(scene, trimesh.Scene):
+        scene = trimesh.Scene(geometry={"Asset": scene})
+
+    per_obj: list[dict[str, Any]] = []
+    for gname, geom in scene.geometry.items():
+        if not isinstance(geom, trimesh.Trimesh) or len(geom.faces) == 0:
+            continue
+        uv = getattr(getattr(geom, "visual", None), "uv", None)
+        if uv is None or len(uv) != len(geom.vertices):
+            continue
+        uvs = np.asarray(uv, dtype=np.float32)
+        faces = np.asarray(geom.faces, dtype=np.int32)
+        area2 = _triangle_2d_areas(uvs, faces)
+        zero_area = int(np.sum(area2 < 1e-10))
+        exact_area_pct = round(100.0 * float(np.sum(area2)), 3)
+
+        # Standard tolerance (0.015) vs strict interior tolerance (0.12)
+        ov_edge, pct_edge, _ = _rasterize_overlap_audit(uvs, faces, grid_sz=grid_sz)
+
+        counts_strict = np.zeros((grid_sz, grid_sz), dtype=np.int32)
+        pts = np.clip(uvs, 0.0, 1.0) * (grid_sz - 1)
+        for a, b, c in faces.tolist():
+            p0, p1, p2 = pts[a], pts[b], pts[c]
+            x0 = int(max(0, math.floor(min(p0[0], p1[0], p2[0]))))
+            x1 = int(min(grid_sz - 1, math.ceil(max(p0[0], p1[0], p2[0]))))
+            y0 = int(max(0, math.floor(min(p0[1], p1[1], p2[1]))))
+            y1 = int(min(grid_sz - 1, math.ceil(max(p0[1], p1[1], p2[1]))))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1])
+            if abs(denom) < 1e-8:
+                continue
+            xs = np.arange(x0, x1 + 1, dtype=np.float32) + 0.5
+            ys = np.arange(y0, y1 + 1, dtype=np.float32) + 0.5
+            gx, gy = np.meshgrid(xs, ys)
+            w1 = ((p1[1] - p2[1]) * (gx - p2[0]) + (p2[0] - p1[0]) * (gy - p2[1])) / denom
+            w2 = ((p2[1] - p0[1]) * (gx - p2[0]) + (p0[0] - p2[0]) * (gy - p2[1])) / denom
+            w3 = 1.0 - w1 - w2
+            inside = (w1 > 0.12) & (w2 > 0.12) & (w3 > 0.12)
+            if inside.any():
+                counts_strict[y0 : y1 + 1, x0 : x1 + 1] += inside.astype(np.int32)
+        occupied_s = int(np.sum(counts_strict >= 1))
+        ov_interior = int(np.sum(counts_strict >= 2))
+        pct_interior = round(100.0 * float(ov_interior) / max(1, occupied_s), 5)
+
+        per_obj.append(
+            {
+                "object_name": gname,
+                "triangle_count": int(len(faces)),
+                "zero_area_uv_tris": zero_area,
+                "exact_2d_area_pct": exact_area_pct,
+                "edge_raster_overlap_px": int(ov_edge),
+                "edge_raster_overlap_pct": float(pct_edge),
+                "strict_interior_overlap_px": ov_interior,
+                "strict_interior_overlap_pct": pct_interior,
+                "classification": (
+                    "subpixel_edge_artifact" if ov_interior == 0 else "has_interior_overlap"
+                ),
+            }
+        )
+    return {
+        "uv_glb_path": str(src),
+        "grid_size": int(grid_sz),
+        "objects": per_obj,
+        "any_true_interior_overlap": any(o["strict_interior_overlap_px"] > 0 for o in per_obj),
+    }

@@ -331,3 +331,62 @@ def run_high_to_low_bake(
     if progress_cb:
         progress_cb("Bake complete", 1.0)
     return res
+
+
+def audit_missed_ray_pixels(
+    coverage_mask_path: str | Path,
+    uv_island_mask_path: str | Path,
+    *,
+    normal_map_path: str | Path | None = None,
+    dilation_px: int = 8,
+) -> dict[str, Any]:
+    """Classify missed bake pixels into 1px UV island boundary quantization vs true interior misses."""
+    import cv2
+
+    cov_p = Path(coverage_mask_path)
+    isl_p = Path(uv_island_mask_path)
+    with Image.open(cov_p) as cim, Image.open(isl_p) as iim:
+        cov = np.asarray(cim.convert("RGB"))[:, :, 0] > 127
+        isl = np.asarray(iim.convert("RGB"))[:, :, 0] > 127
+
+    miss = isl & (~cov)
+    isl_u8 = isl.astype(np.uint8)
+    eroded = cv2.erode(isl_u8, np.ones((3, 3), dtype=np.uint8), iterations=1).astype(bool)
+    boundary_1px = isl & (~eroded)
+    miss_boundary = miss & boundary_1px
+    miss_interior = miss & eroded
+
+    n_isl = int(np.sum(isl))
+    n_miss = int(np.sum(miss))
+    n_bound = int(np.sum(miss_boundary))
+    n_inter = int(np.sum(miss_interior))
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(miss.astype(np.uint8), connectivity=8)
+    max_cc_px = int(stats[1:, cv2.CC_STAT_AREA].max()) if n_cc > 1 else 0
+
+    normal_non_black_at_miss = 0
+    if normal_map_path and Path(normal_map_path).exists() and n_miss > 0:
+        with Image.open(normal_map_path) as nim:
+            narr = np.asarray(nim)
+        if narr.ndim == 3:
+            mag = np.max(narr[:, :, :3], axis=2)
+            # 16-bit PNGs use 0..65535; non-zero means dilation filled the missed pixel cleanly
+            normal_non_black_at_miss = int(np.sum(mag[miss] > 0))
+
+    return {
+        "uv_island_pixels": n_isl,
+        "missed_pixels_total": n_miss,
+        "missed_pct": round(100.0 * n_miss / max(1, n_isl), 5),
+        "boundary_1px_misses": n_bound,
+        "boundary_1px_share_pct": round(100.0 * n_bound / max(1, n_miss), 2) if n_miss > 0 else 0.0,
+        "interior_misses": n_inter,
+        "interior_miss_pct_of_island": round(100.0 * n_inter / max(1, n_isl), 6),
+        "connected_components": max(0, int(n_cc - 1)),
+        "max_component_pixels": max_cc_px,
+        "dilation_px": int(dilation_px),
+        "missed_pixels_filled_in_normal": normal_non_black_at_miss,
+        "visible_defect_risk": (
+            "negligible"
+            if (n_inter <= 25 and max_cc_px <= 32)
+            else ("low" if n_inter <= 200 else "inspect")
+        ),
+    }

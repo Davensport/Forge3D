@@ -119,6 +119,9 @@ def _handle_client(conn: socket.socket) -> None:
                 "bake_high_to_low_maps",
                 "generate_decimated_proxy",
                 "render_texture_proof_views",
+                "render_projection_views",
+                "export_textured_pbr_glb",
+                "export_exr_to_raw_f32",
                 "unwrap_proxy_smart_uv",
             }
             wait_s = 900.0 if req.get("tool") in long_tools else 115.0

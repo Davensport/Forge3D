@@ -1,8 +1,8 @@
 # Forge3D Phase 5 Architecture — High-to-Low Baking, UV Generation, Reference-Based Texturing, PBR Materials & Initial Game-Ready Asset Preparation
 
-> **Status**: **Milestone 5A.1 Complete & Verified — Milestones 5A.2–5A.4 Pending User Approval**  
-> **Baseline Commit**: `80a5831` (plan `de9701d`; Milestone 5A.1 verified 2026-12-26)  
-> **Date**: 2026-12-26  
+> **Status**: **Milestones 5A.1–5A.2 Complete & Verified — Milestones 5A.3–5A.4 Pending User Approval**  
+> **Baseline Commit**: `80a5831` (plan `de9701d`; Milestone 5A.1 `c115733`; Milestone 5A.2 verified 2026-12-27)  
+> **Date**: 2026-12-27  
 > **Target Hardware**: Windows 11 Home 10.0.26300 · NVIDIA RTX 4070 Ti SUPER (16,376 MiB VRAM, CC 8.9, Driver 595.79, CUDA Driver 13.2) · AMD Ryzen 9 7900X (12c/24t) · 32 GB DDR5 RAM (`31.1 GB` usable) · Blender 5.2.3 LTS (Cycles **OPTIX & CUDA** verified)  
 > **Scope Guard**: Planning and feasibility review **only**. Zero production code modified, zero packages or software installed, zero model weights downloaded, zero original assets modified, zero pushes to remote.
 

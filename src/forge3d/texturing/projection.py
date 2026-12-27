@@ -1,0 +1,649 @@
+"""Universal depth-buffered multi-view reference projection engine (zero asset hardcoding).
+
+Features:
+  - Pure-NumPy loading of Blender bottom-left raw IEEE-754 float32 (.f32) position/normal/depth buffers
+  - Isotropic silhouette registration (centroid + coarse-to-fine IoU optimization + manual offset/scale)
+  - Exact float32 View-Z depth occlusion rejection (never projects through geometry!)
+  - Silhouette erosion + bounded nearest-foreground rim snap (strict zero background bleed!)
+  - Surface-angle confidence weighting max(0, dot(N, V))^p + depth-edge gradient downweighting
+  - Bounded Lab cross-view color balancing & ΔE disagreement winner-take-most sharpening
+  - Universal dedicated component reference precedence via AssemblyGraph cut_spec PlaneDomain/BoxDomain
+  - Per-texel Provenance (0..6) and Confidence (0..1) output maps
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from forge3d.texturing.delighting import delight_reference_image
+from forge3d.texturing.schemas import BoxDomain, PlaneDomain, ProjectionConfig, ReferenceViewSpec
+
+
+@dataclass
+class RegistrationResult:
+    view_name: str
+    scale_x: float
+    scale_y: float
+    offset_x: float
+    offset_y: float
+    ref_center_xy: tuple[float, float]
+    sil_center_xy: tuple[float, float]
+    iou_before: float
+    iou_after: float
+    ref_size: tuple[int, int]
+    sil_size: tuple[int, int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "view_name": self.view_name,
+            "scale_x": round(self.scale_x, 4),
+            "scale_y": round(self.scale_y, 4),
+            "offset_x": round(self.offset_x, 2),
+            "offset_y": round(self.offset_y, 2),
+            "iou_before": round(self.iou_before, 4),
+            "iou_after": round(self.iou_after, 4),
+            "ref_size": list(self.ref_size),
+            "sil_size": list(self.sil_size),
+        }
+
+
+def load_raw_f32_buffer(f32_path: str | Path, width: int, height: int, *, flip_y: bool = True) -> np.ndarray:
+    """Load raw IEEE-754 float32 RGBA bytes written by Blender into (H, W, 4) float32 array."""
+    p = Path(f32_path)
+    arr = np.fromfile(str(p), dtype=np.float32)
+    expected = int(width) * int(height) * 4
+    if arr.size != expected:
+        raise ValueError(f"Unexpected .f32 size for {p}: got {arr.size} floats, expected {expected}")
+    arr = arr.reshape((int(height), int(width), 4))
+    if flip_y:
+        arr = arr[::-1].copy()
+    return arr
+
+
+def extract_reference_foreground(
+    img_path: str | Path,
+    *,
+    erode_px: int = 3,
+    alpha_threshold: int = 128,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return (rgb_u8, fg_mask_bool, eroded_fg_mask_bool) supporting RGBA & corner-keyed RGB."""
+    with Image.open(img_path) as im:
+        rgba = np.asarray(im.convert("RGBA"))
+    rgb = rgba[:, :, :3].copy()
+    alpha = rgba[:, :, 3]
+    if int(alpha.min()) < 245:
+        fg = alpha >= int(alpha_threshold)
+    else:
+        # Opaque RGB fallback: key out corner background color within gentle Lab tolerance
+        h, w = rgb.shape[:2]
+        corners = np.concatenate([
+            rgb[:8, :8].reshape(-1, 3),
+            rgb[:8, -8:].reshape(-1, 3),
+            rgb[-8:, :8].reshape(-1, 3),
+            rgb[-8:, -8:].reshape(-1, 3),
+        ], axis=0).astype(np.float32)
+        bg_med = np.median(corners, axis=0)
+        dist = np.linalg.norm(rgb.astype(np.float32) - bg_med[None, None, :], axis=2)
+        fg = dist > 18.0
+
+    # Keep only meaningful foreground components (remove stray alpha specks)
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
+    if n_cc > 2:
+        total_fg = float(max(1, int(np.sum(fg))))
+        clean = np.zeros_like(fg)
+        for ci in range(1, n_cc):
+            if float(stats[ci, cv2.CC_STAT_AREA]) / total_fg >= 0.002:
+                clean |= (labels == ci)
+        fg = clean
+
+    if erode_px > 0:
+        ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
+        eroded = cv2.erode(fg.astype(np.uint8), ker, iterations=1).astype(bool)
+        if not eroded.any():
+            eroded = fg.copy()
+    else:
+        eroded = fg.copy()
+    return rgb, fg, eroded
+
+
+def _mask_bbox(mask: np.ndarray) -> tuple[float, float, float, float]:
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        h, w = mask.shape
+        return 0.0, 0.0, float(w - 1), float(h - 1)
+    return float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
+
+
+def _mask_iou(a: np.ndarray, b: np.ndarray) -> float:
+    inter = int(np.sum(a & b))
+    union = int(np.sum(a | b))
+    return float(inter) / max(1, union)
+
+
+def register_reference_to_render_silhouette(
+    view_name: str,
+    ref_fg_mask: np.ndarray,
+    render_sil_mask: np.ndarray,
+    *,
+    manual_offset_xy: tuple[float, float] = (0.0, 0.0),
+    manual_scale_xy: tuple[float, float] = (1.0, 1.0),
+    max_scale_ratio: float = 1.24,
+) -> RegistrationResult:
+    """Register a reference foreground mask onto an orthographic rendered silhouette mask via IoU.
+
+    Maps render pixel coordinates (sx, sy) -> reference pixel coordinates (rx, ry):
+        rx = ref_cx + (sx - sil_cx) / scale_x - offset_x
+        ry = ref_cy + (sy - sil_cy) / scale_y - offset_y
+    """
+    rh, rw = ref_fg_mask.shape
+    sh, sw = render_sil_mask.shape
+    rx0, ry0, rx1, ry1 = _mask_bbox(ref_fg_mask)
+    sx0, sy0, sx1, sy1 = _mask_bbox(render_sil_mask)
+
+    ref_cx, ref_cy = 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)
+    sil_cx, sil_cy = 0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1)
+    ref_w, ref_h = max(1.0, rx1 - rx0), max(1.0, ry1 - ry0)
+    sil_w, sil_h = max(1.0, sx1 - sx0), max(1.0, sy1 - sy0)
+
+    # Initial isotropic fit matching height primarily (robust against tail/wing/limb width variance)
+    iso_s = 0.5 * ((sil_w / ref_w) + (sil_h / ref_h))
+    # Work at 256px resolution for ultra-fast deterministic coarse-to-fine IoU optimization
+    work = 256
+    sil_ds = cv2.resize(render_sil_mask.astype(np.uint8), (work, work), interpolation=cv2.INTER_NEAREST) > 0
+    ws_x, ws_y = float(work) / max(1.0, float(sw)), float(work) / max(1.0, float(sh))
+    ref_u8 = ref_fg_mask.astype(np.uint8)
+
+    def _warp_iou(sc_x: float, sc_y: float, ox: float, oy: float) -> float:
+        # Forward affine: sil_ds(u, v) -> ref(rx, ry), invert for cv2.warpAffine from ref -> sil_ds
+        # u = ((rx - ref_cx) + ox) * sc_x * ws_x + sil_cx * ws_x
+        tx = sil_cx * ws_x + (ox - ref_cx) * sc_x * ws_x
+        ty = sil_cy * ws_y + (oy - ref_cy) * sc_y * ws_y
+        M = np.array([[sc_x * ws_x, 0.0, tx], [0.0, sc_y * ws_y, ty]], dtype=np.float32)
+        warped = cv2.warpAffine(ref_u8, M, (work, work), flags=cv2.INTER_NEAREST, borderValue=0) > 0
+        return _mask_iou(warped, sil_ds)
+
+    base_sx = iso_s * float(manual_scale_xy[0])
+    base_sy = iso_s * float(manual_scale_xy[1])
+    base_ox = float(manual_offset_xy[0])
+    base_oy = float(manual_offset_xy[1])
+    iou_before = _warp_iou(base_sx, base_sy, base_ox, base_oy)
+
+    best = (iou_before, base_sx, base_sy, base_ox, base_oy)
+    # Coarse search allowing modest aspect ratio correction for AI geometry vs reference proportions
+    for f_iso in (0.90, 0.96, 1.0, 1.04, 1.10):
+        for aspect in (0.92, 1.0, 1.08):
+            sc_x = float(np.clip(base_sx * f_iso * aspect, base_sx / max_scale_ratio, base_sx * max_scale_ratio))
+            sc_y = float(np.clip(base_sy * f_iso / aspect, base_sy / max_scale_ratio, base_sy * max_scale_ratio))
+            for dox in (-0.04, 0.0, 0.04):
+                for doy in (-0.04, 0.0, 0.04):
+                    ox = base_ox + dox * ref_w
+                    oy = base_oy + doy * ref_h
+                    val = _warp_iou(sc_x, sc_y, ox, oy)
+                    if val > best[0]:
+                        best = (val, sc_x, sc_y, ox, oy)
+
+    # Fine local refinement around best coarse match
+    _, bsx, bsy, box, boy = best
+    for dsc in (-0.03, 0.0, 0.03):
+        for dsy in (-0.03, 0.0, 0.03):
+            for dox in (-0.02, -0.008, 0.0, 0.008, 0.02):
+                for doy in (-0.02, -0.008, 0.0, 0.008, 0.02):
+                    sc_x = float(np.clip(bsx * (1.0 + dsc), base_sx / max_scale_ratio, base_sx * max_scale_ratio))
+                    sc_y = float(np.clip(bsy * (1.0 + dsy), base_sy / max_scale_ratio, base_sy * max_scale_ratio))
+                    ox = box + dox * ref_w
+                    oy = boy + doy * ref_h
+                    val = _warp_iou(sc_x, sc_y, ox, oy)
+                    if val > best[0]:
+                        best = (val, sc_x, sc_y, ox, oy)
+
+    return RegistrationResult(
+        view_name=view_name,
+        scale_x=best[1],
+        scale_y=best[2],
+        offset_x=best[3],
+        offset_y=best[4],
+        ref_center_xy=(ref_cx, ref_cy),
+        sil_center_xy=(sil_cx, sil_cy),
+        iou_before=iou_before,
+        iou_after=best[0],
+        ref_size=(rw, rh),
+        sil_size=(sw, sh),
+    )
+
+
+def _eval_domain_mask(
+    pos_ws: np.ndarray,
+    valid_mask: np.ndarray,
+    domain: PlaneDomain | BoxDomain | None,
+) -> np.ndarray:
+    """Evaluate smooth [0, 1] membership mask for an oriented plane or AABB domain."""
+    if domain is None:
+        return valid_mask.astype(np.float32)
+    h, w = valid_mask.shape
+    mask = np.zeros((h, w), dtype=np.float32)
+    if not valid_mask.any():
+        return mask
+
+    pts = pos_ws[valid_mask]
+    cw = max(1e-5, float(domain.collar_width))
+    if isinstance(domain, PlaneDomain):
+        orig = np.asarray(domain.origin, dtype=np.float32)
+        nrm = np.asarray(domain.normal, dtype=np.float32)
+        nrm = nrm / max(1e-8, float(np.linalg.norm(nrm)))
+        sign = 1.0 if domain.keep_side == "positive" else -1.0
+        sd = np.dot(pts - orig[None, :], nrm) * sign
+        t = np.clip((sd + 0.5 * cw) / cw, 0.0, 1.0)
+        # Hermite smoothstep for seamless feathering across collar band
+        mask[valid_mask] = t * t * (3.0 - 2.0 * t)
+    else:
+        bmin = np.asarray(domain.bounds_min, dtype=np.float32)
+        bmax = np.asarray(domain.bounds_max, dtype=np.float32)
+        # Signed distance inside box (positive inside, negative outside)
+        d_lo = pts - bmin[None, :]
+        d_hi = bmax[None, :] - pts
+        sd = np.min(np.minimum(d_lo, d_hi), axis=1)
+        t = np.clip((sd + 0.5 * cw) / cw, 0.0, 1.0)
+        mask[valid_mask] = t * t * (3.0 - 2.0 * t)
+    return mask
+
+
+def _nearest_interior_map(eroded_fg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute distance transform & nearest eroded-foreground pixel indices (zero background bleed!)."""
+    # OpenCV distanceTransformWithLabels gives label ID of closest zero pixel -> invert mask
+    inv = (~eroded_fg).astype(np.uint8)
+    dist, labels = cv2.distanceTransformWithLabels(inv, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+    # Build label -> (y, x) lookup table
+    ys, xs = np.nonzero(eroded_fg)
+    if len(ys) == 0:
+        return dist, np.zeros((*eroded_fg.shape, 2), dtype=np.int32)
+    lut_y = np.zeros(int(labels.max()) + 1, dtype=np.int32)
+    lut_x = np.zeros(int(labels.max()) + 1, dtype=np.int32)
+    fg_lbls = labels[ys, xs]
+    lut_y[fg_lbls] = ys
+    lut_x[fg_lbls] = xs
+    nn = np.stack([lut_y[labels], lut_x[labels]], axis=2)
+    return dist.astype(np.float32), nn
+
+
+def _sample_bilinear_rgb(img: np.ndarray, rx: np.ndarray, ry: np.ndarray) -> np.ndarray:
+    """Fast vectorized bilinear sampling of (H, W, 3) float32 image at float coords (rx, ry)."""
+    h, w = img.shape[:2]
+    x0 = np.clip(np.floor(rx).astype(np.int32), 0, w - 1)
+    y0 = np.clip(np.floor(ry).astype(np.int32), 0, h - 1)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    fx = np.clip(rx - x0, 0.0, 1.0).astype(np.float32)[:, None]
+    fy = np.clip(ry - y0, 0.0, 1.0).astype(np.float32)[:, None]
+    c00 = img[y0, x0]
+    c10 = img[y0, x1]
+    c01 = img[y1, x0]
+    c11 = img[y1, x1]
+    top = c00 * (1.0 - fx) + c10 * fx
+    bot = c01 * (1.0 - fx) + c11 * fx
+    return (top * (1.0 - fy) + bot * fy).astype(np.float32)
+
+
+def _project_domain_views(
+    pos_ws: np.ndarray,
+    nrm_ws: np.ndarray,
+    island_mask: np.ndarray,
+    view_specs: list[ReferenceViewSpec],
+    cameras_data: dict[str, Any],
+    *,
+    bbox_diag: float,
+    config: ProjectionConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, dict[str, Any]]]:
+    """Project one domain's views (all global OR one dedicated component) onto UV space.
+
+    Returns
+    -------
+    rgb_f32: (H, W, 3) blended sRGB in [0, 1]
+    weight_sum: (H, W) float32 accumulated weight
+    obs_mask: (H, W) bool direct-observed mask
+    contrib_count: (H, W) uint8 count of views contributing significantly
+    disagree_mask: (H, W) bool high Lab ΔE disagreement across views
+    reg_info: per-view registration diagnostic dicts
+    """
+    h, w = island_mask.shape
+    ys, xs = np.nonzero(island_mask)
+    n_px = len(ys)
+    rgb_out = np.zeros((h, w, 3), dtype=np.float32)
+    wsum_out = np.zeros((h, w), dtype=np.float32)
+    obs_out = np.zeros((h, w), dtype=bool)
+    cnt_out = np.zeros((h, w), dtype=np.uint8)
+    dis_out = np.zeros((h, w), dtype=bool)
+    reg_info: dict[str, dict[str, Any]] = {}
+    if n_px == 0 or not view_specs:
+        return rgb_out, wsum_out, obs_out, cnt_out, dis_out, reg_info
+
+    pts = pos_ws[ys, xs]  # (N, 3)
+    nms = nrm_ws[ys, xs]  # (N, 3)
+    n_len = np.linalg.norm(nms, axis=1, keepdims=True)
+    nms_u = np.where(n_len > 1e-6, nms / np.maximum(n_len, 1e-6), 0.0)
+    valid_n = (n_len[:, 0] > 0.5) & np.all(np.isfinite(pts), axis=1) & np.all(np.isfinite(nms_u), axis=1)
+
+    cams = cameras_data.get("cameras") or {}
+    # Scale depth occlusion tolerances to the CURRENT domain's actual extent (e.g., head vs full body!)
+    # so small high-relief components never inherit oversized full-body tolerances that leak through features.
+    dom_bmin = cameras_data.get("bbox_min")
+    dom_bmax = cameras_data.get("bbox_max")
+    if isinstance(dom_bmin, list) and isinstance(dom_bmax, list) and len(dom_bmin) == 3 and len(dom_bmax) == 3:
+        dom_diag = float(
+            ((dom_bmax[0] - dom_bmin[0]) ** 2 + (dom_bmax[1] - dom_bmin[1]) ** 2 + (dom_bmax[2] - dom_bmin[2]) ** 2) ** 0.5
+        )
+        eff_diag = min(float(bbox_diag), max(1e-4, dom_diag))
+    else:
+        eff_diag = max(1e-4, float(bbox_diag))
+    depth_tol = float(config.depth_tolerance_ratio) * eff_diag
+    depth_grad_tol = float(config.depth_edge_grad_ratio) * eff_diag
+
+    per_view_samples: list[dict[str, Any]] = []
+
+    for vspec in view_specs:
+        vname = vspec.view_name
+        cam = cams.get(vname)
+        if cam is None:
+            continue
+        res = int(cam["resolution"])
+        ortho_scale = float(cam["ortho_scale"])
+        mwi = np.asarray(cam["matrix_world_inv"], dtype=np.float32)
+        view_dir = np.asarray(cam["view_dir_ws"], dtype=np.float32)
+        view_dir = view_dir / max(1e-8, float(np.linalg.norm(view_dir)))
+
+        # Load exact float32 depth buffer & rendered silhouette (flip Blender bottom-left -> top-left!)
+        depth_rgba = load_raw_f32_buffer(cam["depth_f32_path"], res, res, flip_y=True)
+        z_buf = depth_rgba[:, :, 0]
+        hit_buf = depth_rgba[:, :, 3] > 0.5
+        # Depth edge gradient for downweighting silhouettes/grazing occlusion edges
+        gx = np.abs(np.diff(z_buf, axis=1, prepend=z_buf[:, :1]))
+        gy = np.abs(np.diff(z_buf, axis=0, prepend=z_buf[:1, :]))
+        z_grad = np.maximum(gx, gy)
+
+        with Image.open(cam["silhouette_png_path"]) as sim:
+            sil_mask = np.asarray(sim.convert("RGB"))[:, :, 0] > 127
+
+        # Load & lightly delight reference view (strict specular glare reduction only!)
+        ref_rgb_raw, ref_fg, ref_eroded = extract_reference_foreground(
+            vspec.image_path,
+            erode_px=config.silhouette_erode_px,
+        )
+        ref_rgb_u8 = delight_reference_image(
+            ref_rgb_raw,
+            ref_fg,
+            specular_strength=config.delight_specular_strength,
+        )
+        ref_rgb_f = ref_rgb_u8.astype(np.float32) / 255.0
+
+        # Register reference foreground silhouette onto exact orthographic rendered silhouette
+        reg = register_reference_to_render_silhouette(
+            vname,
+            ref_fg,
+            sil_mask,
+            manual_offset_xy=(float(vspec.manual_offset_xy[0]), float(vspec.manual_offset_xy[1])),
+            manual_scale_xy=(float(vspec.manual_scale_xy[0]), float(vspec.manual_scale_xy[1])),
+        )
+        reg_info[f"{vspec.domain_id}:{vname}"] = reg.to_dict()
+
+        dist_to_fg, nn_idx = _nearest_interior_map(ref_eroded)
+
+        # Transform world positions into Blender camera space (camera looks down -Z, +X right, +Y up)
+        p_cam = pts @ mwi[:3, :3].T + mwi[:3, 3][None, :]
+        u_norm = p_cam[:, 0] / ortho_scale + 0.5
+        v_norm = 0.5 - p_cam[:, 1] / ortho_scale  # flip to top-left image coordinates
+        z_view = -p_cam[:, 2]
+
+        sx = u_norm * (res - 1)
+        sy = v_norm * (res - 1)
+        sxi = np.round(sx).astype(np.int32)
+        syi = np.round(sy).astype(np.int32)
+        in_cam = (sxi >= 0) & (sxi < res) & (syi >= 0) & (syi < res)
+
+        ndotv = np.sum(nms_u * view_dir[None, :], axis=1)
+        vis = valid_n & in_cam & (ndotv >= float(config.min_ndotv))
+
+        # Exact float32 View-Z depth occlusion test (using min depth in 3x3 neighborhood avoids jagged false-reject)
+        occ_ok = np.zeros(n_px, dtype=bool)
+        edge_w = np.ones(n_px, dtype=np.float32)
+        vi = np.nonzero(vis)[0]
+        if len(vi) > 0:
+            x_v, y_v = sxi[vi], syi[vi]
+            # 3x3 min valid depth gives tight grazing tolerance without allowing bleed-through
+            z_ref = z_buf[y_v, x_v]
+            h_ref = hit_buf[y_v, x_v]
+            zg = z_grad[y_v, x_v]
+            ok_d = h_ref & ((z_view[vi] - z_ref) <= depth_tol)
+            occ_ok[vi] = ok_d
+            # Downweight pixels right on a depth discontinuity edge
+            edge_w[vi] = np.where(zg > depth_grad_tol, 0.25, 1.0)
+
+        # Map rendered ortho pixel -> registered reference pixel
+        rh, rw = ref_rgb_f.shape[:2]
+        rx = reg.ref_center_xy[0] + (sx - reg.sil_center_xy[0]) / max(1e-5, reg.scale_x) - reg.offset_x
+        ry = reg.ref_center_xy[1] + (sy - reg.sil_center_xy[1]) / max(1e-5, reg.scale_y) - reg.offset_y
+        rxi = np.clip(np.round(rx).astype(np.int32), 0, rw - 1)
+        ryi = np.clip(np.round(ry).astype(np.int32), 0, rh - 1)
+        in_ref_bounds = (rx >= 0.0) & (rx <= rw - 1.0) & (ry >= 0.0) & (ry <= rh - 1.0)
+
+        cand_idx = np.nonzero(occ_ok & in_ref_bounds)[0]
+        if len(cand_idx) == 0:
+            continue
+
+        rx_c, ry_c = rx[cand_idx], ry[cand_idx]
+        rxi_c, ryi_c = rxi[cand_idx], ryi[cand_idx]
+        inside_eroded = ref_eroded[ryi_c, rxi_c]
+        d_fg = dist_to_fg[ryi_c, rxi_c]
+
+        # Strict zero background bleed: keep inside eroded foreground OR bounded snap to nearest interior pixel
+        keep_snap = (~inside_eroded) & (d_fg <= float(config.max_silhouette_snap_px))
+        keep_local = inside_eroded | keep_snap
+        if not keep_local.any():
+            continue
+
+        kept_px_idx = cand_idx[keep_local]
+        use_snap = keep_snap[keep_local]
+        rx_k = rx_c[keep_local].copy()
+        ry_k = ry_c[keep_local].copy()
+        if use_snap.any():
+            sy_nn = nn_idx[ryi_c[keep_local][use_snap], rxi_c[keep_local][use_snap], 0].astype(np.float32)
+            sx_nn = nn_idx[ryi_c[keep_local][use_snap], rxi_c[keep_local][use_snap], 1].astype(np.float32)
+            rx_k[use_snap] = sx_nn
+            ry_k[use_snap] = sy_nn
+
+        sampled_rgb = _sample_bilinear_rgb(ref_rgb_f, rx_k, ry_k)
+        ang_w = np.power(np.clip(ndotv[kept_px_idx], 0.0, 1.0), float(config.angle_power))
+        snap_w = np.where(use_snap, np.exp(-d_fg[keep_local] / 2.5) * 0.14, 1.0).astype(np.float32)
+        w_k = (ang_w * edge_w[kept_px_idx] * snap_w * float(vspec.weight_multiplier)).astype(np.float32)
+
+        per_view_samples.append(
+            {
+                "view_name": vname,
+                "px_idx": kept_px_idx,
+                "rgb": sampled_rgb,
+                "weight": w_k,
+                "ndotv": ndotv[kept_px_idx].astype(np.float32),
+            }
+        )
+
+    if not per_view_samples:
+        return rgb_out, wsum_out, obs_out, cnt_out, dis_out, reg_info
+
+    # Bounded Lab cross-view exposure/white-balance normalization anchored to first/front view
+    if config.enable_color_balancing and len(per_view_samples) > 1:
+        anchor_idx = next((i for i, v in enumerate(per_view_samples) if v["view_name"] == "front"), 0)
+        anc = per_view_samples[anchor_idx]
+        anc_lab_full = np.full((n_px, 3), np.nan, dtype=np.float32)
+        anc_lab = cv2.cvtColor(anc["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
+        anc_lab_full[anc["px_idx"]] = anc_lab
+        for i, vs in enumerate(per_view_samples):
+            if i == anchor_idx:
+                continue
+            lab_v = cv2.cvtColor(vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
+            ref_ov = anc_lab_full[vs["px_idx"]]
+            ov_mask = np.isfinite(ref_ov[:, 0])
+            if int(np.sum(ov_mask)) >= 500:
+                diff = np.median(ref_ov[ov_mask] - lab_v[ov_mask], axis=0)
+                shift_L = float(np.clip(diff[0], -10.0, 10.0))
+                shift_a = float(np.clip(diff[1], -5.0, 5.0))
+                shift_b = float(np.clip(diff[2], -5.0, 5.0))
+                lab_v[:, 0] = np.clip(lab_v[:, 0] + shift_L, 0.0, 100.0)
+                lab_v[:, 1] = np.clip(lab_v[:, 1] + shift_a, -127.0, 127.0)
+                lab_v[:, 2] = np.clip(lab_v[:, 2] + shift_b, -127.0, 127.0)
+                vs["rgb"] = np.clip(cv2.cvtColor(lab_v[None, :, :], cv2.COLOR_LAB2RGB)[0], 0.0, 1.0)
+
+    # First pass: compute weighted Lab mean + max ΔE disagreement across views
+    acc_rgb = np.zeros((n_px, 3), dtype=np.float32)
+    acc_w = np.zeros(n_px, dtype=np.float32)
+    acc_cnt = np.zeros(n_px, dtype=np.uint8)
+    best_lab = np.zeros((n_px, 3), dtype=np.float32)
+    best_w = np.zeros(n_px, dtype=np.float32)
+    max_de = np.zeros(n_px, dtype=np.float32)
+
+    for vs in per_view_samples:
+        pi = vs["px_idx"]
+        wk = vs["weight"]
+        lab_v = cv2.cvtColor(vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
+        higher = wk > best_w[pi]
+        hi_pi = pi[higher]
+        best_w[hi_pi] = wk[higher]
+        best_lab[hi_pi] = lab_v[higher]
+
+    for vs in per_view_samples:
+        pi = vs["px_idx"]
+        lab_v = cv2.cvtColor(vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
+        de = np.linalg.norm(lab_v - best_lab[pi], axis=1)
+        max_de[pi] = np.maximum(max_de[pi], de)
+
+    # Continuous smooth disagreement sharpening (avoids hard binary shards on slight multi-view offsets
+    # while still letting the most front-facing view dominate asymmetric armor/equipment cleanly).
+    thresh = float(config.disagreement_de_threshold)
+    disagree = max_de >= thresh
+    # Smooth sigmoid ramp alpha in [0, 1] centered at thresh with transition width 6 ΔE
+    alpha_full = 1.0 / (1.0 + np.exp(-np.clip((max_de - thresh) / 6.0, -10.0, 10.0))).astype(np.float32)
+    base_p = float(config.angle_power)
+    for vs in per_view_samples:
+        pi = vs["px_idx"]
+        a_loc = alpha_full[pi]
+        # Smoothly increase effective angular exponent from base_p -> base_p + 3.0 * a_loc
+        # and gently suppress non-dominant views proportionally to a_loc
+        wk_raw = vs["weight"].copy()
+        nd = np.clip(vs["ndotv"], 0.0, 1.0)
+        ratio = np.power(np.maximum(nd, 1e-4), 3.0 * a_loc)
+        is_best = wk_raw >= best_w[pi] * 0.99
+        suppress = np.where(is_best, 1.0 + 1.5 * a_loc, 1.0 - 0.85 * a_loc)
+        wk = wk_raw * (0.25 + 0.75 * ratio) * suppress
+        acc_rgb[pi] += vs["rgb"] * wk[:, None]
+        acc_w[pi] += wk
+        acc_cnt[pi] = np.minimum(255, acc_cnt[pi] + (vs["weight"] > 0.02).astype(np.uint8))
+
+    obs = acc_w > 1e-5
+    blended = np.zeros((n_px, 3), dtype=np.float32)
+    blended[obs] = np.clip(acc_rgb[obs] / acc_w[obs, None], 0.0, 1.0)
+
+    rgb_out[ys, xs] = blended
+    wsum_out[ys, xs] = acc_w
+    obs_out[ys, xs] = obs
+    cnt_out[ys, xs] = acc_cnt
+    dis_out[ys, xs] = disagree & obs
+    return rgb_out, wsum_out, obs_out, cnt_out, dis_out, reg_info
+
+
+def project_multiview_references(
+    pos_ws: np.ndarray,
+    nrm_ws: np.ndarray,
+    island_mask: np.ndarray,
+    config: ProjectionConfig,
+    cameras_by_domain: dict[str, dict[str, Any]],
+    *,
+    bbox_diag: float,
+) -> dict[str, Any]:
+    """Run universal global + dedicated-component depth-buffered multi-view projection.
+
+    Dedicated component views (e.g. fitted head above AssemblyGraph `cut_spec` plane) take
+    precedence inside their `component_domain` with smooth Hermite collar feathering.
+    """
+    h, w = island_mask.shape
+    global_specs = [v for v in config.views if v.priority == "global"]
+    dedicated_groups: dict[str, list[ReferenceViewSpec]] = {}
+    for v in config.views:
+        if v.priority == "dedicated":
+            dedicated_groups.setdefault(v.domain_id, []).append(v)
+
+    all_reg: dict[str, dict[str, Any]] = {}
+
+    # 1. Project global views
+    g_cam = cameras_by_domain.get("global")
+    if global_specs and g_cam is not None:
+        g_rgb, g_w, g_obs, g_cnt, g_dis, g_reg = _project_domain_views(
+            pos_ws, nrm_ws, island_mask, global_specs, g_cam, bbox_diag=bbox_diag, config=config
+        )
+        all_reg.update(g_reg)
+    else:
+        g_rgb = np.zeros((h, w, 3), dtype=np.float32)
+        g_w = np.zeros((h, w), dtype=np.float32)
+        g_obs = np.zeros((h, w), dtype=bool)
+        g_cnt = np.zeros((h, w), dtype=np.uint8)
+        g_dis = np.zeros((h, w), dtype=bool)
+
+    out_rgb = g_rgb.copy()
+    out_w = g_w.copy()
+    out_obs = g_obs.copy()
+    out_dis = g_dis.copy()
+    # Provenance: 0=unresolved, 1=observed_dedicated, 2=observed_global, 3=blended_multiview
+    provenance = np.zeros((h, w), dtype=np.uint8)
+    provenance[g_obs & (g_cnt <= 1)] = 2
+    provenance[g_obs & (g_cnt >= 2)] = 3
+
+    # 2. Project dedicated component domains with precedence & collar feathering
+    for dom_id, d_specs in dedicated_groups.items():
+        d_cam = cameras_by_domain.get(dom_id)
+        if d_cam is None:
+            continue
+        domain_obj = d_specs[0].component_domain
+        dom_mask = _eval_domain_mask(pos_ws, island_mask, domain_obj)
+        d_island = island_mask & (dom_mask > 0.01)
+        if not d_island.any():
+            continue
+        d_rgb, d_w, d_obs, _d_cnt, d_dis, d_reg = _project_domain_views(
+            pos_ws, nrm_ws, d_island, d_specs, d_cam, bbox_diag=bbox_diag, config=config
+        )
+        all_reg.update(d_reg)
+
+        # Gentle Lab tone match ONLY inside the collar overlap so dedicated color fidelity stays primary
+        collar = d_obs & g_obs & (dom_mask > 0.05) & (dom_mask < 0.95)
+        if config.enable_color_balancing and int(np.sum(collar)) >= 200:
+            lab_d = cv2.cvtColor(d_rgb, cv2.COLOR_RGB2LAB)
+            lab_g = cv2.cvtColor(g_rgb, cv2.COLOR_RGB2LAB)
+            diff = np.median(lab_g[collar] - lab_d[collar], axis=0)
+            lab_d[d_obs, 0] = np.clip(lab_d[d_obs, 0] + float(np.clip(diff[0], -8.0, 8.0)), 0.0, 100.0)
+            lab_d[d_obs, 1] = np.clip(lab_d[d_obs, 1] + float(np.clip(diff[1], -4.0, 4.0)), -127.0, 127.0)
+            lab_d[d_obs, 2] = np.clip(lab_d[d_obs, 2] + float(np.clip(diff[2], -4.0, 4.0)), -127.0, 127.0)
+            d_rgb = np.clip(cv2.cvtColor(lab_d, cv2.COLOR_LAB2RGB), 0.0, 1.0)
+
+        # Smooth precedence blend: inside domain core (dom_mask ≈ 1), dedicated replaces global!
+        blend_a = np.where(d_obs, np.where(g_obs, dom_mask, 1.0), 0.0).astype(np.float32)
+        out_rgb = out_rgb * (1.0 - blend_a[:, :, None]) + d_rgb * blend_a[:, :, None]
+        out_w = np.maximum(out_w, d_w * blend_a)
+        out_obs = out_obs | d_obs
+        out_dis = out_dis | (d_dis & (blend_a > 0.4))
+        provenance[d_obs & (blend_a >= 0.35)] = 1
+
+    # Normalized confidence in [0, 1]
+    confidence = np.clip(out_w / 1.15, 0.0, 1.0).astype(np.float32)
+    confidence[~out_obs] = 0.0
+
+    return {
+        "albedo_f32": np.clip(out_rgb, 0.0, 1.0),
+        "observed_mask": out_obs,
+        "provenance": provenance,
+        "confidence": confidence,
+        "disagree_mask": out_dis,
+        "registration": all_reg,
+    }

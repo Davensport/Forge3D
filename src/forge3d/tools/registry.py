@@ -428,11 +428,26 @@ class BakeHighToLowMapsParams(BaseModel):
 class RenderTextureProofViewsParams(BaseModel):
     glb_path: str
     output_dir: str
-    mode: Literal["clay", "wireframe", "uv_checker", "normal_only", "normal_ao", "surface_distance"] = "clay"
+    mode: Literal[
+        "clay",
+        "wireframe",
+        "uv_checker",
+        "normal_only",
+        "normal_ao",
+        "surface_distance",
+        "base_color_only",
+        "pbr_shaded",
+        "texture_overlay",
+    ] = "clay"
     views: list[str] | None = None
     resolution: int = Field(default=768, ge=128, le=2048)
     normal_map_path: str = ""
     ao_map_path: str = ""
+    base_color_map_path: str = ""
+    orm_map_path: str = ""
+    emission_map_path: str = ""
+    overlay_map_path: str = ""
+    lighting_env: Literal["neutral_studio", "warm_outdoor", "dramatic_rim"] = "neutral_studio"
     per_object_maps: dict[str, dict[str, str]] | None = None
     closeup_regions: list[dict[str, Any]] | None = None
     articulation_overrides: dict[str, Any] | None = None
@@ -440,6 +455,29 @@ class RenderTextureProofViewsParams(BaseModel):
     fixed_bbox_max: list[float] | None = None
     file_prefix: str = ""
     transparent_bg: bool = False
+
+
+class ExportExrToRawF32Params(BaseModel):
+    exr_path: str
+    out_f32_path: str
+
+
+class RenderProjectionViewsParams(BaseModel):
+    glb_path: str
+    output_dir: str
+    views: list[str] | None = None
+    resolution: int = Field(default=1024, ge=128, le=2048)
+    clip_plane: dict[str, Any] | None = None
+    object_filter: list[str] | None = None
+    padding_factor: float = Field(default=1.12, ge=1.0, le=2.0)
+
+
+class ExportTexturedPbrGlbParams(BaseModel):
+    uv_proxy_glb_path: str
+    output_glb_path: str
+    per_object_textures: dict[str, dict[str, str]]
+    export_format: Literal["GLB", "GLTF_SEPARATE"] = "GLB"
+    articulation_overrides: dict[str, Any] | None = None
 
 
 def build_default_tool_registry() -> ToolRegistry:
@@ -767,9 +805,30 @@ def build_default_tool_registry() -> ToolRegistry:
         ToolDefinition(
             name="render_texture_proof_views",
             category=ToolCategory.INSPECTION,
-            description="Render frozen-camera studio proof views (clay, wireframe, UV checker, normal, normal+AO, distance).",
-            phase_target="Phase 5A.1",
+            description="Render frozen-camera studio proof views (clay, wireframe, UV checker, normal, normal+AO, distance, base color, PBR shaded, texture overlay).",
+            phase_target="Phase 5A.2",
             params_model=RenderTextureProofViewsParams,
+        ),
+        ToolDefinition(
+            name="export_exr_to_raw_f32",
+            category=ToolCategory.MATERIALS,
+            description="Convert a Blender-readable float32 EXR buffer to raw IEEE-754 float32 RGBA bytes for offline projection.",
+            phase_target="Phase 5A.2",
+            params_model=ExportExrToRawF32Params,
+        ),
+        ToolDefinition(
+            name="render_projection_views",
+            category=ToolCategory.INSPECTION,
+            description="Render exact float32 orthographic View-Z depth (.f32), silhouettes, and cameras.json for multi-view reference projection.",
+            phase_target="Phase 5A.2",
+            params_model=RenderProjectionViewsParams,
+        ),
+        ToolDefinition(
+            name="export_textured_pbr_glb",
+            category=ToolCategory.MATERIALS,
+            description="Export glTF 2.0 PBR GLB/glTF with shared packed ORM (R=AO, G=Roughness, B=Metallic), normals, tangents, and sockets.",
+            phase_target="Phase 5A.2",
+            params_model=ExportTexturedPbrGlbParams,
         ),
     ]
     for t in active_tools:

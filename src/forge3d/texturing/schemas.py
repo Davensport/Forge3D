@@ -262,6 +262,16 @@ class GodotImportVerification(BaseModel):
     imported_has_uvs: bool = False
     imported_has_normals: bool = False
     imported_has_tangents: bool = False
+    imported_material_count: int = 0
+    imported_materials_with_albedo: int = 0
+    imported_materials_with_roughness: int = 0
+    imported_materials_with_metallic: int = 0
+    imported_materials_with_ao: int = 0
+    imported_triangle_count: int = 0
+    imported_material_names: list[str] = Field(default_factory=list)
+    imported_mesh_names: list[str] = Field(default_factory=list)
+    godot_screenshot_paths: dict[str, str] = Field(default_factory=dict)
+    godot_render_backend: str = ""
     godot_errors: list[str] = Field(default_factory=list)
     godot_stdout_tail: str = ""
     elapsed_seconds: float = 0.0
@@ -283,4 +293,185 @@ class Phase5A1AssetManifest(BaseModel):
     godot_verification: GodotImportVerification | None = None
     # Reserved hook for future Phase 7/9 LOD generation (not implemented in Phase 5A.1)
     lod_levels: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+# ---------------------------------------------------------------------------
+# Phase 5A.2 Universal Multi-View Reference Projection & PBR Material Schemas
+# ---------------------------------------------------------------------------
+
+ProvenanceCode = Literal[0, 1, 2, 3, 4, 5, 6]
+# 0 = unresolved
+# 1 = observed_dedicated (dedicated component reference)
+# 2 = observed_global (single dominant global view)
+# 3 = blended_multiview (multiple agreeing views blended)
+# 4 = inferred_symmetry (asymmetry-guarded bilateral mirror)
+# 5 = inferred_zone_propagation (zone-constrained pull-push / inpaint)
+# 6 = procedural_material (synthesized procedural interior/fallback)
+
+PROVENANCE_LABELS: dict[int, str] = {
+    0: "unresolved",
+    1: "observed_dedicated",
+    2: "observed_global",
+    3: "blended_multiview",
+    4: "inferred_symmetry",
+    5: "inferred_zone_propagation",
+    6: "procedural_material",
+}
+
+
+class PlaneDomain(BaseModel):
+    """Universal oriented plane defining a component reference domain (e.g. AssemblyGraph cut_spec)."""
+
+    kind: Literal["plane"] = "plane"
+    origin: list[float] = Field(min_length=3, max_length=3)
+    normal: list[float] = Field(min_length=3, max_length=3)
+    keep_side: Literal["positive", "negative"] = "positive"
+    collar_width: float = Field(default=0.04, ge=0.0, le=0.5)
+
+
+class BoxDomain(BaseModel):
+    """Universal axis-aligned 3D bounding box (Blender Z-up) defining a domain."""
+
+    kind: Literal["box"] = "box"
+    bounds_min: list[float] = Field(min_length=3, max_length=3)
+    bounds_max: list[float] = Field(min_length=3, max_length=3)
+    collar_width: float = Field(default=0.02, ge=0.0, le=0.5)
+
+
+class ReferenceViewSpec(BaseModel):
+    """Single reference image input for multi-view projection (global or dedicated component)."""
+
+    view_name: str
+    image_path: str
+    priority: Literal["global", "dedicated"] = "global"
+    domain_id: str = "global"
+    component_domain: PlaneDomain | BoxDomain | None = None
+    object_name: str = ""
+    manual_offset_xy: list[float] = Field(default_factory=lambda: [0.0, 0.0], min_length=2, max_length=2)
+    manual_scale_xy: list[float] = Field(default_factory=lambda: [1.0, 1.0], min_length=2, max_length=2)
+    weight_multiplier: float = Field(default=1.0, gt=0.0, le=20.0)
+
+
+class PbrMaterialPreset(BaseModel):
+    """Universal physically calibrated PBR preset (asset- and character-agnostic)."""
+
+    preset_id: str
+    display_name: str
+    category: Literal["organic", "textile", "structural", "metal", "transparent_wet", "foliage"]
+    roughness_base: float = Field(ge=0.02, le=1.0)
+    roughness_min: float = Field(ge=0.02, le=1.0)
+    roughness_max: float = Field(ge=0.02, le=1.0)
+    metallic_base: float = Field(default=0.0, ge=0.0, le=1.0)
+    metallic_min: float = Field(default=0.0, ge=0.0, le=1.0)
+    metallic_max: float = Field(default=0.0, ge=0.0, le=1.0)
+    curvature_roughness_gain: float = Field(default=-0.08, ge=-0.45, le=0.45)
+    cavity_roughness_gain: float = Field(default=0.14, ge=-0.3, le=0.5)
+    specular_ior_level: float = Field(default=0.5, ge=0.0, le=1.0)
+    subsurface_hint: float = Field(default=0.0, ge=0.0, le=1.0)
+    procedural_pattern: Literal["none", "wood_plank", "scales", "leather", "cloth", "metal_brushed"] = "none"
+
+
+class MaterialZoneSpec(BaseModel):
+    """Independently editable material zone (pure data — zero engine hardcoding)."""
+
+    zone_id: str
+    label: str
+    preset_id: str
+    color_prototypes_rgb: list[list[int]] = Field(default_factory=list)
+    color_tolerance_de: float = Field(default=28.0, ge=2.0, le=120.0)
+    spatial_bounds: list[FeatureProtectionZone] = Field(default_factory=list)
+    plane_domains: list[PlaneDomain] = Field(default_factory=list)
+    component_names: list[str] = Field(default_factory=list)
+    require_unseen_only: bool = False
+    normal_z_max: float | None = None
+    ao_max: float | None = None
+    ao_min: float | None = None
+    roughness_offset: float = Field(default=0.0, ge=-0.6, le=0.6)
+    metallic_override: float | None = Field(default=None, ge=0.0, le=1.0)
+    albedo_tint_rgb: list[float] | None = None
+    albedo_hsv_adjust: list[float] | None = None  # [hue_deg, sat_scale, val_scale]
+    base_color_fallback_rgb: list[int] | None = None
+    unseen_fill_strategy: Literal["inherit_zone", "procedural_wood", "procedural_preset"] = "inherit_zone"
+    display_color_rgb: list[int] = Field(default_factory=lambda: [160, 160, 160], min_length=3, max_length=3)
+    priority: int = Field(default=10, ge=0, le=100)
+
+
+class MaterialZoneConfig(BaseModel):
+    """Editable collection of material zones for an asset or component."""
+
+    asset_name: str
+    default_preset_id: str = "stone_concrete"
+    zones: list[MaterialZoneSpec] = Field(default_factory=list)
+    auto_cluster_unassigned: bool = False
+    bilateral_smooth_sigma_space: float = Field(default=2.0, ge=0.0, le=12.0)
+
+
+class ProjectionConfig(BaseModel):
+    """Deterministic multi-view projection, delighting & unseen-fill settings."""
+
+    views: list[ReferenceViewSpec] = Field(default_factory=list)
+    render_resolution: int = Field(default=1024, ge=256, le=2048)
+    silhouette_erode_px: int = Field(default=3, ge=0, le=16)
+    depth_tolerance_ratio: float = Field(default=0.012, gt=0.001, le=0.15)
+    depth_edge_grad_ratio: float = Field(default=0.025, gt=0.001, le=0.25)
+    min_ndotv: float = Field(default=0.22, ge=0.02, le=0.85)
+    angle_power: float = Field(default=3.2, ge=1.0, le=8.0)
+    enable_color_balancing: bool = True
+    max_silhouette_snap_px: int = Field(default=8, ge=0, le=32)
+    delight_ao_strength: float = Field(default=0.38, ge=0.0, le=0.9)
+    delight_specular_strength: float = Field(default=0.55, ge=0.0, le=1.0)
+    delight_directional_strength: float = Field(default=0.30, ge=0.0, le=0.9)
+    enable_symmetry_fill: bool = True
+    symmetry_max_lab_de: float = Field(default=14.0, ge=2.0, le=60.0)
+    gutter_dilation_px: int | None = None
+    inpaint_radius_px: int = Field(default=7, ge=1, le=25)
+    disagreement_de_threshold: float = Field(default=22.0, ge=5.0, le=80.0)
+    apply_ao_crevice_lift: bool = True
+
+
+class TexturingCoverageMetrics(BaseModel):
+    """Separates geometry bake coverage from actual reference observation & inferred fills."""
+
+    uv_island_pixels: int = 0
+    geometry_bake_coverage_pct: float = 0.0
+    reference_direct_observed_pct: float = 0.0
+    reference_dedicated_pct: float = 0.0
+    reference_global_pct: float = 0.0
+    reference_blended_pct: float = 0.0
+    inferred_symmetry_pct: float = 0.0
+    inferred_zone_propagation_pct: float = 0.0
+    procedural_fill_pct: float = 0.0
+    unresolved_pct: float = 0.0
+    mean_confidence: float = 0.0
+    high_disagreement_pct: float = 0.0
+    symmetry_blocked_asymmetric_voxels: int = 0
+    per_view_registration: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class ComponentTexturingResult(BaseModel):
+    component_name: str
+    output_dir: str
+    resolution: int = 2048
+    padding_px: int = 8
+    maps: dict[str, str] = Field(default_factory=dict)
+    coverage: TexturingCoverageMetrics = Field(default_factory=TexturingCoverageMetrics)
+    zone_pixel_shares_pct: dict[str, float] = Field(default_factory=dict)
+    zone_config_path: str = ""
+    elapsed_seconds: float = 0.0
+    reused_cached_component: bool = False
+
+
+class Phase5A2TexturingResult(BaseModel):
+    schema_version: int = 1
+    asset_name: str
+    uv_proxy_glb_path: str
+    uv_proxy_sha256: str
+    exported_pbr_glb_path: str = ""
+    exported_pbr_glb_sha256: str = ""
+    exported_pbr_glb_size_bytes: int = 0
+    components: list[ComponentTexturingResult] = Field(default_factory=list)
+    godot_verification: GodotImportVerification | None = None
+    elapsed_seconds: float = 0.0
+    peak_rss_mb: float = 0.0
     created_at: str = Field(default_factory=utc_now_iso)

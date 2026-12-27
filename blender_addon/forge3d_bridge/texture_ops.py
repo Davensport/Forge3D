@@ -13,6 +13,7 @@ Empirical Blender 5.2 notes:
 
 from __future__ import annotations
 
+import array
 import json
 import math
 import time
@@ -1456,10 +1457,548 @@ def _make_normal_ao_proof_material(
     return mat
 
 
-def _setup_studio_lights(scene: bpy.types.Scene, target: Vector, dist: float) -> list[bpy.types.Object]:
-    """Use crisp distance-independent 5-SUN sculptural rig matching inspection_render.py."""
+def _setup_studio_lights(
+    scene: bpy.types.Scene,
+    target: Vector,
+    dist: float,
+    lighting_env: str = "neutral_studio",
+) -> list[bpy.types.Object]:
+    """Configure lighting environment for proof renders (neutral_studio, warm_outdoor, dramatic_rim)."""
     _ = target, dist
-    return inspection_render._setup_studio_lighting(scene, scene.collection)
+    if lighting_env == "neutral_studio":
+        return inspection_render._setup_studio_lighting(scene, scene.collection)
+
+    created: list[bpy.types.Object] = []
+    if lighting_env == "warm_outdoor":
+        # Golden key sun + cool sky hemisphere fill + warm ground bounce
+        rig = (
+            (2.15, (42.0, 0.0, 38.0), (1.0, 0.87, 0.68)),   # Warm afternoon sun key
+            (0.62, (28.0, 0.0, -135.0), (0.64, 0.78, 1.0)), # Cool sky fill
+            (0.38, (64.0, 0.0, 155.0), (0.88, 0.92, 1.0)),  # Soft sky rim
+            (0.26, (145.0, 0.0, 0.0), (0.82, 0.74, 0.60)),  # Warm ground bounce
+        )
+    elif lighting_env == "dramatic_rim":
+        # High-contrast studio rig emphasizing metallic/roughness specular separation
+        rig = (
+            (1.65, (55.0, 0.0, 52.0), (0.86, 0.92, 1.0)),   # Cool crisp key
+            (0.24, (50.0, 0.0, -48.0), (0.68, 0.76, 0.95)), # Deep shadow fill
+            (2.30, (70.0, 0.0, 148.0), (1.0, 0.82, 0.58)),  # Strong warm rim
+            (1.45, (68.0, 0.0, -142.0), (0.62, 0.82, 1.0)), # Strong cool counter-rim
+            (0.12, (140.0, 0.0, 0.0), (0.75, 0.78, 0.85)),  # Faint bounce
+        )
+    else:
+        return inspection_render._setup_studio_lighting(scene, scene.collection)
+
+    for idx, (energy, rot_deg, col) in enumerate(rig):
+        ldata = bpy.data.lights.new(name=f"_FP_Light_{lighting_env}_{idx}", type="SUN")
+        ldata.energy = float(energy)
+        ldata.color = col
+        ldata.angle = math.radians(10.0 if idx == 0 else 28.0)
+        lobj = bpy.data.objects.new(name=f"_FP_Light_{lighting_env}_{idx}", object_data=ldata)
+        lobj.rotation_euler = tuple(math.radians(a) for a in rot_deg)
+        scene.collection.objects.link(lobj)
+        created.append(lobj)
+    return created
+
+
+def _get_or_create_gltf_output_group() -> bpy.types.NodeTree:
+    grp = bpy.data.node_groups.get("glTF Material Output")
+    if grp is None:
+        grp = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+        grp.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+    return grp
+
+
+def _load_image_cs(path_str: str, colorspace: str) -> bpy.types.Image | None:
+    if not path_str:
+        return None
+    p = Path(path_str).resolve()
+    if not p.exists():
+        return None
+    img = bpy.data.images.load(str(p), check_existing=False)
+    img.colorspace_settings.name = colorspace
+    return img
+
+
+def _make_full_pbr_material(
+    name: str,
+    *,
+    base_color_path: str = "",
+    normal_path: str = "",
+    orm_path: str = "",
+    emission_path: str = "",
+    preview_multiply_ao: bool = False,
+) -> bpy.types.Material:
+    """Build Blender 5.2 Principled BSDF + glTF Material Output (shared packed ORM R=AO G=Rough B=Metal)."""
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.5
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    im_base = _load_image_cs(base_color_path, "sRGB")
+    im_norm = _load_image_cs(normal_path, "Non-Color")
+    im_orm = _load_image_cs(orm_path, "Non-Color")
+    im_emit = _load_image_cs(emission_path, "sRGB")
+
+    tex_base = None
+    if im_base is not None:
+        tex_base = nt.nodes.new("ShaderNodeTexImage")
+        tex_base.image = im_base
+        tex_base.location = (-600, 300)
+
+    tex_orm = None
+    sep_orm = None
+    if im_orm is not None:
+        tex_orm = nt.nodes.new("ShaderNodeTexImage")
+        tex_orm.image = im_orm
+        tex_orm.location = (-600, -40)
+        sep_orm = nt.nodes.new("ShaderNodeSeparateColor")
+        sep_orm.mode = "RGB"
+        sep_orm.location = (-320, -40)
+        nt.links.new(tex_orm.outputs["Color"], sep_orm.inputs["Color"])
+        nt.links.new(sep_orm.outputs["Green"], bsdf.inputs["Roughness"])
+        nt.links.new(sep_orm.outputs["Blue"], bsdf.inputs["Metallic"])
+
+        if not preview_multiply_ao:
+            # Exact node group required for Blender 5.2 glTF 2.0 packed ORM occlusionTexture export!
+            grp = _get_or_create_gltf_output_group()
+            gn = nt.nodes.new("ShaderNodeGroup")
+            gn.node_tree = grp
+            gn.location = (0, -240)
+            nt.links.new(sep_orm.outputs["Red"], gn.inputs["Occlusion"])
+
+    if tex_base is not None:
+        if preview_multiply_ao and sep_orm is not None:
+            mix = nt.nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "MULTIPLY"
+            mix.inputs["Factor"].default_value = 0.65
+            nt.links.new(tex_base.outputs["Color"], mix.inputs[6])
+            nt.links.new(sep_orm.outputs["Red"], mix.inputs[7])
+            nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+        else:
+            nt.links.new(tex_base.outputs["Color"], bsdf.inputs["Base Color"])
+    else:
+        bsdf.inputs["Base Color"].default_value = (0.62, 0.62, 0.65, 1.0)
+
+    if im_norm is not None:
+        tex_n = nt.nodes.new("ShaderNodeTexImage")
+        tex_n.image = im_norm
+        tex_n.location = (-600, -380)
+        nrm = nt.nodes.new("ShaderNodeNormalMap")
+        nrm.space = "TANGENT"
+        nrm.inputs["Strength"].default_value = 1.0
+        nrm.location = (-280, -380)
+        nt.links.new(tex_n.outputs["Color"], nrm.inputs["Color"])
+        nt.links.new(nrm.outputs["Normal"], bsdf.inputs["Normal"])
+
+    if im_emit is not None:
+        tex_e = nt.nodes.new("ShaderNodeTexImage")
+        tex_e.image = im_emit
+        if "Emission Color" in bsdf.inputs:
+            nt.links.new(tex_e.outputs["Color"], bsdf.inputs["Emission Color"])
+            bsdf.inputs["Emission Strength"].default_value = 1.0
+    return mat
+
+
+def _make_unlit_image_material(name: str, image_path: str, colorspace: str = "sRGB") -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Strength"].default_value = 1.0
+    img = _load_image_cs(image_path, colorspace)
+    if img is not None:
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        nt.links.new(tex.outputs["Color"], em.inputs["Color"])
+    else:
+        em.inputs["Color"].default_value = (0.5, 0.0, 0.5, 1.0)
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def export_exr_to_raw_f32(exr_path: str, out_f32_path: str) -> dict[str, Any]:
+    """Read a Blender-readable float32 EXR and write raw IEEE-754 float32 RGBA bytes (bottom-left origin)."""
+    t0 = time.perf_counter()
+    src = Path(exr_path).resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"EXR not found: {src}")
+    dst = Path(out_f32_path).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    img = bpy.data.images.load(str(src), check_existing=False)
+    try:
+        w, h = int(img.size[0]), int(img.size[1])
+        buf = array.array("f", [0.0]) * (w * h * 4)
+        img.pixels.foreach_get(buf)
+        with dst.open("wb") as fh:
+            buf.tofile(fh)
+        mn = min(buf[0::4]) if buf else 0.0
+        mx = max(buf[0::4]) if buf else 0.0
+    finally:
+        bpy.data.images.remove(img)
+    return {
+        "exr_path": str(src),
+        "out_f32_path": str(dst),
+        "width": w,
+        "height": h,
+        "channels": 4,
+        "origin": "bottom_left",
+        "size_bytes": int(dst.stat().st_size),
+        "r_min": round(float(mn), 5),
+        "r_max": round(float(mx), 5),
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _filter_mesh_by_clip_plane(
+    obj: bpy.types.Object,
+    origin: list[float],
+    normal: list[float],
+    keep_side: str = "positive",
+    margin: float = 0.0,
+) -> None:
+    """Delete faces strictly outside a world-space plane on an isolated working copy."""
+    o_vec = Vector((float(origin[0]), float(origin[1]), float(origin[2])))
+    n_vec = Vector((float(normal[0]), float(normal[1]), float(normal[2]))).normalized()
+    sign = 1.0 if keep_side == "positive" else -1.0
+    mw = obj.matrix_world
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        to_del = []
+        for f in bm.faces:
+            wc = mw @ f.calc_center_median()
+            sd = (wc - o_vec).dot(n_vec) * sign
+            if sd < -float(margin):
+                to_del.append(f)
+        if to_del:
+            bmesh.ops.delete(bm, geom=to_del, context="FACES")
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    finally:
+        bm.free()
+
+
+def render_projection_views(
+    glb_path: str,
+    output_dir: str,
+    *,
+    views: list[str] | None = None,
+    resolution: int = 1024,
+    clip_plane: dict[str, Any] | None = None,
+    object_filter: list[str] | None = None,
+    padding_factor: float = 1.12,
+) -> dict[str, Any]:
+    """Render exact float32 orthographic View-Z depth (.f32), binary silhouettes, and cameras.json."""
+    t0 = time.perf_counter()
+    _clear_scene_clean()
+    out_dir = Path(output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    geometry_ops.import_model(str(Path(glb_path).resolve()), merge_vertices=False, import_shading="NORMALS")
+    all_meshes = geometry_ops.get_mesh_objects()
+    if not all_meshes:
+        raise ValueError(f"No mesh objects in {glb_path}")
+
+    # Hide or filter objects if requested (e.g., per-component rigid chest projection)
+    if object_filter:
+        filt_lower = [s.lower() for s in object_filter]
+        active_meshes = []
+        for obj in all_meshes:
+            match = any(fl in obj.name.lower() for fl in filt_lower)
+            obj.hide_render = not match
+            obj.hide_viewport = not match
+            if match:
+                active_meshes.append(obj)
+        if not active_meshes:
+            raise ValueError(f"object_filter {object_filter} matched no meshes in {glb_path}")
+    else:
+        active_meshes = list(all_meshes)
+
+    # Optional world-space clip plane isolating dedicated component domain (e.g. fitted head above cut_spec)
+    if clip_plane:
+        cp_origin = list(clip_plane["origin"])
+        cp_normal = list(clip_plane["normal"])
+        cp_side = str(clip_plane.get("keep_side", "positive"))
+        cp_margin = float(clip_plane.get("margin", 0.0))
+        kept: list[bpy.types.Object] = []
+        for obj in active_meshes:
+            _filter_mesh_by_clip_plane(obj, cp_origin, cp_normal, keep_side=cp_side, margin=cp_margin)
+            if len(obj.data.polygons) > 0:
+                kept.append(obj)
+            else:
+                obj.hide_render = True
+        active_meshes = kept
+        if not active_meshes:
+            raise ValueError(f"clip_plane {clip_plane} kept zero polygons.")
+
+    # Compute tight world-space bounds of active geometry vertices
+    mn = Vector((float("inf"), float("inf"), float("inf")))
+    mx = Vector((float("-inf"), float("-inf"), float("-inf")))
+    for obj in active_meshes:
+        mw = obj.matrix_world
+        for v in obj.data.vertices:
+            wc = mw @ v.co
+            mn.x = min(mn.x, wc.x); mn.y = min(mn.y, wc.y); mn.z = min(mn.z, wc.z)
+            mx.x = max(mx.x, wc.x); mx.y = max(mx.y, wc.y); mx.z = max(mx.z, wc.z)
+    center = (mn + mx) * 0.5
+    extent = max(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z, 0.05)
+    dist = extent * 2.5
+    ortho_scale = extent * float(padding_factor)
+
+    # Build linear View-Z Depth emission shader (outputs EXACT metric depth in Red channel; 0.0 on miss via world!)
+    depth_mat = bpy.data.materials.new("_ProjDepthMat")
+    dnt = _ensure_node_tree(depth_mat)
+    dnt.nodes.clear()
+    dout = dnt.nodes.new("ShaderNodeOutputMaterial")
+    dem = dnt.nodes.new("ShaderNodeEmission")
+    cam_data_node = dnt.nodes.new("ShaderNodeCameraData")
+    comb = dnt.nodes.new("ShaderNodeCombineColor")
+    comb.mode = "RGB"
+    dnt.links.new(cam_data_node.outputs["View Z Depth"], comb.inputs["Red"])
+    dnt.links.new(cam_data_node.outputs["View Z Depth"], comb.inputs["Green"])
+    dnt.links.new(cam_data_node.outputs["View Z Depth"], comb.inputs["Blue"])
+    dnt.links.new(comb.outputs["Color"], dem.inputs["Color"])
+    dnt.links.new(dem.outputs["Emission"], dout.inputs["Surface"])
+
+    for obj in active_meshes:
+        obj.data.materials.clear()
+        obj.data.materials.append(depth_mat)
+
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    _configure_cycles_device(scene, prefer_gpu=True)
+    scene.cycles.samples = 1
+    scene.cycles.use_denoising = False
+    scene.cycles.filter_width = 0.01  # crisp non-blurred silhouette/depth edges!
+    scene.render.resolution_x = int(resolution)
+    scene.render.resolution_y = int(resolution)
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = True
+    scene.view_settings.view_transform = "Raw"
+    scene.view_settings.look = "None"
+    scene.view_settings.exposure = 0.0
+    scene.view_settings.gamma = 1.0
+
+    world = scene.world or bpy.data.worlds.new("_ProjWorld")
+    scene.world = world
+    wnt = getattr(world, "node_tree", None)
+    if wnt is None:
+        world.use_nodes = True
+        wnt = world.node_tree
+    bg = next((n for n in wnt.nodes if n.type == "BACKGROUND"), None)
+    if bg is not None:
+        bg.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        bg.inputs["Strength"].default_value = 0.0
+
+    cam_data = bpy.data.cameras.new("_ProjCam")
+    cam_data.type = "ORTHO"
+    cam_data.ortho_scale = ortho_scale
+    cam_data.clip_start = 0.001
+    cam_data.clip_end = dist * 20.0
+    cam_obj = bpy.data.objects.new("_ProjCam", cam_data)
+    scene.collection.objects.link(cam_obj)
+    scene.camera = cam_obj
+
+    view_list = list(views or ["front", "back", "left", "right"])
+    cameras_meta: dict[str, Any] = {}
+    depth_f32_paths: dict[str, str] = {}
+    sil_png_paths: dict[str, str] = {}
+
+    for vname in view_list:
+        pos, euler = inspection_render._view_pose(vname, center, dist)
+        cam_obj.location = pos
+        if euler is not None:
+            cam_obj.rotation_euler = euler
+        else:
+            cam_obj.rotation_euler = (center - pos).to_track_quat("-Z", "Y").to_euler()
+        bpy.context.view_layer.update()
+
+        mw = cam_obj.matrix_world.copy()
+        mwi = mw.inverted()
+        view_dir_ws = (pos - center).normalized()  # vector pointing FROM surface TO camera
+
+        exr_tmp = out_dir / f"_tmp_depth_{vname}.exr"
+        scene.render.image_settings.file_format = "OPEN_EXR"
+        scene.render.image_settings.color_depth = "32"
+        scene.render.image_settings.color_mode = "RGBA"
+        scene.render.filepath = str(exr_tmp)
+        bpy.ops.render.render(write_still=True)
+
+        # Convert exact EXR to raw float32 RGBA (R=ViewZ, G=ViewZ, B=ViewZ, A=hit mask 0/1) & binary silhouette PNG
+        f32_path = out_dir / f"depth_{vname}.f32"
+        sil_path = out_dir / f"silhouette_{vname}.png"
+        exr_img = bpy.data.images.load(str(exr_tmp), check_existing=False)
+        try:
+            w, h = int(exr_img.size[0]), int(exr_img.size[1])
+            buf = array.array("f", [0.0]) * (w * h * 4)
+            exr_img.pixels.foreach_get(buf)
+            with f32_path.open("wb") as fh:
+                buf.tofile(fh)
+
+            sil_img = bpy.data.images.new(f"_Sil_{vname}", width=w, height=h, alpha=False)
+            try:
+                sil_buf = array.array("f", [0.0]) * (w * h * 4)
+                for i in range(0, w * h * 4, 4):
+                    m = 1.0 if buf[i + 3] > 0.5 else 0.0
+                    sil_buf[i] = m
+                    sil_buf[i + 1] = m
+                    sil_buf[i + 2] = m
+                    sil_buf[i + 3] = 1.0
+                sil_img.pixels.foreach_set(sil_buf)
+                scene.render.image_settings.file_format = "PNG"
+                scene.render.image_settings.color_depth = "8"
+                scene.render.image_settings.color_mode = "RGB"
+                sil_img.save_render(filepath=str(sil_path), scene=scene)
+            finally:
+                bpy.data.images.remove(sil_img)
+        finally:
+            bpy.data.images.remove(exr_img)
+            try:
+                exr_tmp.unlink()
+            except OSError:
+                pass
+
+        depth_f32_paths[vname] = str(f32_path)
+        sil_png_paths[vname] = str(sil_path)
+        cameras_meta[vname] = {
+            "view_name": vname,
+            "resolution": int(resolution),
+            "ortho_scale": round(float(ortho_scale), 7),
+            "location": [round(float(c), 7) for c in pos],
+            "view_dir_ws": [round(float(c), 7) for c in view_dir_ws],
+            "matrix_world": [[round(float(v), 8) for v in row] for row in mw],
+            "matrix_world_inv": [[round(float(v), 8) for v in row] for row in mwi],
+            "depth_f32_path": str(f32_path),
+            "silhouette_png_path": str(sil_path),
+            "origin": "bottom_left",
+        }
+
+    cam_json_path = out_dir / "cameras.json"
+    payload = {
+        "glb_path": str(Path(glb_path).resolve()),
+        "resolution": int(resolution),
+        "bbox_min": [round(float(mn.x), 6), round(float(mn.y), 6), round(float(mn.z), 6)],
+        "bbox_max": [round(float(mx.x), 6), round(float(mx.y), 6), round(float(mx.z), 6)],
+        "extent": round(float(extent), 6),
+        "clip_plane": clip_plane,
+        "object_filter": object_filter,
+        "cameras": cameras_meta,
+    }
+    cam_json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return {
+        "cameras_json_path": str(cam_json_path),
+        "depth_f32_paths": depth_f32_paths,
+        "silhouette_png_paths": sil_png_paths,
+        "bbox_min": payload["bbox_min"],
+        "bbox_max": payload["bbox_max"],
+        "extent": payload["extent"],
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
+def export_textured_pbr_glb(
+    uv_proxy_glb_path: str,
+    output_glb_path: str,
+    *,
+    per_object_textures: dict[str, dict[str, str]],
+    export_format: str = "GLB",
+    articulation_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Export textured glTF 2.0 PBR asset with shared packed ORM (R=AO, G=Rough, B=Metal) & sockets."""
+    t0 = time.perf_counter()
+    _clear_scene_clean()
+    src = Path(uv_proxy_glb_path).resolve()
+    out = Path(output_glb_path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    geometry_ops.import_model(str(src), merge_vertices=False, import_shading="NORMALS")
+
+    meshes = geometry_ops.get_mesh_objects()
+    empties = [o for o in bpy.context.scene.objects if o.type == "EMPTY"]
+    if not meshes:
+        raise ValueError(f"No mesh objects in {src}")
+
+    if articulation_overrides:
+        for obj in meshes:
+            for key, spec in articulation_overrides.items():
+                if key.lower() in obj.name.lower():
+                    if isinstance(spec, dict):
+                        degs = spec.get("euler_deg", [0.0, 0.0, 0.0])
+                        piv = Vector(spec.get("pivot", [0.0, 0.0, 0.0]))
+                    else:
+                        degs = spec
+                        piv = obj.matrix_world.translation.copy()
+                    rot_m = Euler((math.radians(degs[0]), math.radians(degs[1]), math.radians(degs[2])), "XYZ").to_matrix().to_4x4()
+                    pivot_xf = Matrix.Translation(piv) @ rot_m @ Matrix.Translation(-piv)
+                    obj.matrix_world = pivot_xf @ obj.matrix_world
+        bpy.context.view_layer.update()
+
+    assigned: dict[str, str] = {}
+    for idx, obj in enumerate(meshes):
+        geometry_ops.set_smooth_shading(obj)
+        tex_spec: dict[str, str] | None = None
+        for k, d in per_object_textures.items():
+            if k == obj.name:
+                tex_spec = d
+                break
+        if tex_spec is None:
+            for k, d in per_object_textures.items():
+                if k == "*" or k.lower() in obj.name.lower():
+                    tex_spec = d
+                    break
+        if tex_spec is None:
+            raise ValueError(f"No texture specification matched mesh '{obj.name}' (keys={list(per_object_textures)}).")
+        mat_name = tex_spec.get("material_name") or f"Mat_PBR_{_sanitize_file_token(obj.name)}_{idx}"
+        mat = _make_full_pbr_material(
+            mat_name,
+            base_color_path=tex_spec.get("base_color", ""),
+            normal_path=tex_spec.get("normal_tangent", ""),
+            orm_path=tex_spec.get("orm", ""),
+            emission_path=tex_spec.get("emission", ""),
+            preview_multiply_ao=False,
+        )
+        obj.data.materials.clear()
+        obj.data.materials.append(mat)
+        assigned[obj.name] = mat_name
+
+    geometry_ops.ensure_object_mode()
+    geometry_ops.deselect_all()
+    for obj in meshes:
+        obj.hide_render = False
+        obj.hide_viewport = False
+        obj.select_set(True)
+    for em in empties:
+        em.select_set(True)
+
+    fmt = "GLTF_SEPARATE" if export_format.upper() == "GLTF_SEPARATE" else "GLB"
+    bpy.ops.export_scene.gltf(
+        filepath=str(out),
+        export_format=fmt,
+        use_selection=True,
+        export_apply=False,
+        export_yup=True,
+        export_texcoords=True,
+        export_normals=True,
+        export_tangents=True,
+        export_materials="EXPORT",
+        export_extras=True,
+        export_image_format="AUTO",
+    )
+    return {
+        "output_path": str(out),
+        "export_format": fmt,
+        "output_size_bytes": int(out.stat().st_size),
+        "mesh_count": len(meshes),
+        "socket_count": sum(1 for e in empties if e.name.startswith("Socket_")),
+        "assigned_materials": assigned,
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+    }
 
 
 def render_texture_proof_views(
@@ -1471,6 +2010,11 @@ def render_texture_proof_views(
     resolution: int = 768,
     normal_map_path: str = "",
     ao_map_path: str = "",
+    base_color_map_path: str = "",
+    orm_map_path: str = "",
+    emission_map_path: str = "",
+    overlay_map_path: str = "",
+    lighting_env: str = "neutral_studio",
     per_object_maps: dict[str, dict[str, str]] | None = None,
     closeup_regions: list[dict[str, Any]] | None = None,
     articulation_overrides: dict[str, list[float]] | None = None,
@@ -1509,6 +2053,16 @@ def render_texture_proof_views(
                     obj.matrix_world = pivot_xf @ obj.matrix_world
         bpy.context.view_layer.update()
 
+    def _lookup_obj_maps(obj_name: str) -> dict[str, str]:
+        if per_object_maps:
+            for k, mdict in per_object_maps.items():
+                if k == obj_name:
+                    return mdict
+            for k, mdict in per_object_maps.items():
+                if k == "*" or k.lower() in obj_name.lower():
+                    return mdict
+        return {}
+
     # Assign material according to proof mode
     if mode == "uv_checker":
         mat = _make_uv_checker_material()
@@ -1529,15 +2083,37 @@ def render_texture_proof_views(
     elif mode in ("normal_only", "normal_ao"):
         use_ao = (mode == "normal_ao")
         for idx, o in enumerate(meshes):
-            np_path = normal_map_path
-            ap_path = ao_map_path
-            if per_object_maps:
-                for k, mdict in per_object_maps.items():
-                    if k == o.name or k.lower() in o.name.lower():
-                        np_path = mdict.get("normal_tangent", np_path)
-                        ap_path = mdict.get("ao", ap_path)
-                        break
+            md = _lookup_obj_maps(o.name)
+            np_path = md.get("normal_tangent", normal_map_path)
+            ap_path = md.get("ao", ao_map_path)
             mat = _make_normal_ao_proof_material(f"_ProofNrm_{idx}", np_path, ap_path, use_ao=use_ao)
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+    elif mode == "base_color_only":
+        for idx, o in enumerate(meshes):
+            md = _lookup_obj_maps(o.name)
+            bc_path = md.get("base_color", base_color_map_path)
+            mat = _make_unlit_image_material(f"_ProofBaseColor_{idx}", bc_path, colorspace="sRGB")
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+    elif mode == "texture_overlay":
+        for idx, o in enumerate(meshes):
+            md = _lookup_obj_maps(o.name)
+            ov_path = md.get("overlay", overlay_map_path)
+            mat = _make_unlit_image_material(f"_ProofOverlay_{idx}", ov_path, colorspace="sRGB")
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+    elif mode == "pbr_shaded":
+        for idx, o in enumerate(meshes):
+            md = _lookup_obj_maps(o.name)
+            mat = _make_full_pbr_material(
+                f"_ProofPBR_{idx}",
+                base_color_path=md.get("base_color", base_color_map_path),
+                normal_path=md.get("normal_tangent", normal_map_path),
+                orm_path=md.get("orm", orm_map_path),
+                emission_path=md.get("emission", emission_map_path),
+                preview_multiply_ao=True,
+            )
             o.data.materials.clear()
             o.data.materials.append(mat)
     else:
@@ -1554,7 +2130,10 @@ def render_texture_proof_views(
     scene.render.film_transparent = bool(transparent_bg)
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGBA" if transparent_bg else "RGB"
-    scene.view_settings.view_transform = "AgX"
+    if mode in ("base_color_only", "texture_overlay"):
+        scene.view_settings.view_transform = "Standard"
+    else:
+        scene.view_settings.view_transform = "AgX"
     scene.view_settings.look = "None"
     scene.view_settings.exposure = 0.0
 
@@ -1566,8 +2145,15 @@ def render_texture_proof_views(
         wnt = world.node_tree
     bg = next((n for n in wnt.nodes if n.type == "BACKGROUND"), None)
     if bg is not None:
-        bg.inputs["Color"].default_value = (*bg_color, 1.0)
-        bg.inputs["Strength"].default_value = 0.35
+        if lighting_env == "warm_outdoor" and mode == "pbr_shaded":
+            bg.inputs["Color"].default_value = (0.36, 0.44, 0.56, 1.0)
+            bg.inputs["Strength"].default_value = 0.42
+        elif lighting_env == "dramatic_rim" and mode == "pbr_shaded":
+            bg.inputs["Color"].default_value = (0.04, 0.05, 0.07, 1.0)
+            bg.inputs["Strength"].default_value = 0.25
+        else:
+            bg.inputs["Color"].default_value = (*bg_color, 1.0)
+            bg.inputs["Strength"].default_value = 0.35
 
     if fixed_bbox_min and fixed_bbox_max:
         bmin = Vector(fixed_bbox_min)
@@ -1578,7 +2164,7 @@ def render_texture_proof_views(
     extent = max(bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z, 0.2)
     dist = extent * 2.2
 
-    _setup_studio_lights(scene, center, dist)
+    _setup_studio_lights(scene, center, dist, lighting_env=lighting_env)
 
     cam_data = bpy.data.cameras.new("_FP_Cam")
     cam_data.type = "ORTHO"
