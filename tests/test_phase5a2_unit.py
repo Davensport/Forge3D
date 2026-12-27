@@ -35,12 +35,12 @@ from forge3d.texturing.unseen_fill import (
 
 def test_universal_pbr_presets_calibrated() -> None:
     presets = list_presets()
-    assert len(presets) == 13
+    assert len(presets) == 15
     ids = {p.preset_id for p in presets}
     assert {
         "human_skin", "reptilian_scales", "horn_bone", "hair_fur", "leather",
-        "cloth_fabric", "wood", "stone_concrete", "painted_metal",
-        "polished_metal", "weathered_metal", "glass_eye_wet", "leaves_vegetation",
+        "cloth_fabric", "wood", "stone_concrete", "ceramic_porcelain", "forged_metal",
+        "painted_metal", "polished_metal", "weathered_metal", "glass_eye_wet", "leaves_vegetation",
     } == ids
     # Dielectrics must have metallic=0; bare metals must be metallic>=0.85
     assert get_preset("human_skin").metallic_base == 0.0

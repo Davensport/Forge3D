@@ -124,6 +124,9 @@ class AssetWorkflowManifest(BaseModel):
     triangle_accounting: dict[str, Any] = Field(default_factory=dict)
     texture_maps: dict[str, str] = Field(default_factory=dict)
     texturing_mode: str = ""
+    texturing_cache_key: str = ""
+    reference_utilization: dict[str, Any] = Field(default_factory=dict)
+    texture_quality_report: dict[str, Any] = Field(default_factory=dict)
     godot_verification: dict[str, Any] = Field(default_factory=dict)
     completed: bool = False
     failed_stage: str = ""
@@ -443,15 +446,12 @@ class AssetWorkflowRunner:
             nonlocal bridge
             if bridge is not None:
                 try:
-                    if hasattr(bridge, "disconnect"):
-                        bridge.disconnect(graceful=True)
+                    bridge.disconnect(graceful=True)
                 except Exception:
-                    pass
-                try:
-                    if hasattr(bridge, "process_manager"):
-                        bridge.process_manager.stop()
-                except Exception:
-                    pass
+                    try:
+                        bridge.emergency_stop()
+                    except Exception:
+                        pass
                 bridge = None
 
         try:
@@ -808,15 +808,29 @@ class AssetWorkflowRunner:
                     manifest.active_working_glb = str(tex_res["textured_glb"])
                     manifest.texture_maps = dict(tex_res["maps"])
                     manifest.texturing_mode = str(tex_res["texturing_mode"])
+                    manifest.texturing_cache_key = str(tex_res.get("texturing_cache_key") or "")
+                    manifest.reference_utilization = dict(tex_res.get("reference_utilization") or {})
+                    manifest.texture_quality_report = dict(tex_res.get("quality_report") or {})
                     st.output_path = str(tex_res["textured_glb"])
                     st.status = "done"
                     st.elapsed_seconds = round(time.perf_counter() - t0, 2)
                     ga = tex_res["glb_audit"]
+                    qc_warns = list((manifest.texture_quality_report or {}).get("warnings") or [])
+                    qc_fixes = list((manifest.texture_quality_report or {}).get("auto_corrections") or [])
+                    qc_tag = ""
+                    if qc_warns or qc_fixes:
+                        qc_tag = f" | QC: {len(qc_warns)} warn, {len(qc_fixes)} auto-fix"
                     st.message = (
                         f"{tex_res['texturing_mode']} @ {tex_res['effective_resolution']}px "
-                        f"({ga['materials']} mat, {ga['images']} img, {tex_res['uv_method']}){tex_res.get('note', '')}"
+                        f"({ga['materials']} mat, {ga['images']} img, {tex_res['uv_method']}){qc_tag}{tex_res.get('note', '')}"
                     )
                     _record_op("bake_texture", "ok", st.message, st.elapsed_seconds)
+                    for w_item in qc_warns:
+                        logger.warning("Texture QC [%s]: %s", w_item.get("code"), w_item.get("message"))
+                        _record_op("texture_qc", "warning", f"[{w_item.get('code')}] {w_item.get('message')}")
+                    for c_item in qc_fixes:
+                        logger.info("Texture QC auto-correction [%s]: %s (%.2f%%)", c_item.get("code"), c_item.get("description"), float(c_item.get("affected_pct", 0.0)))
+                        _record_op("texture_qc_fix", "ok", f"[{c_item.get('code')}] {c_item.get('description')}")
                 _snap("after_bake_texture")
                 save_workflow_manifest(run_dir, manifest)
 
@@ -896,10 +910,4 @@ class AssetWorkflowRunner:
             save_workflow_manifest(run_dir, manifest)
             raise
         finally:
-            if bridge is not None:
-                try:
-                    bridge.shutdown() if hasattr(bridge, "shutdown") else None
-                    if hasattr(bridge, "process_manager"):
-                        bridge.process_manager.stop()
-                except Exception:
-                    pass
+            _release_blender()

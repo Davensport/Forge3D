@@ -14,6 +14,7 @@ Zero asset-specific coordinates, colors, prompts, or filenames live inside this 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import struct
@@ -31,11 +32,13 @@ from forge3d.hardware.gpu_manager import GpuResourceManager
 from forge3d.hardware.memory_telemetry import check_memory_headroom
 from forge3d.project.manager import ProjectManager
 from forge3d.texturing.ai_adapters import MvAdapterSdxlAdapter
-from forge3d.texturing.ai_fusion import project_mvadapter_views_to_uv
+from forge3d.texturing.ai_fusion import composite_hybrid_v4, project_mvadapter_views_to_uv
 from forge3d.texturing.ai_worker_interface import MultiviewSynthRequest
 from forge3d.texturing.baking import run_high_to_low_bake
 from forge3d.texturing.materials import auto_infer_material_zones, synthesize_pbr_maps
 from forge3d.texturing.pipeline import Phase5A2Pipeline
+from forge3d.texturing.projection import extract_reference_foreground, project_multiview_references
+from forge3d.texturing.quality_control import evaluate_and_correct_textures
 from forge3d.texturing.schemas import (
     BakeConfig,
     MaterialZoneConfig,
@@ -58,7 +61,67 @@ _SLOT_TO_PROJ_VIEW: dict[ReferenceSlotType, str] = {
     ReferenceSlotType.BACK: "back",
     ReferenceSlotType.LEFT: "left",
     ReferenceSlotType.RIGHT: "right",
+    ReferenceSlotType.TOP: "top",
+    ReferenceSlotType.BOTTOM: "bottom",
+    ReferenceSlotType.THREE_QUARTER_FRONT: "front_left_3q",
+    ReferenceSlotType.THREE_QUARTER_REAR: "rear_right_3q",
 }
+
+_HY3D_NATIVE_VIEWS = {"front", "left", "back", "right"}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_texturing_cache_key(
+    highres_glb: str | Path,
+    proxy_glb: str | Path,
+    ref_by_view: dict[str, Path],
+    *,
+    resolution: int,
+    enable_ai_texturing: bool,
+    art_style: str,
+    asset_category: AssetCategory | str,
+    pipeline_version: str = "desktop_tex_v2_hybrid_pbr",
+) -> str:
+    """Compute a deterministic cache key sensitive to ALL supplied reference images (incl. top/bottom)."""
+    h = hashlib.sha256()
+    h.update(pipeline_version.encode("utf-8"))
+    cat_s = asset_category.value if isinstance(asset_category, AssetCategory) else str(asset_category)
+    meta = f"|res={int(resolution)}|ai={int(bool(enable_ai_texturing))}|style={art_style}|cat={cat_s}|"
+    h.update(meta.encode("utf-8"))
+    for tag, mp in (("hi", Path(highres_glb)), ("prx", Path(proxy_glb))):
+        if mp.exists():
+            st = mp.stat()
+            h.update(f"{tag}:{st.st_size}:{_sha256_file(mp)[:24]}|".encode("utf-8"))
+        else:
+            h.update(f"{tag}:missing|".encode("utf-8"))
+    for vn in sorted(ref_by_view.keys()):
+        rp = Path(ref_by_view[vn])
+        if rp.exists():
+            h.update(f"ref:{vn}:{_sha256_file(rp)}|".encode("utf-8"))
+        else:
+            h.update(f"ref:{vn}:missing|".encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+def _compute_ref_fg_luma_p90(ref_path: Path | None) -> float | None:
+    if ref_path is None or not ref_path.exists():
+        return None
+    try:
+        rgb_u8, fg, _ = extract_reference_foreground(ref_path, erode_px=2)
+        if not fg.any():
+            return None
+        f = rgb_u8[fg].astype(np.float32) / 255.0
+        luma = 0.2126 * f[:, 0] + 0.7152 * f[:, 1] + 0.0722 * f[:, 2]
+        return float(np.percentile(luma, 90))
+    except Exception:
+        return None
 
 
 def _default_preset_for_category(category: AssetCategory) -> str:
@@ -292,14 +355,41 @@ def run_desktop_texturing_stage(
         min_region_px=64,
     )
 
-    # Map project static canonical reference images
+    # Map ALL supported project static canonical reference images (incl. top, bottom, 3/4)
     ref_by_view: dict[str, Path] = {}
+    supplied_views: list[str] = []
+    unused_views: list[str] = []
     for ref in static_refs:
+        slot_name = ref.slot.value
+        if float(getattr(ref, "weight", 1.0)) <= 0.0:
+            unused_views.append(f"{slot_name} (weight=0)")
+            continue
         vname = _SLOT_TO_PROJ_VIEW.get(ref.slot)
-        if vname and vname not in ref_by_view:
-            rp = _resolve_ref_image_path(project, ref)
-            if rp is not None:
-                ref_by_view[vname] = rp
+        if vname is None:
+            unused_views.append(f"{slot_name} (detail/not-orthographic)")
+            continue
+        rp = _resolve_ref_image_path(project, ref)
+        if rp is None:
+            unused_views.append(f"{slot_name} (file missing)")
+            continue
+        supplied_views.append(vname)
+        if vname not in ref_by_view:
+            ref_by_view[vname] = rp
+
+    geometry_used_views = [v for v in ref_by_view.keys() if v in _HY3D_NATIVE_VIEWS]
+    tex_cache_key = compute_texturing_cache_key(
+        hi_glb,
+        uv_glb,
+        ref_by_view,
+        resolution=eff_res,
+        enable_ai_texturing=bool(enable_ai_texturing),
+        art_style=art_style,
+        asset_category=asset_category,
+    )
+    cache_meta_path = out_root / "texturing_cache_meta.json"
+    ref_fg_luma_p90 = _compute_ref_fg_luma_p90(
+        ref_by_view.get("front") or (next(iter(ref_by_view.values())) if ref_by_view else None)
+    )
 
     pbr_dir = out_root / "pbr_maps"
     pbr_dir.mkdir(parents=True, exist_ok=True)
@@ -307,13 +397,22 @@ def run_desktop_texturing_stage(
     extra_note = ""
     mv_strip_views: dict[str, str] = {}
     maps_out: dict[str, str] = {}
+    per_obj_export: dict[str, dict[str, Any]] = {}
+    ai_conditioning_views: list[str] = []
+    projected_user_views: list[str] = []
+    per_view_coverage_pct: dict[str, float] = {}
+    view_rotations_deg: dict[str, int] = {}
+    suppressed_white_pct = 0.0
+    quality_report_dict: dict[str, Any] = {}
+    provenance_shares_pct: dict[str, float] = {}
 
-    # 6C. Path 1: Local AI MV-Adapter IG2MV SDXL (when enabled + installed + Front ref available)
+    # 6C. Path 1: Local AI MV-Adapter IG2MV SDXL + Direct Multi-View User Reference Fusion
     mv_dirs = resolve_mvadapter_model_dirs(models_dir) if enable_ai_texturing else None
     ai_ok, ai_why = is_mvadapter_ready(models_dir, texture_worker_python) if enable_ai_texturing else (False, "disabled")
     if enable_ai_texturing and ai_ok and mv_dirs is not None and "front" in ref_by_view:
         _check_cancel()
-        _emit("Rendering 6-view MV-Adapter position & normal conditioning…", 0.48)
+        all_render_views = list(dict.fromkeys(list(MV_VIEWS) + list(ref_by_view.keys())))
+        _emit(f"Rendering {len(all_render_views)}-view geometry & projection conditioning…", 0.48)
         cond_dir = out_root / "mvadapter_cond"
         cond_dir.mkdir(parents=True, exist_ok=True)
         _get_br().execute_tool(
@@ -321,7 +420,7 @@ def run_desktop_texturing_stage(
             {
                 "glb_path": str(uv_glb),
                 "output_dir": str(cond_dir),
-                "views": MV_VIEWS,
+                "views": all_render_views,
                 "resolution": 768,
                 "padding_factor": 1.10,
                 "include_pos_normal_maps": True,
@@ -369,88 +468,273 @@ def run_desktop_texturing_stage(
             if not resp.ok:
                 raise RuntimeError(f"MV-Adapter synthesis failed: {resp.error}")
             mv_strip_views = dict(resp.view_image_paths)
+            ai_conditioning_views = ["front"]
         finally:
             adapter.unload()
 
         _check_cancel()
-        _emit("Projecting 6 AI views & synthesizing PBR maps…", 0.78)
-        isl_path = baked_maps["uv_island_mask"]
-        with Image.open(isl_path) as iim:
-            island_mask = np.asarray(iim.convert("RGB"))[:, :, 0] > 127
-        h, w = island_mask.shape
-        pos_ws, nrm_ws, anal_mask = rasterize_uv_position_normal(
-            uv_glb, eff_res, object_name=primary_comp.component_name, use_smooth_normals=True
-        )
-        island_mask = anal_mask | island_mask
-        ao_map = _load_gray_float(baked_maps.get("ao"), (h, w))
-        if ao_map is None:
-            ao_map = np.ones((h, w), dtype=np.float32)
-        curv_map = _load_gray_float(baked_maps.get("curvature"), (h, w))
-        cav_map = _load_gray_float(baked_maps.get("cavity"), (h, w))
-        gbmin, gbmax = mv_cams["bbox_min"], mv_cams["bbox_max"]
-        bbox_diag = float(np.linalg.norm(np.asarray(gbmax) - np.asarray(gbmin)))
+        _emit("Fusing AI views with user references & synthesizing PBR maps…", 0.78)
+        # Loop over ALL baked components (single-mesh assets write directly to pbr_dir;
+        # multi-component GLBs get isolated per-component PBR atlases sharing the 1x MV-Adapter pass).
+        multi_comp = len(bake_res.components) > 1
+        per_obj_export: dict[str, dict[str, Any]] = {}
+        agg_isl = 0
+        w_direct = w_ai = w_hyb = w_fall = w_unr = w_white = w_r = w_m = w_mhi = w_ao = w_wood_bad = 0.0
+        agg_r_std = 0.0
+        agg_warnings: list[dict[str, Any]] = []
+        agg_fixes: list[dict[str, Any]] = []
+        seen_warn_codes: set[str] = set()
+        seen_fix_codes: set[str] = set()
+        largest_comp_isl = -1
+        largest_comp_spec: dict[str, Any] | None = None
+        agg_pvc: dict[str, float] = {}
+        agg_rots: dict[str, int] = {}
+        agg_sup_white: list[float] = []
 
-        proj_mv = project_mvadapter_views_to_uv(
-            pos_ws, nrm_ws, island_mask, mv_strip_views, mv_cams, bbox_diag=bbox_diag
-        )
-        alb_obs = proj_mv["albedo_f32"]
-        obs_mask = proj_mv["observed_mask"]
-        prov = np.where(obs_mask, 2, 0).astype(np.uint8)
-        alb_full, prov_full, _ = complete_unseen_surfaces(
-            alb_obs,
-            obs_mask,
-            prov,
-            island_mask,
-            pos_ws,
-            nrm_ws,
-            bbox_diag=bbox_diag,
-            zone_config=zcfg_base,
-            ao_map=ao_map,
-            enable_symmetry_fill=False,
-            inpaint_radius_px=8,
-        )
-        zone_idx, eff_zcfg = auto_infer_material_zones(
-            alb_full,
-            island_mask,
-            curvature_map=curv_map,
-            provenance=prov_full,
-            style_config=style_cfg,
-            min_region_px=64,
-        )
-        pbr = synthesize_pbr_maps(
-            alb_full,
-            island_mask,
-            zone_idx,
-            eff_zcfg,
-            ao_map=ao_map,
-            curvature_map=curv_map,
-            cavity_map=cav_map,
-            provenance=prov_full,
-        )
-        maps_out = {
-            "base_color": _save_png(dilate_into_gutter(pbr["base_color_rgb"], island_mask, pad_px), pbr_dir / "base_color.png"),
-            "normal_tangent": str(baked_maps["normal_tangent"]),
-            "ao": _save_png(pbr["ao_u8"], pbr_dir / "ao.png"),
-            "roughness": _save_png(dilate_into_gutter(pbr["roughness_u8"], island_mask, pad_px), pbr_dir / "roughness.png"),
-            "metallic": _save_png(dilate_into_gutter(pbr["metallic_u8"], island_mask, pad_px), pbr_dir / "metallic.png"),
-            "orm": _save_png(dilate_into_gutter(pbr["orm_rgb"], island_mask, pad_px), pbr_dir / "orm.png"),
-            "material_zones": _save_png(dilate_into_gutter(pbr["material_zones_rgb"], island_mask, max(2, pad_px // 2)), pbr_dir / "material_zones.png"),
-            "provenance": _save_png(dilate_into_gutter(pbr["provenance_rgb"], island_mask, max(2, pad_px // 2)), pbr_dir / "provenance.png"),
-        }
-        texturing_mode = "ai_mvadapter_pbr"
+        for ci, comp in enumerate(bake_res.components):
+            _check_cancel()
+            c_name = comp.component_name
+            c_base = c_name.split(".")[0]
+            c_safe = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in c_name).strip("_") or f"comp_{ci}"
+            c_dir = (pbr_dir / c_safe) if multi_comp else pbr_dir
+            c_dir.mkdir(parents=True, exist_ok=True)
+            c_bakes = dict(comp.maps)
+            c_isl_path = c_bakes["uv_island_mask"]
+            with Image.open(c_isl_path) as iim:
+                c_isl_mask = np.asarray(iim.convert("RGB"))[:, :, 0] > 127
+            ch, cw = c_isl_mask.shape
+            pos_ws, nrm_ws, anal_mask = rasterize_uv_position_normal(
+                uv_glb, eff_res, object_name=c_name, use_smooth_normals=True
+            )
+            c_isl_mask = anal_mask | c_isl_mask
+            c_isl_px = int(np.sum(c_isl_mask))
+            ao_map = _load_gray_float(c_bakes.get("ao"), (ch, cw))
+            if ao_map is None:
+                ao_map = np.ones((ch, cw), dtype=np.float32)
+            curv_map = _load_gray_float(c_bakes.get("curvature"), (ch, cw))
+            cav_map = _load_gray_float(c_bakes.get("cavity"), (ch, cw))
+            gbmin, gbmax = mv_cams["bbox_min"], mv_cams["bbox_max"]
+            bbox_diag = float(np.linalg.norm(np.asarray(gbmax) - np.asarray(gbmin)))
+
+            # A) Project 6-view MV-Adapter base (with white-hallucination suppression!)
+            proj_mv = project_mvadapter_views_to_uv(
+                pos_ws,
+                nrm_ws,
+                c_isl_mask,
+                mv_strip_views,
+                mv_cams,
+                bbox_diag=bbox_diag,
+                suppress_white_bg_hallucination=True,
+                ref_fg_luma_p90=ref_fg_luma_p90,
+            )
+            agg_sup_white.append(float(proj_mv.get("suppressed_white_pct", 0.0)))
+
+            # B) Project ALL supplied user references (incl. front/back/left/right/top/bottom/3Q)
+            proj_user_specs = [
+                ReferenceViewSpec(
+                    view_name=vn,
+                    image_path=str(vp),
+                    priority="global",
+                    domain_id="global",
+                    weight_multiplier=(1.15 if vn in ("top", "bottom") else 1.0),
+                )
+                for vn, vp in ref_by_view.items()
+                if vn in cams
+            ]
+            projected_user_views = [s.view_name for s in proj_user_specs]
+            user_proj_cfg = ProjectionConfig(
+                views=proj_user_specs,
+                render_resolution=768,
+                use_analytical_uv_raster=True,
+                primary_view_name="front",
+                projection_mode="weighted_average",
+                use_edge_aware_registration=True,
+                min_ndotv=0.14,
+                angle_power=3.6,
+                silhouette_erode_px=2,
+                delight_specular_strength=0.35,
+                enable_color_balancing=True,
+            )
+            proj_user = project_multiview_references(
+                pos_ws,
+                nrm_ws,
+                c_isl_mask,
+                user_proj_cfg,
+                {"global": mv_cams},
+                bbox_diag=bbox_diag,
+            )
+            for vn_c, cv_c in (proj_user.get("per_view_coverage_pct") or {}).items():
+                agg_pvc[vn_c] = max(agg_pvc.get(vn_c, 0.0), float(cv_c))
+            for rk, rv in (proj_user.get("registration") or {}).items():
+                if rk.startswith("_meta_"):
+                    continue
+                vshort = rk.split(":", 1)[-1]
+                if "rotation_deg" in rv:
+                    agg_rots[vshort] = int(rv["rotation_deg"])
+
+            # C) Hybrid fusion: real user refs take precedence over hallucinated AI views
+            fused = composite_hybrid_v4(
+                proj_user["albedo_f32"],
+                proj_user["confidence"],
+                proj_user["provenance"],
+                proj_user["disagree_mask"],
+                proj_mv["albedo_f32"],
+                proj_mv["observed_mask"],
+                c_isl_mask,
+                high_conf_thresh=0.38,
+                low_conf_thresh=0.14,
+                feather_sigma=2.0,
+            )
+            if c_isl_px > largest_comp_isl:
+                provenance_shares_pct = dict(fused.get("coverage_shares_pct") or {})
+            any_obs = proj_user["observed_mask"] | proj_mv["observed_mask"]
+            alb_full, prov_full, _ = complete_unseen_surfaces(
+                fused["albedo_f32"],
+                any_obs,
+                fused["provenance_v4"],
+                c_isl_mask,
+                pos_ws,
+                nrm_ws,
+                bbox_diag=bbox_diag,
+                zone_config=zcfg_base,
+                ao_map=ao_map,
+                enable_symmetry_fill=False,
+                inpaint_radius_px=8,
+            )
+            zone_idx, eff_zcfg = auto_infer_material_zones(
+                alb_full,
+                c_isl_mask,
+                curvature_map=curv_map,
+                provenance=prov_full,
+                style_config=style_cfg,
+                num_clusters=10,
+                min_region_px=64,
+            )
+            pbr = synthesize_pbr_maps(
+                alb_full,
+                c_isl_mask,
+                zone_idx,
+                eff_zcfg,
+                ao_map=ao_map,
+                curvature_map=curv_map,
+                cavity_map=cav_map,
+                provenance=prov_full,
+            )
+            pbr, qc_rep = evaluate_and_correct_textures(
+                pbr,
+                c_isl_mask,
+                prov_full,
+                asset_category=asset_category.value,
+                supplied_views=supplied_views,
+                geometry_used_views=geometry_used_views,
+                ai_conditioning_views=ai_conditioning_views,
+                projected_views=projected_user_views,
+                unused_views=unused_views,
+                per_view_coverage_pct=dict(proj_user.get("per_view_coverage_pct") or {}),
+                view_rotations_deg=agg_rots,
+                ref_fg_luma_p90=ref_fg_luma_p90,
+                enable_auto_corrections=True,
+            )
+            (c_dir / "quality_report.json").write_text(json.dumps(qc_rep.model_dump(mode="json"), indent=2), encoding="utf-8")
+
+            c_maps = {
+                "base_color": _save_png(dilate_into_gutter(pbr["base_color_rgb"], c_isl_mask, pad_px), c_dir / "base_color.png"),
+                "normal_tangent": str(c_bakes["normal_tangent"]),
+                "ao": _save_png(pbr["ao_u8"], c_dir / "ao.png"),
+                "roughness": _save_png(dilate_into_gutter(pbr["roughness_u8"], c_isl_mask, pad_px), c_dir / "roughness.png"),
+                "metallic": _save_png(dilate_into_gutter(pbr["metallic_u8"], c_isl_mask, pad_px), c_dir / "metallic.png"),
+                "orm": _save_png(dilate_into_gutter(pbr["orm_rgb"], c_isl_mask, pad_px), c_dir / "orm.png"),
+                "material_zones": _save_png(dilate_into_gutter(pbr["material_zones_rgb"], c_isl_mask, max(2, pad_px // 2)), c_dir / "material_zones.png"),
+                "provenance": _save_png(dilate_into_gutter(pbr["provenance_rgb"], c_isl_mask, max(2, pad_px // 2)), c_dir / "provenance.png"),
+            }
+            for req_k in ("base_color", "normal_tangent", "orm"):
+                mp = Path(c_maps[req_k])
+                if not mp.exists() or mp.stat().st_size < 1024:
+                    raise RuntimeError(f"Component '{c_name}' missing required map '{req_k}': {mp}")
+
+            exp_spec = {
+                "base_color": c_maps["base_color"],
+                "normal_tangent": c_maps["normal_tangent"],
+                "orm": c_maps["orm"],
+                "normal_strength": style_cfg.normal_strength,
+            }
+            per_obj_export[c_base] = exp_spec
+            if c_isl_px > largest_comp_isl:
+                largest_comp_isl = c_isl_px
+                largest_comp_spec = exp_spec
+                maps_out = c_maps
+                quality_report_dict = qc_rep.model_dump(mode="json")
+
+            wt = float(max(1, c_isl_px))
+            agg_isl += max(1, c_isl_px)
+            w_direct += qc_rep.direct_reference_pct * wt
+            w_ai += qc_rep.ai_generated_pct * wt
+            w_hyb += qc_rep.hybrid_blended_pct * wt
+            w_fall += qc_rep.fallback_fill_pct * wt
+            w_unr += qc_rep.unresolved_pct * wt
+            w_white += qc_rep.white_contamination_pct * wt
+            w_r += qc_rep.roughness_mean * wt
+            w_m += qc_rep.metallic_mean * wt
+            w_mhi += qc_rep.metallic_high_pct * wt
+            w_ao += qc_rep.ao_mean * wt
+            w_wood_bad += qc_rep.warm_wood_metallic_pct * wt
+            agg_r_std = max(agg_r_std, qc_rep.roughness_std)
+            for w_it in qc_rep.warnings:
+                if w_it.code not in seen_warn_codes:
+                    seen_warn_codes.add(w_it.code)
+                    agg_warnings.append(w_it.model_dump(mode="json"))
+            for c_it in qc_rep.auto_corrections:
+                if c_it.code not in seen_fix_codes:
+                    seen_fix_codes.add(c_it.code)
+                    agg_fixes.append(c_it.model_dump(mode="json"))
+
+        per_view_coverage_pct = agg_pvc
+        view_rotations_deg = agg_rots
+        suppressed_white_pct = round(sum(agg_sup_white) / max(1, len(agg_sup_white)), 2)
+        if multi_comp and agg_isl > 0:
+            quality_report_dict.update({
+                "direct_reference_pct": round(w_direct / agg_isl, 2),
+                "ai_generated_pct": round(w_ai / agg_isl, 2),
+                "hybrid_blended_pct": round(w_hyb / agg_isl, 2),
+                "fallback_fill_pct": round(w_fall / agg_isl, 2),
+                "unresolved_pct": round(w_unr / agg_isl, 3),
+                "white_contamination_pct": round(w_white / agg_isl, 2),
+                "roughness_mean": round(w_r / agg_isl, 3),
+                "roughness_std": round(agg_r_std, 3),
+                "metallic_mean": round(w_m / agg_isl, 3),
+                "metallic_high_pct": round(w_mhi / agg_isl, 2),
+                "ao_mean": round(w_ao / agg_isl, 3),
+                "warm_wood_metallic_pct": round(w_wood_bad / agg_isl, 2),
+                "per_view_coverage_pct": per_view_coverage_pct,
+                "view_rotations_deg": view_rotations_deg,
+                "warnings": agg_warnings,
+                "auto_corrections": agg_fixes,
+            })
+            (pbr_dir / "quality_report.json").write_text(json.dumps(quality_report_dict, indent=2), encoding="utf-8")
+        if largest_comp_spec is not None:
+            per_obj_export["*"] = largest_comp_spec
+        texturing_mode = "ai_mvadapter_hybrid_pbr"
     elif ref_by_view:
-        # 6C. Path 2: Deterministic multi-view reference projection & delighting
+        # 6C. Path 2: Deterministic multi-view reference projection & delighting (incl. top/bottom/3Q)
         _check_cancel()
         if enable_ai_texturing and not ai_ok:
             extra_note = f" (AI texturing unavailable: {ai_why}; used multi-view projection)"
-        _emit("Projecting multi-view references & synthesizing PBR maps…", 0.58)
+        _emit(f"Projecting {len(ref_by_view)} multi-view reference(s) & synthesizing PBR maps…", 0.58)
+        projected_user_views = list(ref_by_view.keys())
         proj_cfg = ProjectionConfig(
             views=[
-                ReferenceViewSpec(view_name=vn, image_path=str(vp), priority="global", domain_id="global")
+                ReferenceViewSpec(
+                    view_name=vn,
+                    image_path=str(vp),
+                    priority="global",
+                    domain_id="global",
+                    weight_multiplier=(1.15 if vn in ("top", "bottom") else 1.0),
+                )
                 for vn, vp in ref_by_view.items()
             ],
             render_resolution=1024,
             use_analytical_uv_raster=True,
+            use_edge_aware_registration=True,
             primary_view_name="front" if "front" in ref_by_view else next(iter(ref_by_view.keys())),
         )
         pipe_proj = Phase5A2Pipeline(_get_br())
@@ -473,7 +757,53 @@ def run_desktop_texturing_stage(
             shared_f32_cache_dir=out_root / "_f32_cache",
         )
         maps_out = dict(tex_comp.maps)
+        if tex_comp.coverage is not None:
+            for rk, rv in (tex_comp.coverage.per_view_registration or {}).items():
+                if rk.startswith("_meta_"):
+                    continue
+                vshort = rk.split(":", 1)[-1]
+                if "uv_coverage_pct" in rv:
+                    per_view_coverage_pct[vshort] = float(rv["uv_coverage_pct"])
+                if "rotation_deg" in rv:
+                    view_rotations_deg[vshort] = int(rv["rotation_deg"])
         texturing_mode = "multiview_projection_pbr"
+        # Run lightweight QC on produced PNG maps
+        isl_path = baked_maps["uv_island_mask"]
+        with Image.open(isl_path) as iim:
+            island_mask_qc = np.asarray(iim.convert("RGB"))[:, :, 0] > 127
+        bc_arr = np.asarray(Image.open(maps_out["base_color"]).convert("RGB"))
+        r_arr = np.asarray(Image.open(maps_out["roughness"]).convert("L"))
+        m_arr = np.asarray(Image.open(maps_out["metallic"]).convert("L"))
+        ao_arr = np.asarray(Image.open(maps_out["ao"]).convert("L"))
+        orm_arr = np.asarray(Image.open(maps_out["orm"]).convert("RGB"))
+        pbr_qc_in = {
+            "base_color_rgb": bc_arr,
+            "roughness_u8": r_arr,
+            "metallic_u8": m_arr,
+            "ao_u8": ao_arr,
+            "orm_rgb": orm_arr,
+        }
+        pbr_qc_out, qc_rep = evaluate_and_correct_textures(
+            pbr_qc_in,
+            island_mask_qc,
+            None,
+            asset_category=asset_category.value,
+            supplied_views=supplied_views,
+            geometry_used_views=geometry_used_views,
+            ai_conditioning_views=[],
+            projected_views=projected_user_views,
+            unused_views=unused_views,
+            per_view_coverage_pct=per_view_coverage_pct,
+            view_rotations_deg=view_rotations_deg,
+            ref_fg_luma_p90=ref_fg_luma_p90,
+            enable_auto_corrections=True,
+        )
+        if qc_rep.auto_corrections:
+            maps_out["roughness"] = _save_png(dilate_into_gutter(pbr_qc_out["roughness_u8"], island_mask_qc, pad_px), pbr_dir / "roughness.png")
+            maps_out["metallic"] = _save_png(dilate_into_gutter(pbr_qc_out["metallic_u8"], island_mask_qc, pad_px), pbr_dir / "metallic.png")
+            maps_out["orm"] = _save_png(dilate_into_gutter(pbr_qc_out["orm_rgb"], island_mask_qc, pad_px), pbr_dir / "orm.png")
+        quality_report_dict = qc_rep.model_dump(mode="json")
+        (pbr_dir / "quality_report.json").write_text(json.dumps(quality_report_dict, indent=2), encoding="utf-8")
     else:
         # 6C. Path 3: Mesh-only neutral PBR synthesis using baked AO/curvature/cavity
         _check_cancel()
@@ -516,21 +846,30 @@ def run_desktop_texturing_stage(
         if not mp.exists() or mp.stat().st_size < 1024:
             raise RuntimeError(f"Texturing stage failed validation: '{req_k}' missing or empty ({mp}).")
 
+    if len(bake_res.components) > 1 and texturing_mode in ("multiview_projection_pbr", "baked_clay_pbr"):
+        # For non-AI paths on multi-component meshes, ensure valid primary texture fallback
+        logger.info("Multi-component mesh (%d parts) used '%s' primary atlas.", len(bake_res.components), texturing_mode)
+
     # 6D. Export textured PBR GLB with embedded Base Color, Normal & shared packed ORM
     _check_cancel()
     _emit("Exporting textured PBR GLB…", 0.90)
     out_glb = out_root / "06_textured_pbr.glb"
-    exp_res = Phase5A2Pipeline(_get_br()).export_pbr_glb(
-        uv_glb,
-        out_glb,
-        {
+    export_tex_map = (
+        per_obj_export
+        if (texturing_mode == "ai_mvadapter_hybrid_pbr" and per_obj_export)
+        else {
             "*": {
                 "base_color": maps_out["base_color"],
                 "normal_tangent": maps_out["normal_tangent"],
                 "orm": maps_out["orm"],
                 "normal_strength": style_cfg.normal_strength,
             }
-        },
+        }
+    )
+    exp_res = Phase5A2Pipeline(_get_br()).export_pbr_glb(
+        uv_glb,
+        out_glb,
+        export_tex_map,
         run_godot_verify=False,
     )
     if not out_glb.exists() or out_glb.stat().st_size < 1024:
@@ -541,10 +880,31 @@ def run_desktop_texturing_stage(
             f"Exported textured GLB failed material/texture validation: {audit}"
         )
 
+    reference_utilization = {
+        "supplied_views": supplied_views,
+        "geometry_used_views": geometry_used_views,
+        "ai_conditioning_views": ai_conditioning_views,
+        "projected_user_views": projected_user_views,
+        "unused_views": unused_views,
+        "per_view_coverage_pct": per_view_coverage_pct,
+        "view_rotations_deg": view_rotations_deg,
+        "suppressed_white_pct": round(suppressed_white_pct, 2),
+        "provenance_shares_pct": provenance_shares_pct,
+    }
+    cache_meta = {
+        "cache_key": tex_cache_key,
+        "texturing_mode": texturing_mode,
+        "effective_resolution": eff_res,
+        "reference_paths": {k: str(v) for k, v in ref_by_view.items()},
+        "reference_utilization": reference_utilization,
+    }
+    cache_meta_path.write_text(json.dumps(cache_meta, indent=2), encoding="utf-8")
+
     _emit("Texturing complete.", 1.0)
     return {
         "ok": True,
         "texturing_mode": texturing_mode,
+        "texturing_cache_key": tex_cache_key,
         "note": extra_note,
         "effective_resolution": eff_res,
         "uv_method": uv_res.uv_method_used,
@@ -554,6 +914,8 @@ def run_desktop_texturing_stage(
         "mvadapter_views": mv_strip_views,
         "bake_device": bake_res.device_used,
         "glb_audit": audit,
+        "reference_utilization": reference_utilization,
+        "quality_report": quality_report_dict,
         "export_report": exp_res.get("export"),
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
     }

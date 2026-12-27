@@ -113,11 +113,60 @@ def _rgba_to_neutral_rgb(image_path: str, bg_value: int = 128) -> Image.Image:
         return im.convert("RGB").copy()
 
 
+def _isolate_opaque_foreground(rgb: np.ndarray, lab_tol: float = 16.0, rgb_tol: float = 26.0) -> np.ndarray:
+    """Border-connected Lab+RGB flood-fill foreground mask for opaque studio references.
+
+    Removes solid white/gray studio backgrounds while preserving bright/white interior details
+    so MV-Adapter never receives a pure white square behind the subject.
+    """
+    import cv2
+
+    h, w = rgb.shape[:2]
+    b = max(2, min(8, min(h, w) // 16))
+    border = np.concatenate([
+        rgb[:b, :].reshape(-1, 3),
+        rgb[-b:, :].reshape(-1, 3),
+        rgb[:, :b].reshape(-1, 3),
+        rgb[:, -b:].reshape(-1, 3),
+    ], axis=0).astype(np.float32)
+    bg_rgb = np.median(border, axis=0)
+    lab = cv2.cvtColor(rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    bg_lab = cv2.cvtColor((bg_rgb / 255.0).reshape(1, 1, 3), cv2.COLOR_RGB2LAB)[0, 0]
+    lab_dist = np.linalg.norm(lab - bg_lab[None, None, :], axis=2)
+    rgb_dist = np.linalg.norm(rgb.astype(np.float32) - bg_rgb[None, None, :], axis=2)
+    bg_cand = (lab_dist <= float(lab_tol)) & (rgb_dist <= float(rgb_tol))
+    n_cc, labels = cv2.connectedComponents(bg_cand.astype(np.uint8), connectivity=4)
+    if n_cc <= 1:
+        return np.ones((h, w), dtype=bool)
+    edge_ids = np.unique(np.concatenate([labels[0, :], labels[h - 1, :], labels[:, 0], labels[:, w - 1]]))
+    edge_ids = edge_ids[edge_ids > 0]
+    if edge_ids.size == 0:
+        return np.ones((h, w), dtype=bool)
+    fg = ~np.isin(labels, edge_ids)
+    # Remove tiny border dust specks
+    n_fg, fg_lbl, fg_stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
+    if n_fg > 2:
+        tot = float(max(1, int(np.sum(fg))))
+        clean = np.zeros_like(fg)
+        for ci in range(1, n_fg):
+            if float(fg_stats[ci, cv2.CC_STAT_AREA]) / tot >= 0.002:
+                clean |= (fg_lbl == ci)
+        fg = clean
+    if float(np.mean(fg)) < 0.02:
+        return np.ones((h, w), dtype=bool)
+    return fg
+
+
 def _preprocess_mvadapter_ref(image_path: str, height: int, width: int) -> Image.Image:
-    """Exact official MV-Adapter preprocess_image(): alpha crop, fit 90% of frame, center on gray 0.5."""
+    """Official MV-Adapter preprocess_image() + opaque border-connected cutout on gray 0.5."""
     with Image.open(image_path) as im:
-        rgba = np.array(im.convert("RGBA"))
-    alpha = rgba[..., 3] > 16
+        rgba = np.array(im.convert("RGBA")).copy()
+    alpha_has_cutout = float(np.mean(rgba[..., 3] < 240)) > 0.02
+    if alpha_has_cutout:
+        alpha = rgba[..., 3] > 16
+    else:
+        alpha = _isolate_opaque_foreground(rgba[..., :3])
+        rgba[..., 3] = np.where(alpha, 255, 0).astype(np.uint8)
     if not alpha.any():
         return _rgba_to_neutral_rgb(image_path, bg_value=128).resize((width, height), Image.Resampling.LANCZOS)
     H, W = alpha.shape

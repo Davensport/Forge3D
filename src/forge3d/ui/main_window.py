@@ -508,6 +508,7 @@ class MainWindow(QMainWindow):
         wp.cancel_workflow_requested.connect(self.cancel_asset_workflow)
         wp.load_in_viewport_requested.connect(self._load_asset_path)
         wp.inspect_in_godot_requested.connect(self._inspect_glb_in_godot)
+        wp.generate_inspection_sheet_requested.connect(self._generate_inspection_sheet_for_glb)
         wp.open_in_blender_requested.connect(self._open_file_in_live_blender)
         wp.open_exports_requested.connect(self._open_project_exports_dir)
         rp.launch_live_clicked.connect(lambda: self.launch_blender(BlenderMode.LIVE))
@@ -3084,6 +3085,62 @@ class MainWindow(QMainWindow):
                 self._show_error("Godot Inspector Failed", RuntimeError(str(res.get("import_report") or res)))
 
         self._run_bg_task("Launch Godot Inspector", _work, _ok, lambda e, tb: self._show_error("Godot Inspector Failed", RuntimeError(e), tb))
+
+    def _generate_inspection_sheet_for_glb(self, glb_path: str) -> None:
+        if self.project is None:
+            return
+        from forge3d.evaluation.godot_showcase import GODOT_DEFAULT_EXE
+        from forge3d.evaluation.inspection_sheet import generate_inspection_sheet
+        from forge3d.pipeline.asset_workflow import _safe_non_overwriting_path, find_latest_workflow_manifest
+        from forge3d.ui.widgets.workflow_panel import InspectionSheetDialog
+
+        gexe = Path(self.settings.godot_executable) if getattr(self.settings, "godot_executable", "") else GODOT_DEFAULT_EXE
+        if not gexe.exists():
+            QMessageBox.information(self, "Godot Not Found", f"Configure Godot 4.7.2 in Settings (checked {gexe}).")
+            return
+        asset_stem = Path(glb_path).stem
+        out_png = _safe_non_overwriting_path(self.project.root_dir / "exports", f"{asset_stem}_inspection_sheet", ".png")
+        latest = find_latest_workflow_manifest(self.project)
+        stats_lines: list[str] = []
+        if latest is not None:
+            tris = int((latest.triangle_accounting or {}).get("total_triangles", 0))
+            qc = latest.texture_quality_report or {}
+            ru = latest.reference_utilization or {}
+            proj_v = ", ".join(ru.get("projected_user_views") or []) or "none"
+            stats_lines.append(
+                f"Mode: {latest.texturing_mode or 'n/a'}  |  Tris: {tris:,}  |  Tex Res: {latest.config.texture_resolution}px  |  Projected Refs: {proj_v}"
+            )
+            if qc:
+                stats_lines.append(
+                    f"Direct Ref: {qc.get('direct_reference_pct', 0):.1f}%  |  AI Fill: {qc.get('ai_generated_pct', 0):.1f}%  |  "
+                    f"Rough Mean: {qc.get('roughness_mean', 0):.2f}  |  Metal>0.5: {qc.get('metallic_high_pct', 0):.1f}%  |  "
+                    f"White Bleed: {qc.get('white_contamination_pct', 0):.2f}%  |  QC Warns: {len(qc.get('warnings') or [])}"
+                )
+        asset_name = self.project.metadata.name
+        self.statusBar().showMessage("Capturing 3×3 Godot 4.7.2 inspection sheet…", 10000)
+
+        def _work():
+            return generate_inspection_sheet(
+                glb_path,
+                out_png,
+                asset_name=asset_name,
+                stats_lines=stats_lines,
+                godot_exe=gexe,
+                tile_size=640,
+            )
+
+        def _ok(res: dict[str, Any]) -> None:
+            sp = res.get("sheet_path", str(out_png))
+            self.statusBar().showMessage(f"Inspection sheet saved: {Path(sp).name}", 6000)
+            dlg = InspectionSheetDialog(sp, self)
+            dlg.exec()
+
+        self._run_bg_task(
+            "Generate 3×3 Inspection Sheet",
+            _work,
+            _ok,
+            lambda e, tb: self._show_error("Inspection Sheet Failed", RuntimeError(e), tb),
+        )
 
     def _open_file_in_live_blender(self, file_path: str) -> None:
         bl_exe = Path(self.settings.blender_executable) if self.settings.blender_executable else None

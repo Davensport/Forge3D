@@ -52,6 +52,9 @@ def _classify_cluster_preset(
     curv_mean: float,
     luma_std: float,
     asset_hint: str,
+    sat_p80: float = 0.0,
+    v_p90: float = 0.0,
+    category_hint: str = "",
 ) -> tuple[str, str, tuple[int, int, int]]:
     """Classify a single color/geometry cluster into a universal PBR preset (zero hardcoded boxes).
 
@@ -60,17 +63,37 @@ def _classify_cluster_preset(
     h, s, v = hsv_mean
 
     if asset_hint == "hard_surface_prop":
-        # Golden-yellow rivets, brass handles, trim & lock plates
-        if (26.0 <= h <= 62.0) and s >= 0.28 and v >= 0.42 and (area_frac <= 0.28 or curv_mean >= 0.505):
+        # 1. True bright yellow-gold/brass hardware ONLY (never warm orange/tan wooden planks!)
+        if (42.0 <= h <= 62.0) and s >= 0.36 and v >= 0.56 and area_frac <= 0.10 and curv_mean >= 0.502:
             return "polished_metal", "Brass/Gold Hardware", (245, 206, 68)
-        # Vivid teal/cyan gemstone or latch accent
-        if (145.0 <= h <= 200.0) and s >= 0.32 and area_frac <= 0.08:
+        # 2. Vivid teal/cyan gemstone or glass accent
+        if (145.0 <= h <= 200.0) and s >= 0.34 and area_frac <= 0.08:
             return "glass_eye_wet", "Gem/Accent", (52, 204, 196)
-        # Dark cool navy/slate/charcoal structural painted bands -> matte painted_metal (NEVER black chrome!)
-        if ((180.0 <= h <= 265.0) and v <= 0.48) or (s <= 0.22 and v <= 0.36):
-            return "painted_metal", "Painted Metal Band (Matte)", (72, 108, 152)
-        # Broad warm browns/ochres -> timber/wood
-        return "wood", "Wood Planks", (178, 118, 66)
+        # 3. Achromatic / cool-slate dark & mid forged iron/steel vs painted metal
+        if (s <= 0.22 and 0.05 <= v <= 0.54) or ((185.0 <= h <= 265.0) and s <= 0.34 and v <= 0.48):
+            if (185.0 <= h <= 265.0) and s > 0.20:
+                return "painted_metal", "Painted Metal", (86, 128, 168)
+            return "forged_metal", "Forged Iron/Steel", (72, 108, 152)
+        # 4. Bright worn/brushed steel & silver
+        if s <= 0.18 and 0.54 < v <= 0.88:
+            if luma_std >= 0.032 or curv_mean >= 0.495 or area_frac <= 0.38:
+                return "weathered_metal", "Worn/Brushed Steel", (128, 154, 186)
+            return "stone_concrete", "Stone/Concrete", (148, 152, 158)
+        # 5. Very bright neutral white (ceramic/porcelain or stone — never accidental metal)
+        if s <= 0.10 and v > 0.88:
+            if area_frac <= 0.20:
+                return "ceramic_porcelain", "Ceramic/White Trim", (214, 218, 224)
+            return "stone_concrete", "Light Stone/Plaster", (176, 180, 186)
+        # 6. Very dark warm leather/charred grain
+        if (8.0 <= h <= 36.0) and s >= 0.24 and v <= 0.24 and area_frac <= 0.18:
+            return "leather", "Dark Leather/Trim", (122, 78, 48)
+        # 7. Warm browns, tans & ochres -> strictly matte dielectric timber/wood
+        if (6.0 <= h <= 48.0) and s >= 0.20:
+            return "wood", "Wood Planks", (178, 118, 66)
+        # 8. Neutral fallback
+        if s <= 0.18:
+            return "stone_concrete", "Stone/Matte Surface", (148, 152, 158)
+        return "wood", "Wood", (178, 118, 66)
 
     if asset_hint == "organic_character":
         if (32.0 <= h <= 60.0) and s >= 0.26 and v >= 0.46 and area_frac <= 0.06:
@@ -142,7 +165,7 @@ def auto_infer_material_zones(
     curvature_map: np.ndarray | None = None,
     provenance: np.ndarray | None = None,
     style_config: StylizedMaterialConfig | None = None,
-    num_clusters: int = 8,
+    num_clusters: int = 10,
     min_region_px: int = 48,
 ) -> tuple[np.ndarray, MaterialZoneConfig]:
     """Unsupervised Lab k-means material-zone inference (ZERO hardcoded per-asset boxes/RGB tables)."""
@@ -203,16 +226,20 @@ def auto_infer_material_zones(
             ch = float(np.median(hsv[cm, 0]))
             cs = float(np.median(hsv[cm, 1]))
             cv_val = float(np.median(hsv[cm, 2]))
+            sat_p80 = float(np.percentile(hsv[cm, 1], 80))
+            v_p90 = float(np.percentile(hsv[cm, 2], 90))
             l_std = float(np.std(lab[cm, 0]) / 100.0)
             c_mean = float(np.mean(curvature_map[cm])) if curvature_map is not None else 0.5
         else:
-            ch, cs, cv_val, l_std, c_mean = 0.0, 0.0, 0.5, 0.0, 0.5
+            ch, cs, cv_val, sat_p80, v_p90, l_std, c_mean = 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5
         preset_id, label, disp_rgb = _classify_cluster_preset(
             hsv_mean=(ch, cs, cv_val),
             area_frac=area_f,
             curv_mean=c_mean,
             luma_std=l_std,
             asset_hint=sc.asset_hint,
+            sat_p80=sat_p80,
+            v_p90=v_p90,
         )
         # Convert representative Lab center back to RGB for documentation/UI swatch
         c_rgb = np.clip(np.round(cv2.cvtColor(centers[ci : ci + 1][None, :, :], cv2.COLOR_LAB2RGB)[0, 0] * 255.0), 0, 255).astype(int).tolist()
@@ -426,13 +453,14 @@ def classify_material_zones(
         for zi, z in enumerate(zone_config.zones):
             if z.priority >= 80:
                 continue  # preserve intentional small features like eyes
+            eff_min = 24 if z.preset_id in ("forged_metal", "weathered_metal", "polished_metal") else min_px
             zm = (zone_idx == zi) & island_mask
             if not zm.any():
                 continue
             n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(zm.astype(np.uint8), connectivity=8)
             if n_cc <= 1:
                 continue
-            small_ids = [ci for ci in range(1, n_cc) if int(stats[ci, cv2.CC_STAT_AREA]) < min_px]
+            small_ids = [ci for ci in range(1, n_cc) if int(stats[ci, cv2.CC_STAT_AREA]) < eff_min]
             if not small_ids:
                 continue
             small_mask = np.isin(labels, small_ids)
@@ -502,6 +530,7 @@ def synthesize_pbr_maps(
     n_isl = max(1, int(np.sum(island_mask)))
     zone_shares: dict[str, float] = {}
 
+    strict_dielectric = np.full((h, w), default_preset.metallic_max <= 0.0, dtype=bool)
     for zi, z in enumerate(zone_config.zones):
         zm = island_mask & (zone_idx == zi)
         cnt = int(np.sum(zm))
@@ -523,6 +552,7 @@ def synthesize_pbr_maps(
         r_min[zm] = eff_r_min
         r_max[zm] = eff_r_max
         metal[zm] = eff_m
+        strict_dielectric[zm] = (eff_m <= 0.0 and preset.metallic_max <= 0.0)
         curv_g[zm] = float(preset.curvature_roughness_gain)
         cav_g[zm] = float(preset.cavity_roughness_gain)
         zones_viz[zm] = tuple(int(c) for c in z.display_color_rgb[:3])
@@ -564,6 +594,10 @@ def synthesize_pbr_maps(
         metal_s = cv2.GaussianBlur(metal * mf, (0, 0), sigmaX=fsig, sigmaY=fsig) / denom
         rough = np.where(island_mask, np.clip(rough_s, 0.03, 1.0), rough)
         metal = np.where(island_mask, np.clip(metal_s, 0.0, 1.0), metal)
+        # Keep broad dielectric interiors strictly non-metallic (allow <= 1px border transition only)
+        if strict_dielectric.any():
+            dielec_core = cv2.erode(strict_dielectric.astype(np.uint8), np.ones((3, 3), dtype=np.uint8), iterations=1) > 0
+            metal[dielec_core] = 0.0
     ao_c = apply_ao_policy(ao_map, provenance, island_mask, sc)
     # Pin tiny glossy eye zones to AO=1.0 so bright iris/pupil colors never crush in sockets
     if sc is not None and len(zone_config.zones) > 0:

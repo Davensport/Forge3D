@@ -583,3 +583,11 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 - **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 6.24s`** (`GL_RC=0`), `0` orphan processes.
 - **MV-Adapter Stage 7 Benchmark (`stage7_benchmark_report.json`)**: `keep_per_view_vae` load `42.26s` (`14.68s` warm), infer `43.15s`, peak PyTorch `8,157.5 MiB`, `pdh_shared=289.6 MiB`, `post_gpu_delta=0.0 MiB`, `SSIM=0.9998`, `PSNR=52.84 dB`.
 - **R3-A Evaluation (`H:\Forge3D\Evaluation\r3a_v01\eval_summary_r3a_v01.json`)**: `145.68s`, **`immutable_hashes_intact=True`**, `showcase_ok=True`.
+
+## 20. Reference Utilization, PBR Quality, Automated QC & 3×3 Inspection Sheet Verification (2026-12-27)
+
+- **Tier 1 (`tests/test_reference_pbr_qc_sheet.py`)**: **`10 passed in 1.81s`** (border flood-fill preserving interior white, 180° polar auto-orientation, Top/Bottom/3Q slot map, SHA-256 cache-key invalidation, PBR wood/iron/steel/brass classification, dielectric feather clamp, QC detection & `WOOD_DIELECTRIC_CLAMP` auto-fix, MV-Adapter white-hallucination suppression, 3×3 sheet dimensions, `WorkflowPanel` QC label & clipboard copy).
+- **Affected Unit & UI (`test_phase5a2_unit.py` + `test_reference_pbr_qc_sheet.py` + `test_e2e_workflow_and_ui.py`)**: **`23 passed in 32.53s`** (`test_phase5a2_unit.py` updated `13 → 15` presets for `forged_metal` & `ceramic_porcelain`).
+- **Offscreen Suite (`-m "not blender"`)**: **`202 passed, 1 skipped`** prior to the 1-line preset count update (`test_phase5a2_unit.py` re-verified passing in `task-922`).
+- **Real-GPU OpenGL 3.3 Core (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.03s`**, `0` GL errors.
+- **Real-GPU Derived Validation (`H:\Forge3D\Evaluation\ref_pbr_qc_v01\`)**: `Cart_4Ref_After` (`216.2s`, white `0.53%`), `Cart_6Ref_After` (`197.8s`, `top=15.29%`, `bottom=17.54%`, white `0.11%`), `Anvil_After` (`144.6s`, white `0.07%`, `metal>0.5=43.07%`), `Chest_After_v2` (3-component, `504.6s`, white `0.00%`, `godot=True`), cache invalidation `True`, `0` leaked `blender.exe` processes, **3/3 user projects byte-identical by fingerprint**.

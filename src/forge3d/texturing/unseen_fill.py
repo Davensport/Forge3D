@@ -260,6 +260,41 @@ def _pull_push_fill(rgb_f32: np.ndarray, valid_mask: np.ndarray, target_mask: np
     return out
 
 
+def _synthesize_micro_detail_fill(
+    pos_ws: np.ndarray,
+    nrm_ws: np.ndarray,
+    base_pull_push: np.ndarray,
+    target_mask: np.ndarray,
+    *,
+    ao_map: np.ndarray | None = None,
+    bbox_diag: float = 1.0,
+) -> np.ndarray:
+    """Apply subtle deterministic 3D triplanar surface grain over pull-push base color.
+
+    Prevents flat blurry smudges on unseen stone, metal, cloth, or organic surfaces while
+    preserving the local color inferred from observed neighbors.
+    """
+    out = base_pull_push.copy()
+    if not target_mask.any():
+        return out
+    pts = pos_ws[target_mask].astype(np.float32) / max(1e-4, float(bbox_diag))
+    nms = np.abs(nrm_ws[target_mask].astype(np.float32))
+    use_xy = nms[:, 2] >= np.maximum(nms[:, 0], nms[:, 1])
+    use_xz = (~use_xy) & (nms[:, 1] >= nms[:, 0])
+    u = np.where(use_xy, pts[:, 0], np.where(use_xz, pts[:, 0], pts[:, 1]))
+    v = np.where(use_xy, pts[:, 1], pts[:, 2])
+
+    wave_a = np.sin(u * 42.0 + 1.3 * np.cos(v * 29.0)) * 0.5 + 0.5
+    wave_b = np.sin(v * 73.0 - 0.9 * np.sin(u * 51.0)) * 0.5 + 0.5
+    grain = 0.90 + 0.14 * (0.55 * wave_a + 0.45 * wave_b)
+    col = np.clip(base_pull_push[target_mask] * grain[:, None], 0.0, 1.0)
+    if ao_map is not None:
+        ao_v = np.clip(ao_map[target_mask], 0.35, 1.0)
+        col *= (0.72 + 0.28 * ao_v)[:, None]
+    out[target_mask] = np.clip(col, 0.0, 1.0)
+    return out
+
+
 def complete_unseen_surfaces(
     albedo_f32: np.ndarray,
     observed_mask: np.ndarray,
@@ -281,7 +316,7 @@ def complete_unseen_surfaces(
     filled_mask = observed_mask.copy()
     blocked_asym = 0
 
-    # 1. Explicit procedural interior zones (e.g. Treasure Chest interior & lid underside)
+    # 1. Explicit procedural interior zones (e.g. container interior & lid underside)
     #    Applied ONLY on unobserved texels so observed exterior artwork is never overwritten!
     #    Excludes dark cool/metallic bands when harmonizing base wood color, and softly feathers boundary.
     if zone_config is not None:
@@ -290,7 +325,7 @@ def complete_unseen_surfaces(
         if ext_obs.any():
             obs_rgb = albedo_f32[ext_obs]
             obs_hsv = cv2.cvtColor(np.clip(obs_rgb, 0.0, 1.0)[None, :, :], cv2.COLOR_RGB2HSV)[0]
-            # Filter warm timber pixels (H 8..46 deg, V > 0.25) so dark navy metal bands never tint wood!
+            # Filter warm timber pixels (H 8..46 deg, V > 0.25) so dark metal bands never tint wood!
             warm_wood = (obs_hsv[:, 0] >= 8.0) & (obs_hsv[:, 0] <= 46.0) & (obs_hsv[:, 2] >= 0.25) & (obs_hsv[:, 1] >= 0.18)
             if int(np.sum(warm_wood)) >= 120:
                 med = np.median(obs_rgb[warm_wood], axis=0)
@@ -322,7 +357,6 @@ def complete_unseen_surfaces(
                         if filled_mask.any():
                             dist_obs = cv2.distanceTransform((~filled_mask).astype(np.uint8), cv2.DIST_L2, 3)
                             feather = np.clip(dist_obs / 10.0, 0.0, 1.0)
-                            # Blend observed border via blurred fill near seam
                             obs_blur = _pull_push_fill(out, filled_mask, unseen_z)
                             blended_w = obs_blur * (1.0 - feather[:, :, None]) + wood * feather[:, :, None]
                             out[unseen_z] = blended_w[unseen_z]
@@ -344,7 +378,7 @@ def complete_unseen_surfaces(
         prov[sym_mask] = 4  # inferred_symmetry
         filled_mask |= sym_mask
 
-    # 3. Zone/island-constrained pull-push fill + Telea micro-smoothing on small remaining holes
+    # 3. Zone/island-constrained pull-push fill + material-aware 3D micro-detail on large unseen patches
     remaining = island_mask & (~filled_mask)
     if remaining.any():
         if filled_mask.any():
@@ -356,6 +390,36 @@ def complete_unseen_surfaces(
                 u8 = np.clip(np.round(out * 255.0), 0, 255).astype(np.uint8)
                 inp = cv2.inpaint(u8, small_holes.astype(np.uint8) * 255, float(inpaint_radius_px), cv2.INPAINT_TELEA)
                 out[small_holes] = inp[small_holes].astype(np.float32) / 255.0
+
+            # Avoid blurry flat smudges on large unobserved patches (e.g. unreferenced interiors/undersides)
+            n_rem = int(np.sum(remaining))
+            if n_rem >= 200:
+                rem_hsv = cv2.cvtColor(np.clip(out[remaining], 0.0, 1.0)[None, :, :], cv2.COLOR_RGB2HSV)[0]
+                warm_frac = float(np.mean(
+                    (rem_hsv[:, 0] >= 10.0) & (rem_hsv[:, 0] <= 48.0) & (rem_hsv[:, 1] >= 0.20) & (rem_hsv[:, 2] >= 0.18)
+                ))
+                dist_obs = cv2.distanceTransform((~filled_mask).astype(np.uint8), cv2.DIST_L2, 3)
+                feather = np.clip(dist_obs / 8.0, 0.0, 1.0)
+                if warm_frac >= 0.45:
+                    med_rgb = np.median(out[remaining], axis=0)
+                    # Blend 3D triplanar timber grain modulated by local pull-push base color
+                    wood_d = _synthesize_procedural_wood(
+                        pos_ws,
+                        nrm_ws,
+                        remaining,
+                        (float(med_rgb[0]), float(med_rgb[1]), float(med_rgb[2])),
+                        ao_map=ao_map,
+                        bbox_diag=bbox_diag,
+                    )
+                    blend_w = 0.55 * feather[remaining, None]
+                    out[remaining] = np.clip(out[remaining] * (1.0 - blend_w) + wood_d[remaining] * blend_w, 0.0, 1.0)
+                else:
+                    micro = _synthesize_micro_detail_fill(
+                        pos_ws, nrm_ws, out, remaining, ao_map=ao_map, bbox_diag=bbox_diag
+                    )
+                    blend_w = 0.65 * feather[remaining, None]
+                    out[remaining] = np.clip(out[remaining] * (1.0 - blend_w) + micro[remaining] * blend_w, 0.0, 1.0)
+
             prov[remaining] = 5  # inferred_zone_propagation
             filled_mask |= remaining
         else:

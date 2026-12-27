@@ -351,11 +351,15 @@ def project_mvadapter_views_to_uv(
     angle_power: float = 3.8,
     sil_erode_px: int = 2,
     enable_color_balance: bool = True,
+    suppress_white_bg_hallucination: bool = True,
+    ref_fg_luma_p90: float | None = None,
 ) -> dict[str, Any]:
     """Project pixel-aligned 6-view MV-Adapter RGB renders directly onto UV space.
 
-    Uses exact Blender orthographic matrices (zero warping, zero nvdiffrast/cvcuda!)
-    and erodes silhouette_<v>.png strictly so neutral-gray 0.5 backgrounds never bleed onto rims.
+    Uses exact Blender orthographic matrices (zero warping, zero nvdiffrast/cvcuda!),
+    erodes silhouette_<v>.png strictly so neutral-gray 0.5 backgrounds never bleed onto rims,
+    and optionally suppresses flat blown-white interior hallucinations when the input
+    reference foreground is not itself predominantly white.
     """
     h, w = island_mask.shape
     ys, xs = np.nonzero(island_mask)
@@ -371,7 +375,12 @@ def project_mvadapter_views_to_uv(
             "observed_mask": np.zeros((h, w), dtype=bool),
             "confidence": np.zeros((h, w), dtype=np.float32),
             "observed_pct": 0.0,
+            "suppressed_white_pct": 0.0,
         }
+
+    check_white = bool(suppress_white_bg_hallucination) and (ref_fg_luma_p90 is None or float(ref_fg_luma_p90) < 0.88)
+    suppressed_white_px = 0
+    total_cand_px = 0
 
     pts = pos_ws[ys, xs]
     nms = nrm_ws[ys, xs]
@@ -410,17 +419,31 @@ def project_mvadapter_views_to_uv(
         with Image.open(mv_view_paths[vn]) as vim:
             img_rgb = np.asarray(vim.convert("RGB").resize((res, res), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
 
-        # Subtle bounded Lab exposure anchor against front view across foreground
-        if enable_color_balance and sil_er.any():
+        # Detect flat blown-white interior hallucinations before projection & Lab anchoring
+        white_halluc = np.zeros((res, res), dtype=bool)
+        if check_white:
+            luma_v = 0.2126 * img_rgb[:, :, 0] + 0.7152 * img_rgb[:, :, 1] + 0.0722 * img_rgb[:, :, 2]
+            loc_m = cv2.blur(luma_v, (7, 7))
+            loc_sq = cv2.blur(luma_v * luma_v, (7, 7))
+            loc_std = np.sqrt(np.maximum(loc_sq - loc_m * loc_m, 0.0))
+            min_rgb = np.min(img_rgb, axis=2)
+            white_halluc = (min_rgb > 0.92) & (loc_std < 0.025)
+            # Dilate slightly so anti-aliased gray/white fringes around hallucinated holes don't leak
+            if white_halluc.any():
+                white_halluc = cv2.dilate(white_halluc.astype(np.uint8), np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
+
+        # Subtle bounded Lab exposure anchor against front view across clean foreground
+        clean_sil = sil_er & (~white_halluc)
+        if enable_color_balance and clean_sil.any():
             lab_v = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB)
             if front_lab_ref is None:
                 front_lab_ref = (
-                    np.median(lab_v[sil_er], axis=0),
-                    np.maximum(np.std(lab_v[sil_er], axis=0), 1e-3),
+                    np.median(lab_v[clean_sil], axis=0),
+                    np.maximum(np.std(lab_v[clean_sil], axis=0), 1e-3),
                 )
             elif vn in ("left", "right", "back"):
                 ref_m, _ = front_lab_ref
-                cur_m = np.median(lab_v[sil_er], axis=0)
+                cur_m = np.median(lab_v[clean_sil], axis=0)
                 shift = np.clip((ref_m - cur_m) * 0.25, -4.5, 4.5)
                 lab_v[:, :, 0] = np.clip(lab_v[:, :, 0] + shift[0], 0.0, 100.0)
                 img_rgb = np.clip(cv2.cvtColor(lab_v, cv2.COLOR_LAB2RGB), 0.0, 1.0)
@@ -440,9 +463,18 @@ def project_mvadapter_views_to_uv(
 
         x_v, y_v = sxi[vi], syi[vi]
         ok_d = hit_buf[y_v, x_v] & sil_er[y_v, x_v] & ((z_view[vi] - z_buf[y_v, x_v]) <= depth_tol)
-        cand = vi[ok_d]
-        if len(cand) == 0:
+        cand_raw = vi[ok_d]
+        if len(cand_raw) == 0:
             continue
+        total_cand_px += len(cand_raw)
+        if check_white:
+            bad_w = white_halluc[syi[cand_raw], sxi[cand_raw]]
+            suppressed_white_px += int(np.sum(bad_w))
+            cand = cand_raw[~bad_w]
+            if len(cand) == 0:
+                continue
+        else:
+            cand = cand_raw
 
         # Bilinear sample from generated view
         rx, ry = sx[cand], sy[cand]
@@ -457,8 +489,8 @@ def project_mvadapter_views_to_uv(
             + (img_rgb[y1, x0] * (1.0 - fx) + img_rgb[y1, x1] * fx) * fy
         )
 
-        # Stronger cardinal preference prevents blurry polar smearing over faces/sides
-        polar_mult = 0.55 if "top" in vn or "bottom" in vn else 1.0
+        # Balanced cardinal preference prevents polar smearing on vertical walls while covering top/bottom
+        polar_mult = 0.65 if "top" in vn or "bottom" in vn else 1.0
         ang_w = np.power(np.clip(ndotv[cand], 0.0, 1.0), float(angle_power)) * polar_mult
 
         rgb_num[cand] += samp * ang_w[:, None]
@@ -480,6 +512,7 @@ def project_mvadapter_views_to_uv(
         "observed_mask": obs_out,
         "confidence": conf_out,
         "observed_pct": round(100.0 * float(np.sum(obs_out)) / max(1, int(np.sum(island_mask))), 2),
+        "suppressed_white_pct": round(100.0 * float(suppressed_white_px) / max(1, total_cand_px), 2),
     }
 
 

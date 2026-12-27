@@ -41,6 +41,7 @@ class RegistrationResult:
     ref_size: tuple[int, int]
     sil_size: tuple[int, int]
     edge_ncc: float = 0.0
+    rotation_deg: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +53,7 @@ class RegistrationResult:
             "iou_before": round(self.iou_before, 4),
             "iou_after": round(self.iou_after, 4),
             "edge_ncc": round(self.edge_ncc, 4),
+            "rotation_deg": int(self.rotation_deg),
             "ref_size": list(self.ref_size),
             "sil_size": list(self.sil_size),
         }
@@ -70,13 +72,67 @@ def load_raw_f32_buffer(f32_path: str | Path, width: int, height: int, *, flip_y
     return arr
 
 
+def _border_connected_foreground_mask(
+    rgb: np.ndarray,
+    *,
+    lab_tol: float = 16.0,
+    rgb_tol: float = 26.0,
+) -> np.ndarray:
+    """Isolate foreground by flood-filling border-connected background pixels.
+
+    Preserves bright/white interior object details (e.g. ivory, eyes, white decals)
+    that global color-threshold keying would incorrectly punch holes into.
+    """
+    h, w = rgb.shape[:2]
+    b = max(2, min(8, min(h, w) // 16))
+    border_samples = np.concatenate([
+        rgb[:b, :].reshape(-1, 3),
+        rgb[-b:, :].reshape(-1, 3),
+        rgb[:, :b].reshape(-1, 3),
+        rgb[:, -b:].reshape(-1, 3),
+    ], axis=0).astype(np.float32)
+    bg_rgb = np.median(border_samples, axis=0)
+
+    rgb_f = rgb.astype(np.float32) / 255.0
+    lab = cv2.cvtColor(rgb_f, cv2.COLOR_RGB2LAB)
+    bg_lab = cv2.cvtColor((bg_rgb / 255.0).reshape(1, 1, 3), cv2.COLOR_RGB2LAB)[0, 0]
+
+    lab_dist = np.linalg.norm(lab - bg_lab[None, None, :], axis=2)
+    rgb_dist = np.linalg.norm(rgb.astype(np.float32) - bg_rgb[None, None, :], axis=2)
+    # Candidate background pixels similar to border color
+    bg_cand = (lab_dist <= float(lab_tol)) & (rgb_dist <= float(rgb_tol))
+
+    # Flood-fill strictly from image borders using connected components on bg_cand
+    n_cc, labels = cv2.connectedComponents(bg_cand.astype(np.uint8), connectivity=4)
+    if n_cc <= 1:
+        return np.ones((h, w), dtype=bool)
+    edge_ids = np.unique(np.concatenate([
+        labels[0, :],
+        labels[h - 1, :],
+        labels[:, 0],
+        labels[:, w - 1],
+    ]))
+    edge_ids = edge_ids[edge_ids > 0]
+    if edge_ids.size == 0:
+        return np.ones((h, w), dtype=bool)
+    bg_mask = np.isin(labels, edge_ids)
+    fg = ~bg_mask
+
+    # Guard against near-empty cutouts when an object fills almost the entire frame
+    if float(np.mean(fg)) < 0.02:
+        fg_fallback = (lab_dist > max(8.0, lab_tol * 0.6)) | (rgb_dist > max(12.0, rgb_tol * 0.6))
+        if float(np.mean(fg_fallback)) >= 0.02:
+            fg = fg_fallback
+    return fg
+
+
 def extract_reference_foreground(
     img_path: str | Path,
     *,
     erode_px: int = 3,
     alpha_threshold: int = 128,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (rgb_u8, fg_mask_bool, eroded_fg_mask_bool) supporting RGBA & corner-keyed RGB."""
+    """Return (rgb_u8, fg_mask_bool, eroded_fg_mask_bool) supporting RGBA & border-flood RGB."""
     with Image.open(img_path) as im:
         rgba = np.asarray(im.convert("RGBA"))
     rgb = rgba[:, :, :3].copy()
@@ -84,19 +140,10 @@ def extract_reference_foreground(
     if int(alpha.min()) < 245:
         fg = alpha >= int(alpha_threshold)
     else:
-        # Opaque RGB fallback: key out corner background color within gentle Lab tolerance
-        h, w = rgb.shape[:2]
-        corners = np.concatenate([
-            rgb[:8, :8].reshape(-1, 3),
-            rgb[:8, -8:].reshape(-1, 3),
-            rgb[-8:, :8].reshape(-1, 3),
-            rgb[-8:, -8:].reshape(-1, 3),
-        ], axis=0).astype(np.float32)
-        bg_med = np.median(corners, axis=0)
-        dist = np.linalg.norm(rgb.astype(np.float32) - bg_med[None, None, :], axis=2)
-        fg = dist > 18.0
+        # Opaque RGB: border-connected Lab+RGB flood fill preserves white object interiors!
+        fg = _border_connected_foreground_mask(rgb, lab_tol=16.0, rgb_tol=26.0)
 
-    # Keep only meaningful foreground components (remove stray alpha specks)
+    # Keep only meaningful foreground components (remove stray alpha/border specks)
     n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
     if n_cc > 2:
         total_fg = float(max(1, int(np.sum(fg))))
@@ -142,6 +189,7 @@ def register_reference_to_render_silhouette(
     depth_f32: np.ndarray | None = None,
     use_edge_aware: bool = False,
     clip_side: str | None = None,
+    auto_orient_90deg: bool = False,
 ) -> RegistrationResult:
     """Register a reference onto an orthographic render via silhouette IoU + optional interior edge NCC.
 
@@ -154,7 +202,64 @@ def register_reference_to_render_silhouette(
     (e.g., head bust including neck), registration initializes scale from the unclipped axis,
     anchors the opposite unclipped edge, and masks IoU past the cut plane so the extra
     unclipped reference region never squashes or shifts the component's interior landmarks.
+    When ``auto_orient_90deg`` is True, evaluates 0/90/180/270 deg CCW rotations (np.rot90)
+    and returns ``rotation_deg`` indicating which rotation aligns best to the rendered view.
     """
+    best_rot_k = 0
+    if auto_orient_90deg:
+        work_o = 192
+        sil_o = cv2.resize(render_sil_mask.astype(np.uint8), (work_o, work_o), interpolation=cv2.INTER_NEAREST) > 0
+        sx0_o, sy0_o, sx1_o, sy1_o = _mask_bbox(sil_o)
+        scx_o, scy_o = 0.5 * (sx0_o + sx1_o), 0.5 * (sy0_o + sy1_o)
+        sw_o, sh_o = max(1.0, sx1_o - sx0_o), max(1.0, sy1_o - sy0_o)
+        dep_edge_o: np.ndarray | None = None
+        dep_int_o: np.ndarray | None = None
+        if depth_f32 is not None:
+            z_o = cv2.resize(depth_f32.astype(np.float32), (work_o, work_o), interpolation=cv2.INTER_NEAREST)
+            gxd = cv2.Sobel(z_o, cv2.CV_32F, 1, 0, ksize=3)
+            gyd = cv2.Sobel(z_o, cv2.CV_32F, 0, 1, ksize=3)
+            mgd = np.sqrt(gxd * gxd + gyd * gyd)
+            dep_int_o = cv2.erode(sil_o.astype(np.uint8), np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
+            mgd = np.where(dep_int_o, mgd, 0.0)
+            p98d = float(np.percentile(mgd[dep_int_o], 98)) if dep_int_o.any() else 1.0
+            dep_edge_o = cv2.GaussianBlur(np.clip(mgd / max(1e-5, p98d), 0.0, 1.0), (0, 0), sigmaX=1.8, sigmaY=1.8)
+
+        best_o_score = -1.0
+        for k_rot in (0, 1, 2, 3):
+            m_k = np.ascontiguousarray(np.rot90(ref_fg_mask, k_rot))
+            rx0_k, ry0_k, rx1_k, ry1_k = _mask_bbox(m_k)
+            rcx_k, rcy_k = 0.5 * (rx0_k + rx1_k), 0.5 * (ry0_k + ry1_k)
+            rw_k, rh_k = max(1.0, rx1_k - rx0_k), max(1.0, ry1_k - ry0_k)
+            sc_k = 0.5 * ((sw_o / rw_k) + (sh_o / rh_k))
+            M_k = np.array([[sc_k, 0.0, scx_o - rcx_k * sc_k], [0.0, sc_k, scy_o - rcy_k * sc_k]], dtype=np.float32)
+            wm_k = cv2.warpAffine(m_k.astype(np.uint8), M_k, (work_o, work_o), flags=cv2.INTER_NEAREST, borderValue=0) > 0
+            iou_k = _mask_iou(wm_k, sil_o)
+            ncc_k = 0.0
+            if ref_rgb_u8 is not None and dep_edge_o is not None and dep_int_o is not None and dep_int_o.sum() >= 64:
+                rgb_k = np.ascontiguousarray(np.rot90(ref_rgb_u8, k_rot))
+                g_k = cv2.cvtColor(rgb_k, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+                gxr = cv2.Sobel(g_k, cv2.CV_32F, 1, 0, ksize=3)
+                gyr = cv2.Sobel(g_k, cv2.CV_32F, 0, 1, ksize=3)
+                mgr = np.sqrt(gxr * gxr + gyr * gyr)
+                r_er_k = cv2.erode(m_k.astype(np.uint8), np.ones((7, 7), dtype=np.uint8), iterations=1) > 0
+                mgr = cv2.GaussianBlur(np.where(r_er_k, mgr, 0.0), (0, 0), sigmaX=1.8, sigmaY=1.8)
+                wr_k = cv2.warpAffine(mgr, M_k, (work_o, work_o), flags=cv2.INTER_LINEAR, borderValue=0.0)
+                a_v = wr_k[dep_int_o] - wr_k[dep_int_o].mean()
+                b_v = dep_edge_o[dep_int_o] - dep_edge_o[dep_int_o].mean()
+                den_v = float(np.linalg.norm(a_v) * np.linalg.norm(b_v))
+                if den_v > 1e-6:
+                    ncc_k = float(np.clip(np.dot(a_v, b_v) / den_v, 0.0, 1.0))
+            # Mild tie-break keeps k=0 on rotationally symmetric silhouettes
+            score_k = 0.72 * iou_k + 0.28 * ncc_k + (0.015 if k_rot == 0 else 0.0)
+            if score_k > best_o_score:
+                best_o_score = score_k
+                best_rot_k = k_rot
+
+        if best_rot_k != 0:
+            ref_fg_mask = np.ascontiguousarray(np.rot90(ref_fg_mask, best_rot_k))
+            if ref_rgb_u8 is not None:
+                ref_rgb_u8 = np.ascontiguousarray(np.rot90(ref_rgb_u8, best_rot_k))
+
     rh, rw = ref_fg_mask.shape
     sh, sw = render_sil_mask.shape
     rx0, ry0, rx1, ry1 = _mask_bbox(ref_fg_mask)
@@ -320,6 +425,7 @@ def register_reference_to_render_silhouette(
         iou_before=iou_before,
         iou_after=best[1],
         edge_ncc=best[2],
+        rotation_deg=int(best_rot_k * 90),
         ref_size=(rw, rh),
         sil_size=(sw, sh),
     )
@@ -627,7 +733,8 @@ def _project_domain_views(
             elif n_cam[0] < -0.5:
                 clip_side = "right"
 
-        # Register reference foreground silhouette (+ optional interior edge NCC) onto rendered ortho view
+        # Register reference foreground silhouette (+ optional 90-deg auto-orient & edge NCC) onto rendered ortho view
+        is_polar_view = vname in ("top", "bottom", "mvadapter_top", "mvadapter_bottom")
         reg = register_reference_to_render_silhouette(
             vname,
             ref_fg,
@@ -636,9 +743,17 @@ def _project_domain_views(
             manual_scale_xy=(float(vspec.manual_scale_xy[0]), float(vspec.manual_scale_xy[1])),
             ref_rgb_u8=ref_rgb_u8,
             depth_f32=z_buf,
-            use_edge_aware=bool(config.use_edge_aware_registration),
+            use_edge_aware=bool(config.use_edge_aware_registration) or is_polar_view,
             clip_side=clip_side,
+            auto_orient_90deg=is_polar_view,
         )
+        if reg.rotation_deg:
+            k_rot = (reg.rotation_deg // 90) % 4
+            if k_rot:
+                ref_rgb_u8 = np.ascontiguousarray(np.rot90(ref_rgb_u8, k_rot))
+                ref_fg = np.ascontiguousarray(np.rot90(ref_fg, k_rot))
+                ref_eroded = np.ascontiguousarray(np.rot90(ref_eroded, k_rot))
+                ref_rgb_f = np.ascontiguousarray(np.rot90(ref_rgb_f, k_rot))
         reg_info[f"{vspec.domain_id}:{vname}"] = reg.to_dict()
 
         # Optional removable-attachment occluder mask (strictly excludes host texels behind mounted parts!)
@@ -774,6 +889,7 @@ def _project_domain_views(
         per_view_samples.append(
             {
                 "view_name": vname,
+                "domain_id": vspec.domain_id,
                 "px_idx": kept_px_idx,
                 "rgb": sampled_rgb,
                 "weight": w_k,
@@ -784,6 +900,9 @@ def _project_domain_views(
                 "feat_grad": sampled_grad,
             }
         )
+        cov_key = f"{vspec.domain_id}:{vname}"
+        if cov_key in reg_info:
+            reg_info[cov_key]["uv_coverage_pct"] = round(100.0 * float(len(kept_px_idx)) / max(1, n_px), 2)
 
     if not per_view_samples:
         return rgb_out, wsum_out, obs_out, cnt_out, dis_out, reg_info
@@ -1039,6 +1158,14 @@ def project_multiview_references(
     confidence = np.clip(out_w / 1.15, 0.0, 1.0).astype(np.float32)
     confidence[~out_obs] = 0.0
 
+    per_view_cov: dict[str, float] = {}
+    for k_reg, v_reg in all_reg.items():
+        if k_reg.startswith("_meta_"):
+            continue
+        vname_short = k_reg.split(":", 1)[-1]
+        cov_val = float(v_reg.get("uv_coverage_pct", 0.0))
+        per_view_cov[vname_short] = max(per_view_cov.get(vname_short, 0.0), cov_val)
+
     return {
         "albedo_f32": np.clip(out_rgb, 0.0, 1.0),
         "observed_mask": out_obs,
@@ -1046,4 +1173,5 @@ def project_multiview_references(
         "confidence": confidence,
         "disagree_mask": out_dis,
         "registration": all_reg,
+        "per_view_coverage_pct": per_view_cov,
     }
