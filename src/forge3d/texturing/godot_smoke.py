@@ -232,35 +232,54 @@ func _ready():
 	get_window().size = Vector2i(res_sz, res_sz)
 
 	var env = Environment.new()
-	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.11, 0.12, 0.15, 1.0)
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.86, 0.90, 0.96, 1.0)
-	env.ambient_light_energy = 0.55
-	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 1.0
+	var neutral_mode = bool(cfg.get("neutral_calibrated", false))
+	if neutral_mode:
+		# Calibrated neutral inspection studio matched to Blender neutral_calibrated (#3A3E46 backdrop)
+		var sky_mat = ProceduralSkyMaterial.new()
+		sky_mat.sky_top_color = Color(0.28, 0.31, 0.36, 1.0)
+		sky_mat.sky_horizon_color = Color(0.42, 0.44, 0.48, 1.0)
+		sky_mat.ground_horizon_color = Color(0.24, 0.26, 0.29, 1.0)
+		sky_mat.ground_bottom_color = Color(0.14, 0.15, 0.18, 1.0)
+		var sky = Sky.new()
+		sky.sky_material = sky_mat
+		env.background_mode = Environment.BG_COLOR
+		env.background_color = Color(0.227, 0.243, 0.275, 1.0)
+		env.sky = sky
+		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+		env.ambient_light_color = Color(0.92, 0.94, 0.98, 1.0)
+		env.ambient_light_energy = 0.24
+		env.tonemap_mode = Environment.TONE_MAPPER_ACES
+		env.tonemap_exposure = 0.80
+	else:
+		env.background_mode = Environment.BG_COLOR
+		env.background_color = Color(0.11, 0.12, 0.15, 1.0)
+		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+		env.ambient_light_color = Color(0.86, 0.90, 0.96, 1.0)
+		env.ambient_light_energy = 0.55
+		env.tonemap_mode = Environment.TONE_MAPPER_ACES
+		env.tonemap_exposure = 1.0
 	var we = WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
 
-	# 3-point sculptural lighting matching studio PBR evaluation
+	# 3-point sculptural lighting (calibrated irradiance in neutral_calibrated mode)
 	var key = DirectionalLight3D.new()
-	key.light_energy = 1.85
-	key.light_color = Color(1.0, 0.98, 0.95)
-	key.rotation_degrees = Vector3(-38.0, 32.0, 0.0)
+	key.light_energy = 0.80 if neutral_mode else 1.85
+	key.light_color = Color(1.0, 0.99, 0.98) if neutral_mode else Color(1.0, 0.98, 0.95)
+	key.rotation_degrees = Vector3(-42.0, 32.0, 0.0)
 	key.shadow_enabled = true
 	add_child(key)
 
 	var fill = DirectionalLight3D.new()
-	fill.light_energy = 0.78
-	fill.light_color = Color(0.88, 0.93, 1.0)
-	fill.rotation_degrees = Vector3(-24.0, -52.0, 0.0)
+	fill.light_energy = 0.28 if neutral_mode else 0.78
+	fill.light_color = Color(0.98, 0.99, 1.0) if neutral_mode else Color(0.88, 0.93, 1.0)
+	fill.rotation_degrees = Vector3(-30.0, -45.0, 0.0)
 	add_child(fill)
 
 	var rim = DirectionalLight3D.new()
-	rim.light_energy = 0.95
-	rim.light_color = Color(0.95, 0.97, 1.0)
-	rim.rotation_degrees = Vector3(-22.0, 152.0, 0.0)
+	rim.light_energy = 0.24 if neutral_mode else 0.95
+	rim.light_color = Color(0.99, 0.99, 1.0) if neutral_mode else Color(0.95, 0.97, 1.0)
+	rim.rotation_degrees = Vector3(-24.0, 152.0, 0.0)
 	add_child(rim)
 
 	var packed = ResourceLoader.load("res://asset.glb")
@@ -299,6 +318,28 @@ func _ready():
 	if extent < 0.05:
 		extent = 1.0
 	dist = extent * 2.05
+
+	if bool(cfg.get("include_calibration_swatches", false)):
+		var r = extent * 0.042
+		var specs = [
+			[Color(0.04, 0.04, 0.04), 0.0, 0.85],
+			[Color(0.18, 0.18, 0.18), 0.0, 0.85],
+			[Color(0.90, 0.90, 0.90), 0.0, 0.85],
+			[Color(0.90, 0.90, 0.90), 1.0, 0.15],
+		]
+		for si in range(specs.size()):
+			var sp = MeshInstance3D.new()
+			var sm = SphereMesh.new()
+			sm.radius = r
+			sm.height = r * 2.0
+			var mat = StandardMaterial3D.new()
+			mat.albedo_color = specs[si][0]
+			mat.metallic = specs[si][1]
+			mat.roughness = specs[si][2]
+			sm.material = mat
+			sp.mesh = sm
+			sp.position = target + Vector3(extent * 0.18 + si * r * 2.4, -extent * 0.44, extent * 0.18)
+			add_child(sp)
 
 	cam = Camera3D.new()
 	cam.fov = 34.0
@@ -490,6 +531,8 @@ def render_godot_pbr_screenshots(
     views: list[dict[str, Any]] | None = None,
     resolution: int = 768,
     articulation_godot_yup: dict[str, dict[str, Any]] | None = None,
+    neutral_calibrated: bool = False,
+    include_calibration_swatches: bool = False,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
     """Capture real in-engine Godot 4.7.2 Vulkan Forward+ PBR screenshots of a textured GLB."""
@@ -541,6 +584,8 @@ def render_godot_pbr_screenshots(
                     "out_dir": str(odir).replace("\\", "/"),
                     "resolution": int(resolution),
                     "articulation": articulation_godot_yup or {},
+                    "neutral_calibrated": bool(neutral_calibrated),
+                    "include_calibration_swatches": bool(include_calibration_swatches),
                 },
                 indent=2,
             ),

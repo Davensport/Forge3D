@@ -423,6 +423,7 @@ class BakeHighToLowMapsParams(BaseModel):
     prefer_gpu: bool = True
     retry_miss_threshold: float = Field(default=0.015, ge=0.0, le=0.5)
     component_id_prefix: str = ""
+    adaptive_cage: bool = False
 
 
 class RenderTextureProofViewsParams(BaseModel):
@@ -447,7 +448,7 @@ class RenderTextureProofViewsParams(BaseModel):
     orm_map_path: str = ""
     emission_map_path: str = ""
     overlay_map_path: str = ""
-    lighting_env: Literal["neutral_studio", "warm_outdoor", "dramatic_rim"] = "neutral_studio"
+    lighting_env: Literal["neutral_calibrated", "neutral_studio", "warm_outdoor", "dramatic_rim"] = "neutral_studio"
     per_object_maps: dict[str, dict[str, str]] | None = None
     closeup_regions: list[dict[str, Any]] | None = None
     articulation_overrides: dict[str, Any] | None = None
@@ -455,6 +456,7 @@ class RenderTextureProofViewsParams(BaseModel):
     fixed_bbox_max: list[float] | None = None
     file_prefix: str = ""
     transparent_bg: bool = False
+    include_calibration_swatches: bool = False
 
 
 class ExportExrToRawF32Params(BaseModel):
@@ -469,6 +471,9 @@ class RenderProjectionViewsParams(BaseModel):
     resolution: int = Field(default=1024, ge=128, le=2048)
     clip_plane: dict[str, Any] | None = None
     object_filter: list[str] | None = None
+    exclude_aabbs: list[dict[str, Any]] | None = None
+    keep_primary_island_only: bool = False
+    occluder_objects: list[str] | None = None
     padding_factor: float = Field(default=1.12, ge=1.0, le=2.0)
 
 

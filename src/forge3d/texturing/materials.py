@@ -105,7 +105,19 @@ def classify_material_zones(
     if not zone_config.zones or not island_mask.any():
         return zone_idx, zone_ids
 
-    lab = cv2.cvtColor(np.clip(albedo_f32, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2LAB)
+    # Edge-preserving bilateral pre-smoothing in RGB->Lab reduces scale/grain speckle
+    # strictly for classification (never blurs the exported base_color texture!).
+    alb_cls = np.clip(albedo_f32.astype(np.float32), 0.0, 1.0)
+    if zone_config.bilateral_smooth_sigma_space > 0.0:
+        alb_u8_cls = np.clip(np.round(alb_cls * 255.0), 0, 255).astype(np.uint8)
+        alb_u8_cls = cv2.bilateralFilter(
+            alb_u8_cls,
+            d=5,
+            sigmaColor=22.0,
+            sigmaSpace=float(max(1.5, zone_config.bilateral_smooth_sigma_space * 2.0)),
+        )
+        alb_cls = alb_u8_cls.astype(np.float32) / 255.0
+    lab = cv2.cvtColor(alb_cls, cv2.COLOR_RGB2LAB)
     best_score = np.full((h, w), np.inf, dtype=np.float32)
 
     # Higher priority subtracts score bias (wins ties and intentional localized overrides like eyes/armor)
@@ -122,14 +134,21 @@ def classify_material_zones(
             continue
 
         if z.color_prototypes_rgb:
-            # Minimum CIE Lab ΔE to any prototype swatch for this zone
+            # Minimum weighted CIE Lab distance (specular-invariant L* downweighting for bare metals)
             protos_rgb = np.asarray(z.color_prototypes_rgb, dtype=np.float32) / 255.0
             protos_lab = cv2.cvtColor(protos_rgb[None, :, :], cv2.COLOR_RGB2LAB)[0]
+            preset_obj = get_preset(z.preset_id)
+            is_metal_zone = (z.metallic_override if z.metallic_override is not None else preset_obj.metallic_base) >= 0.5
+            l_wt = float(zone_config.metal_luma_weight) if (zone_config.specular_invariant_metals and is_metal_zone) else 1.0
             ey, ex = np.nonzero(eligible)
             pix_lab = lab[ey, ex]
             min_de = np.full(len(ey), np.inf, dtype=np.float32)
             for pl in protos_lab:
-                d = np.linalg.norm(pix_lab - pl[None, :], axis=1)
+                diff = pix_lab - pl[None, :]
+                if l_wt != 1.0:
+                    d = np.sqrt((diff[:, 0] * l_wt) ** 2 + diff[:, 1] ** 2 + diff[:, 2] ** 2)
+                else:
+                    d = np.linalg.norm(diff, axis=1)
                 min_de = np.minimum(min_de, d)
             within = min_de <= float(z.color_tolerance_de)
             if not within.any():
@@ -152,16 +171,42 @@ def classify_material_zones(
     if zone_config.bilateral_smooth_sigma_space > 0.0 and len(zone_config.zones) > 0:
         valid = island_mask & (zone_idx >= 0)
         if valid.any():
-            # Keep original label map intact for small regions (eyes/buckles < 60px) while smoothing noise
             z_u8 = np.where(valid, zone_idx + 1, 0).astype(np.uint8)
             med = cv2.medianBlur(z_u8, 3)
-            # Do not erode high-priority small zones (e.g. eyes, gold rivets)
+            # Do not erode ultra-high-priority small zones (e.g. eyes, tiny rivets)
             protect = np.zeros_like(island_mask)
             for zi, z in enumerate(zone_config.zones):
-                if z.priority >= 35:
+                if z.priority >= 80:
                     protect |= (zone_idx == zi)
             replace = valid & (~protect) & (med > 0)
             zone_idx[replace] = med[replace].astype(np.int32) - 1
+
+    # Connected-component speckle cleanup eliminates stray isolated metallic/wrong-material islands
+    min_px = int(getattr(zone_config, "min_region_px", 0) or 0)
+    if min_px > 0 and len(zone_config.zones) > 0:
+        for zi, z in enumerate(zone_config.zones):
+            if z.priority >= 80:
+                continue  # preserve intentional small features like eyes
+            zm = (zone_idx == zi) & island_mask
+            if not zm.any():
+                continue
+            n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(zm.astype(np.uint8), connectivity=8)
+            if n_cc <= 1:
+                continue
+            small_ids = [ci for ci in range(1, n_cc) if int(stats[ci, cv2.CC_STAT_AREA]) < min_px]
+            if not small_ids:
+                continue
+            small_mask = np.isin(labels, small_ids)
+            # Replace each stray island with nearest dominant surrounding zone via median pass
+            z_work = np.where(island_mask & (~small_mask) & (zone_idx >= 0), zone_idx + 1, 0).astype(np.uint8)
+            for _ in range(3):
+                dil = cv2.dilate(z_work, np.ones((3, 3), dtype=np.uint8), iterations=1)
+                fill_here = small_mask & (z_work == 0) & (dil > 0)
+                if not fill_here.any():
+                    break
+                z_work[fill_here] = dil[fill_here]
+            filled = small_mask & (z_work > 0)
+            zone_idx[filled] = z_work[filled].astype(np.int32) - 1
 
     return zone_idx, zone_ids
 
@@ -244,6 +289,15 @@ def synthesize_pbr_maps(
     micro_var = np.clip((local_l - luma) * 0.35, -0.05, 0.05)
     rough = np.clip(rough + micro_var, r_min, r_max)
     metal = np.clip(metal, 0.0, 1.0)
+    # UV-island-constrained soft boundary feathering prevents jagged metallic/roughness stair-steps
+    fsig = float(getattr(zone_config, "pbr_boundary_feather_sigma", 0.0) or 0.0)
+    if fsig > 0.0 and island_mask.any():
+        mf = island_mask.astype(np.float32)
+        denom = np.maximum(cv2.GaussianBlur(mf, (0, 0), sigmaX=fsig, sigmaY=fsig), 1e-4)
+        rough_s = cv2.GaussianBlur(rough * mf, (0, 0), sigmaX=fsig, sigmaY=fsig) / denom
+        metal_s = cv2.GaussianBlur(metal * mf, (0, 0), sigmaX=fsig, sigmaY=fsig) / denom
+        rough = np.where(island_mask, np.clip(rough_s, 0.03, 1.0), rough)
+        metal = np.where(island_mask, np.clip(metal_s, 0.0, 1.0), metal)
     ao_c = np.clip(ao_map.astype(np.float32), 0.0, 1.0)
 
     ao_u8 = np.clip(np.round(ao_c * 255.0), 0, 255).astype(np.uint8)

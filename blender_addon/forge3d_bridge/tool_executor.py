@@ -334,6 +334,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         prefer_gpu=bool(p.get("prefer_gpu", True)),
         retry_miss_threshold=float(p.get("retry_miss_threshold", 0.015)),
         component_id_prefix=str(p.get("component_id_prefix", "")),
+        adaptive_cage=bool(p.get("adaptive_cage", False)),
     ),
     "render_texture_proof_views": lambda p: texture_ops.render_texture_proof_views(
         p["glb_path"],
@@ -355,6 +356,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         fixed_bbox_max=p.get("fixed_bbox_max"),
         file_prefix=str(p.get("file_prefix", "")),
         transparent_bg=bool(p.get("transparent_bg", False)),
+        include_calibration_swatches=bool(p.get("include_calibration_swatches", False)),
     ),
     "export_exr_to_raw_f32": lambda p: texture_ops.export_exr_to_raw_f32(
         p["exr_path"],
@@ -367,6 +369,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         resolution=int(p.get("resolution", 1024)),
         clip_plane=p.get("clip_plane"),
         object_filter=p.get("object_filter"),
+        exclude_aabbs=p.get("exclude_aabbs"),
+        keep_primary_island_only=bool(p.get("keep_primary_island_only", False)),
+        occluder_objects=p.get("occluder_objects"),
         padding_factor=float(p.get("padding_factor", 1.12)),
     ),
     "export_textured_pbr_glb": lambda p: texture_ops.export_textured_pbr_glb(

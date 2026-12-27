@@ -390,3 +390,86 @@ def audit_missed_ray_pixels(
             else ("low" if n_inter <= 200 else "inspect")
         ),
     }
+
+
+def sanitize_baked_normal_and_ao(
+    normal_path: str | Path,
+    ao_path: str | Path,
+    island_mask_path: str | Path,
+    out_normal_path: str | Path,
+    out_ao_path: str | Path,
+    *,
+    normal_b_min: float = 0.45,
+    ao_spike_min: float = 0.08,
+) -> dict[str, Any]:
+    """Repair inverted cage-hit normal pixels (B < threshold) and isolated black AO spikes.
+
+    Preserves clean baked pixels untouched and writes sanitized copies to new paths.
+    """
+    import cv2
+
+    nrm_p = Path(normal_path)
+    ao_p = Path(ao_path)
+    isl_p = Path(island_mask_path)
+
+    with Image.open(isl_p) as iim:
+        isl = np.asarray(iim.convert("RGB"))[:, :, 0] > 127
+    with Image.open(nrm_p) as nim:
+        nrm_raw = np.asarray(nim)
+    with Image.open(ao_p) as aim:
+        ao_raw = np.asarray(aim)
+
+    n_is_16 = nrm_raw.dtype == np.uint16
+    n_scale = 65535.0 if n_is_16 else 255.0
+    nrm_f = nrm_raw.astype(np.float32) / n_scale
+    if nrm_f.ndim == 2:
+        nrm_f = np.stack([nrm_f, nrm_f, nrm_f], axis=2)
+    nrm_f = nrm_f[:, :, :3].copy()
+
+    bad_nrm = isl & (nrm_f[:, :, 2] < float(normal_b_min))
+    bad_nrm_cnt = int(np.sum(bad_nrm))
+    if bad_nrm_cnt > 0:
+        # Smoothly blend corrupted back-face/inverted rays toward neutral tangent-space normal
+        good_mask = (isl & (~bad_nrm)).astype(np.uint8)
+        nrm_u8 = np.clip(np.round(nrm_f * 255.0), 0, 255).astype(np.uint8)
+        if good_mask.any():
+            nrm_inp = cv2.inpaint(nrm_u8, bad_nrm.astype(np.uint8) * 255, 5.0, cv2.INPAINT_TELEA).astype(np.float32) / 255.0
+            # Pull strongly inverted pixels partway toward neutral (0.5, 0.5, 1.0)
+            bad_b = nrm_inp[:, :, 2] < float(normal_b_min)
+            nrm_inp[bad_b] = (0.5, 0.5, 1.0)
+            nrm_f[bad_nrm] = nrm_inp[bad_nrm]
+        else:
+            nrm_f[bad_nrm] = (0.5, 0.5, 1.0)
+
+    a_is_16 = ao_raw.dtype == np.uint16
+    a_scale = 65535.0 if a_is_16 else 255.0
+    ao_f = ao_raw.astype(np.float32) / a_scale
+    if ao_f.ndim == 3:
+        ao_f = ao_f[:, :, 0]
+    ao_f = ao_f.copy()
+
+    # Flag AO near zero ONLY where local neighborhood median is meaningfully brighter (cage self-hit!)
+    ao_med = cv2.medianBlur(np.clip(np.round(ao_f * 255.0), 0, 255).astype(np.uint8), 7).astype(np.float32) / 255.0
+    bad_ao = isl & (ao_f < float(ao_spike_min)) & (ao_med > 0.25)
+    bad_ao_cnt = int(np.sum(bad_ao))
+    if bad_ao_cnt > 0:
+        ao_f[bad_ao] = np.maximum(ao_f[bad_ao], ao_med[bad_ao] * 0.85)
+
+    out_np = Path(out_normal_path)
+    out_ap = Path(out_ao_path)
+    out_np.parent.mkdir(parents=True, exist_ok=True)
+    out_ap.parent.mkdir(parents=True, exist_ok=True)
+
+    nrm_out = np.clip(np.round(nrm_f * n_scale), 0, n_scale).astype(np.uint16 if n_is_16 else np.uint8)
+    ao_out = np.clip(np.round(ao_f * a_scale), 0, a_scale).astype(np.uint16 if a_is_16 else np.uint8)
+    Image.fromarray(nrm_out).save(str(out_np))
+    Image.fromarray(ao_out).save(str(out_ap))
+
+    return {
+        "out_normal_path": str(out_np),
+        "out_ao_path": str(out_ap),
+        "repaired_normal_pixels": bad_nrm_cnt,
+        "repaired_ao_pixels": bad_ao_cnt,
+        "repaired_normal_pct": round(100.0 * bad_nrm_cnt / max(1, int(np.sum(isl))), 4),
+        "repaired_ao_pct": round(100.0 * bad_ao_cnt / max(1, int(np.sum(isl))), 4),
+    }

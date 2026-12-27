@@ -328,6 +328,8 @@ class PlaneDomain(BaseModel):
     normal: list[float] = Field(min_length=3, max_length=3)
     keep_side: Literal["positive", "negative"] = "positive"
     collar_width: float = Field(default=0.04, ge=0.0, le=0.5)
+    exclude_aabbs: list[dict[str, Any]] = Field(default_factory=list)
+    keep_primary_island_only: bool = False
 
 
 class BoxDomain(BaseModel):
@@ -337,6 +339,8 @@ class BoxDomain(BaseModel):
     bounds_min: list[float] = Field(min_length=3, max_length=3)
     bounds_max: list[float] = Field(min_length=3, max_length=3)
     collar_width: float = Field(default=0.02, ge=0.0, le=0.5)
+    exclude_aabbs: list[dict[str, Any]] = Field(default_factory=list)
+    keep_primary_island_only: bool = False
 
 
 class ReferenceViewSpec(BaseModel):
@@ -405,6 +409,10 @@ class MaterialZoneConfig(BaseModel):
     zones: list[MaterialZoneSpec] = Field(default_factory=list)
     auto_cluster_unassigned: bool = False
     bilateral_smooth_sigma_space: float = Field(default=2.0, ge=0.0, le=12.0)
+    min_region_px: int = Field(default=48, ge=0, le=2000)
+    specular_invariant_metals: bool = True
+    metal_luma_weight: float = Field(default=0.45, ge=0.1, le=1.0)
+    pbr_boundary_feather_sigma: float = Field(default=1.2, ge=0.0, le=4.0)
 
 
 class ProjectionConfig(BaseModel):
@@ -428,6 +436,15 @@ class ProjectionConfig(BaseModel):
     inpaint_radius_px: int = Field(default=7, ge=1, le=25)
     disagreement_de_threshold: float = Field(default=22.0, ge=5.0, le=80.0)
     apply_ao_crevice_lift: bool = True
+    # Phase 5A.2.1 universal upgrades
+    projection_mode: Literal["weighted_average", "dominant_view"] = "dominant_view"
+    dominant_sharpness: float = Field(default=12.0, ge=1.0, le=40.0)
+    dominant_secondary_ratio: float = Field(default=0.72, ge=0.1, le=1.0)
+    max_secondary_de: float = Field(default=16.0, ge=2.0, le=80.0)
+    occluder_dilate_px: int = Field(default=12, ge=0, le=64)
+    use_edge_aware_registration: bool = True
+    use_analytical_uv_raster: bool = True
+    occluder_objects: list[str] = Field(default_factory=list)
 
 
 class TexturingCoverageMetrics(BaseModel):
@@ -443,6 +460,7 @@ class TexturingCoverageMetrics(BaseModel):
     inferred_zone_propagation_pct: float = 0.0
     procedural_fill_pct: float = 0.0
     unresolved_pct: float = 0.0
+    excluded_behind_attachment_pct: float = 0.0
     mean_confidence: float = 0.0
     high_disagreement_pct: float = 0.0
     symmetry_blocked_asymmetric_voxels: int = 0

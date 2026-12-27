@@ -834,7 +834,8 @@ def _make_emit_world_normal_mat(name: str) -> bpy.types.Material:
     return mat
 
 
-def _make_smooth_cage(low_obj: bpy.types.Object, extrusion: float) -> bpy.types.Object:
+def _make_smooth_cage(low_obj: bpy.types.Object, extrusion: float, *, adaptive_cage: bool = False) -> bpy.types.Object:
+    """Create a smooth normal-extruded bake cage; adaptive_cage prevents crease self-intersection."""
     cage = low_obj.copy()
     cage.data = low_obj.data.copy()
     cage.name = f"_ForgeCage_{low_obj.name}"
@@ -843,9 +844,38 @@ def _make_smooth_cage(low_obj: bpy.types.Object, extrusion: float) -> bpy.types.
     try:
         bm.from_mesh(cage.data)
         bm.normal_update()
-        # Smooth vertex-normal extrusion prevents ray splits at hard corners
-        for v in bm.verts:
-            v.co += v.normal * float(extrusion)
+        bm.verts.ensure_lookup_table()
+        base_ext = float(extrusion)
+        if not adaptive_cage:
+            for v in bm.verts:
+                v.co += v.normal * base_ext
+        else:
+            bvh = BVHTree.FromBMesh(bm)
+            probe_max = max(base_ext * 2.5, 1e-3)
+            eps = max(1e-5, base_ext * 0.04)
+            per_v_ext: list[float] = [base_ext] * len(bm.verts)
+            for idx, v in enumerate(bm.verts):
+                n = v.normal
+                if n.length < 1e-6:
+                    per_v_ext[idx] = 0.0
+                    continue
+                n = n.normalized()
+                # Local edge-length ceiling prevents folding tiny triangles in eyes/lips/spikes
+                min_edge = min((e.calc_length() for e in v.link_edges), default=probe_max)
+                cap = min(base_ext, max(1e-4, min_edge * 0.42))
+                # Probe outward along +n to detect opposing wall in narrow creases (eyelids, nostrils, curls)
+                _loc_p, _nrm_p, _fi_p, dist_p = bvh.ray_cast(v.co + n * eps, n, probe_max)
+                if dist_p is not None:
+                    cap = min(cap, max(8e-5, float(dist_p + eps) * 0.35))
+                per_v_ext[idx] = cap
+            # One-pass neighbor-softening avoids abrupt cage height jumps across seam creases
+            smoothed: list[float] = list(per_v_ext)
+            for idx, v in enumerate(bm.verts):
+                nb = [per_v_ext[e.other_vert(v).index] for e in v.link_edges]
+                if nb:
+                    smoothed[idx] = min(per_v_ext[idx], 0.65 * per_v_ext[idx] + 0.35 * (sum(nb) / len(nb)))
+            for idx, v in enumerate(bm.verts):
+                v.co += v.normal * smoothed[idx]
         bm.to_mesh(cage.data)
         cage.data.update()
     finally:
@@ -989,6 +1019,7 @@ def bake_high_to_low_maps(
     prefer_gpu: bool = True,
     retry_miss_threshold: float = 0.015,
     component_id_prefix: str = "",
+    adaptive_cage: bool = False,
 ) -> dict[str, Any]:
     """Bake Normal, AO, Curvature, Cavity, Component ID, Position EXR & Normal EXR with isolated pairs."""
     t0 = time.perf_counter()
@@ -1106,7 +1137,7 @@ def bake_high_to_low_maps(
         for attempt in range(2):
             cur_ext = cage_ext if attempt == 0 else cage_ext * 1.65
             cur_ray = max_ray if attempt == 0 else max_ray * 1.75
-            cage_obj = _make_smooth_cage(lo, cur_ext)
+            cage_obj = _make_smooth_cage(lo, cur_ext, adaptive_cage=adaptive_cage)
             try:
                 cage_obj.hide_render = True
                 _set_active_bake_node(work_mat, cov_img)
@@ -1142,7 +1173,7 @@ def bake_high_to_low_maps(
             scene.cycles.device = "CPU"
             device_used = "CPU"
             fallback_triggered = True
-            cage_fb = _make_smooth_cage(lo, best_cage_ext)
+            cage_fb = _make_smooth_cage(lo, best_cage_ext, adaptive_cage=adaptive_cage)
             try:
                 cage_fb.hide_render = True
                 _set_active_bake_node(work_mat, cov_img)
@@ -1173,7 +1204,7 @@ def bake_high_to_low_maps(
         _save_image_raw(scene, lo_isl_img, isl_path, file_format="PNG", color_depth="8", color_mode="RGBA")
 
         # Bake final maps using best smooth cage
-        cage_final = _make_smooth_cage(lo, best_cage_ext)
+        cage_final = _make_smooth_cage(lo, best_cage_ext, adaptive_cage=adaptive_cage)
         maps_out: dict[str, str] = {
             "coverage_mask": str(cov_path),
             "uv_island_mask": str(isl_path),
@@ -1463,13 +1494,20 @@ def _setup_studio_lights(
     dist: float,
     lighting_env: str = "neutral_studio",
 ) -> list[bpy.types.Object]:
-    """Configure lighting environment for proof renders (neutral_studio, warm_outdoor, dramatic_rim)."""
+    """Configure lighting environment (neutral_calibrated, neutral_studio, warm_outdoor, dramatic_rim)."""
     _ = target, dist
     if lighting_env == "neutral_studio":
         return inspection_render._setup_studio_lighting(scene, scene.collection)
 
     created: list[bpy.types.Object] = []
-    if lighting_env == "warm_outdoor":
+    if lighting_env == "neutral_calibrated":
+        # Calibrated neutral inspection studio matched to Godot 4.7.2 ACES neutral rig
+        rig = (
+            (2.25, (44.0, 0.0, 32.0), (1.0, 0.99, 0.98)),   # Key
+            (0.82, (48.0, 0.0, -45.0), (0.98, 0.99, 1.0)),  # Soft fill
+            (0.65, (66.0, 0.0, 152.0), (0.99, 0.99, 1.0)),  # Rim separation
+        )
+    elif lighting_env == "warm_outdoor":
         # Golden key sun + cool sky hemisphere fill + warm ground bounce
         rig = (
             (2.15, (42.0, 0.0, 38.0), (1.0, 0.87, 0.68)),   # Warm afternoon sun key
@@ -1493,12 +1531,42 @@ def _setup_studio_lights(
         ldata = bpy.data.lights.new(name=f"_FP_Light_{lighting_env}_{idx}", type="SUN")
         ldata.energy = float(energy)
         ldata.color = col
-        ldata.angle = math.radians(10.0 if idx == 0 else 28.0)
+        ldata.angle = math.radians(14.0 if idx == 0 else 32.0)
         lobj = bpy.data.objects.new(name=f"_FP_Light_{lighting_env}_{idx}", object_data=ldata)
         lobj.rotation_euler = tuple(math.radians(a) for a in rot_deg)
         scene.collection.objects.link(lobj)
         created.append(lobj)
     return created
+
+
+def _spawn_calibration_swatches(scene: bpy.types.Scene, center: Vector, extent: float) -> list[bpy.types.Object]:
+    """Spawn 4 neutral calibration spheres (4% black, 18% gray, 90% white, chrome) along bottom-right edge."""
+    r = extent * 0.042
+    specs = (
+        ("_CalBlack", (0.04, 0.04, 0.04, 1.0), 0.0, 0.85),
+        ("_CalGray18", (0.18, 0.18, 0.18, 1.0), 0.0, 0.85),
+        ("_CalWhite90", (0.90, 0.90, 0.90, 1.0), 0.0, 0.85),
+        ("_CalChrome", (0.90, 0.90, 0.90, 1.0), 1.0, 0.15),
+    )
+    objs: list[bpy.types.Object] = []
+    base_x = center.x + extent * 0.18
+    base_y = center.y - extent * 0.18
+    base_z = center.z - extent * 0.44
+    for i, (nm, col, met, rgh) in enumerate(specs):
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=r, location=(base_x + i * r * 2.4, base_y, base_z))
+        o = bpy.context.active_object
+        o.name = nm
+        geometry_ops.set_smooth_shading(o)
+        mat = bpy.data.materials.new(f"_Mat{nm}")
+        nt = _ensure_node_tree(mat)
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        bsdf.inputs["Base Color"].default_value = col
+        bsdf.inputs["Metallic"].default_value = met
+        bsdf.inputs["Roughness"].default_value = rgh
+        o.data.materials.clear()
+        o.data.materials.append(mat)
+        objs.append(o)
+    return objs
 
 
 def _get_or_create_gltf_output_group() -> bpy.types.NodeTree:
@@ -1686,6 +1754,92 @@ def _filter_mesh_by_clip_plane(
         bm.free()
 
 
+def _filter_mesh_by_exclude_aabbs(
+    obj: bpy.types.Object,
+    exclude_aabbs: list[dict[str, Any]],
+) -> None:
+    """Delete faces whose world centroid lies inside any excluded AABB (e.g. cut_spec.protected_aabbs)."""
+    if not exclude_aabbs:
+        return
+    mw = obj.matrix_world
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        to_del = []
+        for f in bm.faces:
+            wc = mw @ f.calc_center_median()
+            for box in exclude_aabbs:
+                bmin = box.get("min") or box.get("bounds_min")
+                bmax = box.get("max") or box.get("bounds_max")
+                if bmin and bmax and (
+                    bmin[0] <= wc.x <= bmax[0]
+                    and bmin[1] <= wc.y <= bmax[1]
+                    and bmin[2] <= wc.z <= bmax[2]
+                ):
+                    to_del.append(f)
+                    break
+        if to_del:
+            bmesh.ops.delete(bm, geom=to_del, context="FACES")
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    finally:
+        bm.free()
+
+
+def _keep_largest_island_bm(obj: bpy.types.Object) -> None:
+    """Keep only the largest 3D-connected face island (drops stray clipped shoulder/armor chips).
+
+    Welds connectivity via a spatial vertex-position hash so UV seams introduced by xatlas
+    (which split bmesh edges/vertices) never fragment a single watertight head into separate islands.
+    """
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        if not bm.faces:
+            return
+        # Map quantized 3D position -> list of face indices sharing that spatial vertex
+        pos_to_faces: dict[tuple[int, int, int], list[int]] = {}
+        face_keys: list[list[tuple[int, int, int]]] = []
+        for f in bm.faces:
+            keys: list[tuple[int, int, int]] = []
+            for v in f.verts:
+                k = (round(v.co.x * 10000.0), round(v.co.y * 10000.0), round(v.co.z * 10000.0))
+                keys.append(k)
+                pos_to_faces.setdefault(k, []).append(f.index)
+            face_keys.append(keys)
+
+        visited: set[int] = set()
+        islands: list[list[int]] = []
+        for f in bm.faces:
+            fi = f.index
+            if fi in visited:
+                continue
+            stack = [fi]
+            visited.add(fi)
+            comp: list[int] = []
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for k in face_keys[cur]:
+                    for nf in pos_to_faces[k]:
+                        if nf not in visited:
+                            visited.add(nf)
+                            stack.append(nf)
+            islands.append(comp)
+        if len(islands) <= 1:
+            return
+        islands.sort(key=len, reverse=True)
+        keep_set = set(islands[0])
+        to_del = [f for f in bm.faces if f.index not in keep_set]
+        bmesh.ops.delete(bm, geom=to_del, context="FACES")
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    finally:
+        bm.free()
+
+
 def render_projection_views(
     glb_path: str,
     output_dir: str,
@@ -1694,6 +1848,9 @@ def render_projection_views(
     resolution: int = 1024,
     clip_plane: dict[str, Any] | None = None,
     object_filter: list[str] | None = None,
+    exclude_aabbs: list[dict[str, Any]] | None = None,
+    keep_primary_island_only: bool = False,
+    occluder_objects: list[str] | None = None,
     padding_factor: float = 1.12,
 ) -> dict[str, Any]:
     """Render exact float32 orthographic View-Z depth (.f32), binary silhouettes, and cameras.json."""
@@ -1737,6 +1894,30 @@ def render_projection_views(
         active_meshes = kept
         if not active_meshes:
             raise ValueError(f"clip_plane {clip_plane} kept zero polygons.")
+
+    if exclude_aabbs:
+        kept_ex: list[bpy.types.Object] = []
+        for obj in active_meshes:
+            _filter_mesh_by_exclude_aabbs(obj, exclude_aabbs)
+            if len(obj.data.polygons) > 0:
+                kept_ex.append(obj)
+            else:
+                obj.hide_render = True
+        active_meshes = kept_ex
+        if not active_meshes:
+            raise ValueError("exclude_aabbs kept zero polygons.")
+
+    if keep_primary_island_only:
+        for obj in active_meshes:
+            _keep_largest_island_bm(obj)
+
+    # Optional removable attachment occluder meshes (rendered from exact same camera framing!)
+    occ_meshes: list[bpy.types.Object] = []
+    if occluder_objects:
+        occ_lower = [s.lower() for s in occluder_objects]
+        for obj in all_meshes:
+            if any(ol in obj.name.lower() for ol in occ_lower):
+                occ_meshes.append(obj)
 
     # Compute tight world-space bounds of active geometry vertices
     mn = Vector((float("inf"), float("inf"), float("inf")))
@@ -1867,6 +2048,51 @@ def render_projection_views(
 
         depth_f32_paths[vname] = str(f32_path)
         sil_png_paths[vname] = str(sil_path)
+        occ_mask_path_str = ""
+        if occ_meshes:
+            # Render exact orthographic silhouette of mounted removable attachment(s) from same camera!
+            prev_hide = {o: o.hide_render for o in all_meshes}
+            for o in all_meshes:
+                o.hide_render = True
+            for o in occ_meshes:
+                o.hide_render = False
+                o.data.materials.clear()
+                o.data.materials.append(depth_mat)
+            occ_exr_tmp = out_dir / f"_tmp_occ_{vname}.exr"
+            scene.render.image_settings.file_format = "OPEN_EXR"
+            scene.render.image_settings.color_depth = "32"
+            scene.render.image_settings.color_mode = "RGBA"
+            scene.render.filepath = str(occ_exr_tmp)
+            bpy.ops.render.render(write_still=True)
+            occ_png = out_dir / f"occluder_mask_{vname}.png"
+            o_img = bpy.data.images.load(str(occ_exr_tmp), check_existing=False)
+            try:
+                ow, oh = int(o_img.size[0]), int(o_img.size[1])
+                obuf = array.array("f", [0.0]) * (ow * oh * 4)
+                o_img.pixels.foreach_get(obuf)
+                osil = bpy.data.images.new(f"_OccSil_{vname}", width=ow, height=oh, alpha=False)
+                try:
+                    osb = array.array("f", [0.0]) * (ow * oh * 4)
+                    for i in range(0, ow * oh * 4, 4):
+                        m = 1.0 if obuf[i + 3] > 0.5 else 0.0
+                        osb[i] = m; osb[i + 1] = m; osb[i + 2] = m; osb[i + 3] = 1.0
+                    osil.pixels.foreach_set(osb)
+                    scene.render.image_settings.file_format = "PNG"
+                    scene.render.image_settings.color_depth = "8"
+                    scene.render.image_settings.color_mode = "RGB"
+                    osil.save_render(filepath=str(occ_png), scene=scene)
+                finally:
+                    bpy.data.images.remove(osil)
+            finally:
+                bpy.data.images.remove(o_img)
+                try:
+                    occ_exr_tmp.unlink()
+                except OSError:
+                    pass
+            occ_mask_path_str = str(occ_png)
+            for o, h_state in prev_hide.items():
+                o.hide_render = h_state
+
         cameras_meta[vname] = {
             "view_name": vname,
             "resolution": int(resolution),
@@ -1877,6 +2103,7 @@ def render_projection_views(
             "matrix_world_inv": [[round(float(v), 8) for v in row] for row in mwi],
             "depth_f32_path": str(f32_path),
             "silhouette_png_path": str(sil_path),
+            "occluder_mask_png_path": occ_mask_path_str,
             "origin": "bottom_left",
         }
 
@@ -2023,6 +2250,7 @@ def render_texture_proof_views(
     file_prefix: str = "",
     transparent_bg: bool = False,
     bg_color: tuple[float, float, float] = (0.11, 0.12, 0.14),
+    include_calibration_swatches: bool = False,
 ) -> dict[str, Any]:
     """Render high-contrast frozen-camera studio proof views & macro close-ups."""
     t0 = time.perf_counter()
@@ -2104,6 +2332,9 @@ def render_texture_proof_views(
             o.data.materials.clear()
             o.data.materials.append(mat)
     elif mode == "pbr_shaded":
+        # Match glTF/Godot PBR shader behavior: do NOT heavily multiply AO over Base Color!
+        # (Use 0.0 in neutral_calibrated mode so dark scales, leather & hair never get crushed.)
+        use_ao_mult = (lighting_env != "neutral_calibrated")
         for idx, o in enumerate(meshes):
             md = _lookup_obj_maps(o.name)
             mat = _make_full_pbr_material(
@@ -2112,7 +2343,7 @@ def render_texture_proof_views(
                 normal_path=md.get("normal_tangent", normal_map_path),
                 orm_path=md.get("orm", orm_map_path),
                 emission_path=md.get("emission", emission_map_path),
-                preview_multiply_ao=True,
+                preview_multiply_ao=use_ao_mult,
             )
             o.data.materials.clear()
             o.data.materials.append(mat)
@@ -2145,7 +2376,11 @@ def render_texture_proof_views(
         wnt = world.node_tree
     bg = next((n for n in wnt.nodes if n.type == "BACKGROUND"), None)
     if bg is not None:
-        if lighting_env == "warm_outdoor" and mode == "pbr_shaded":
+        if lighting_env == "neutral_calibrated":
+            # Linear equivalent of #3A3E46 matching Godot neutral calibrated backdrop
+            bg.inputs["Color"].default_value = (0.042, 0.048, 0.061, 1.0)
+            bg.inputs["Strength"].default_value = 0.72
+        elif lighting_env == "warm_outdoor" and mode == "pbr_shaded":
             bg.inputs["Color"].default_value = (0.36, 0.44, 0.56, 1.0)
             bg.inputs["Strength"].default_value = 0.42
         elif lighting_env == "dramatic_rim" and mode == "pbr_shaded":
@@ -2165,6 +2400,8 @@ def render_texture_proof_views(
     dist = extent * 2.2
 
     _setup_studio_lights(scene, center, dist, lighting_env=lighting_env)
+    if include_calibration_swatches:
+        _spawn_calibration_swatches(scene, center, extent)
 
     cam_data = bpy.data.cameras.new("_FP_Cam")
     cam_data.type = "ORTHO"

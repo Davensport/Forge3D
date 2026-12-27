@@ -103,5 +103,40 @@ def test_blender_5a2_depth_f32_packed_orm_and_godot_import(tmp_path: Path) -> No
             assert gv.imported_materials_with_metallic >= 1
             assert gv.imported_materials_with_ao >= 1
             assert len(gv.godot_errors) == 0
+
+        # 5. Phase 5A.2.1: adaptive_cage=True bake + calibrated neutral proof w/ swatches
+        b_adapt = bridge.execute_tool(
+            "bake_high_to_low_maps",
+            {
+                "high_glb_path": str(cube_glb),
+                "low_uv_glb_path": str(uv_glb),
+                "output_dir": str(tmp_path / "bake_adapt"),
+                "resolution": 256,
+                "padding_px": 4,
+                "cage_extrusion_ratio": 0.004,
+                "max_ray_distance_ratio": 0.02,
+                "ao_samples": 4,
+                "adaptive_cage": True,
+            },
+            timeout=120.0,
+        )
+        assert b_adapt["components"][0]["coverage_pct"] > 95.0
+        pr_cal = bridge.execute_tool(
+            "render_texture_proof_views",
+            {
+                "glb_path": str(uv_glb),
+                "output_dir": str(tmp_path / "renders_cal"),
+                "mode": "pbr_shaded",
+                "lighting_env": "neutral_calibrated",
+                "views": ["front"],
+                "resolution": 256,
+                "base_color_map_path": str(bc_p),
+                "normal_map_path": str(nm_p),
+                "orm_map_path": str(orm_p),
+                "include_calibration_swatches": True,
+            },
+            timeout=120.0,
+        )
+        assert Path(pr_cal["renders"]["front"]).exists()
     finally:
         bridge.disconnect(graceful=True)

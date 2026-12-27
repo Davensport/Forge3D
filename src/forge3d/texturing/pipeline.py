@@ -223,6 +223,7 @@ class Phase5A2Pipeline:
         bbox_diag: float,
         resolution: int | None = None,
         padding_px: int | None = None,
+        return_stage_albedos: bool = False,
         shared_f32_cache_dir: str | Path | None = None,
     ) -> "ComponentTexturingResult":
         import time
@@ -255,11 +256,30 @@ class Phase5A2Pipeline:
         res = int(resolution or w)
         pad_px = int(padding_px if padding_px is not None else (projection_config.gutter_dilation_px or recommended_padding_px(res)))
 
-        # Convert cached 5A.1 EXR position & normal buffers via Blender (zero pip EXR dep!)
-        pos_f32 = _ensure_raw_f32_from_exr(self.bridge, baked_maps["position_ws_exr"], cache_dir / "position_ws.f32")
-        nrm_f32 = _ensure_raw_f32_from_exr(self.bridge, baked_maps["normal_ws_exr"], cache_dir / "normal_ws.f32")
-        pos_ws = load_raw_f32_buffer(pos_f32, w, h, flip_y=True)[:, :, :3]
-        nrm_ws = load_raw_f32_buffer(nrm_f32, w, h, flip_y=True)[:, :, :3]
+        # Prefer analytical pure-NumPy UV rasterization (0.0000 mm position error, zero cage self-hits!)
+        # Fall back to Blender-exported EXR buffers if disabled.
+        if getattr(projection_config, "use_analytical_uv_raster", False):
+            from forge3d.texturing.uv_raster import rasterize_uv_position_normal
+
+            pos_ws, nrm_ws, anal_mask = rasterize_uv_position_normal(
+                uv_proxy_glb_path, res, object_name=component_name, use_smooth_normals=True
+            )
+            # Combine with baked island mask where available to match exact Cycles padding domain
+            island_mask = anal_mask | island_mask
+            # Fill any 1px rasterized border pixel missing analytical sample from baked EXR if needed
+            missing_pos = island_mask & (~anal_mask)
+            if missing_pos.any() and "position_ws_exr" in baked_maps:
+                pos_f32 = _ensure_raw_f32_from_exr(self.bridge, baked_maps["position_ws_exr"], cache_dir / "position_ws.f32")
+                nrm_f32 = _ensure_raw_f32_from_exr(self.bridge, baked_maps["normal_ws_exr"], cache_dir / "normal_ws.f32")
+                p_exr = load_raw_f32_buffer(pos_f32, w, h, flip_y=True)[:, :, :3]
+                n_exr = load_raw_f32_buffer(nrm_f32, w, h, flip_y=True)[:, :, :3]
+                pos_ws[missing_pos] = p_exr[missing_pos]
+                nrm_ws[missing_pos] = n_exr[missing_pos]
+        else:
+            pos_f32 = _ensure_raw_f32_from_exr(self.bridge, baked_maps["position_ws_exr"], cache_dir / "position_ws.f32")
+            nrm_f32 = _ensure_raw_f32_from_exr(self.bridge, baked_maps["normal_ws_exr"], cache_dir / "normal_ws.f32")
+            pos_ws = load_raw_f32_buffer(pos_f32, w, h, flip_y=True)[:, :, :3]
+            nrm_ws = load_raw_f32_buffer(nrm_f32, w, h, flip_y=True)[:, :, :3]
 
         cov_mask = None
         if "coverage_mask" in baked_maps and Path(baked_maps["coverage_mask"]).exists():
@@ -372,6 +392,7 @@ class Phase5A2Pipeline:
         zone_cfg_path = out_dir / "zone_config.json"
         atomic_write_text(zone_cfg_path, json.dumps(zone_config.model_dump(mode="json"), indent=2), keep_backup=False)
 
+        excl_meta = proj["registration"].pop("_meta_excluded_behind_attachment_px", {"count": 0})
         cov_metrics = compute_texturing_coverage_metrics(
             island_mask,
             cov_mask,
@@ -381,6 +402,24 @@ class Phase5A2Pipeline:
             blocked_asym_voxels=blocked_asym,
             per_view_registration=proj["registration"],
         )
+        cov_metrics.excluded_behind_attachment_pct = round(
+            100.0 * float(excl_meta.get("count", 0)) / max(1, int(np.sum(island_mask))), 2
+        )
+        if return_stage_albedos:
+            stage_dir = out_dir / "_stages"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            maps_out["stage_raw_multiview"] = _save_png(
+                dilate_into_gutter(np.clip(np.round(albedo_raw * 255.0), 0, 255).astype(np.uint8), obs_mask, pad_px),
+                stage_dir / "raw_multiview.png",
+            )
+            maps_out["stage_delighted"] = _save_png(
+                dilate_into_gutter(np.clip(np.round(albedo_delit * 255.0), 0, 255).astype(np.uint8), obs_mask, pad_px),
+                stage_dir / "delighted.png",
+            )
+            maps_out["stage_unseen_filled"] = _save_png(
+                dilate_into_gutter(np.clip(np.round(albedo_full * 255.0), 0, 255).astype(np.uint8), island_mask, pad_px),
+                stage_dir / "unseen_filled.png",
+            )
         return ComponentTexturingResult(
             component_name=component_name,
             output_dir=str(out_dir),
@@ -400,6 +439,7 @@ class Phase5A2Pipeline:
         projection_config: "ProjectionConfig",
         *,
         object_filter: list[str] | None = None,
+        occluder_objects: list[str] | None = None,
     ) -> tuple[dict[str, dict], float]:
         """Render orthographic View-Z depth (.f32) & silhouette views for global + dedicated domains."""
         pdir = Path(proj_cache_dir).resolve()
@@ -430,6 +470,8 @@ class Phase5A2Pipeline:
 
             dom_spec = vlist[0].component_domain
             clip_plane = None
+            exclude_aabbs = None
+            keep_primary = False
             if dom_spec is not None and dom_spec.kind == "plane":
                 clip_plane = {
                     "origin": dom_spec.origin,
@@ -437,6 +479,9 @@ class Phase5A2Pipeline:
                     "keep_side": dom_spec.keep_side,
                     "margin": dom_spec.collar_width,
                 }
+                exclude_aabbs = dom_spec.exclude_aabbs or None
+                keep_primary = bool(dom_spec.keep_primary_island_only)
+            eff_occ = occluder_objects if (occluder_objects and dom_id == "global") else (projection_config.occluder_objects if (projection_config.occluder_objects and dom_id == "global") else None)
             self.bridge.execute_tool(
                 "render_projection_views",
                 {
@@ -446,6 +491,9 @@ class Phase5A2Pipeline:
                     "resolution": int(projection_config.render_resolution),
                     "clip_plane": clip_plane,
                     "object_filter": object_filter,
+                    "exclude_aabbs": exclude_aabbs,
+                    "keep_primary_island_only": keep_primary,
+                    "occluder_objects": eff_occ,
                 },
                 timeout=300.0,
             )

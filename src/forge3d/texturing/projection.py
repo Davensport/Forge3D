@@ -40,6 +40,7 @@ class RegistrationResult:
     iou_after: float
     ref_size: tuple[int, int]
     sil_size: tuple[int, int]
+    edge_ncc: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +51,7 @@ class RegistrationResult:
             "offset_y": round(self.offset_y, 2),
             "iou_before": round(self.iou_before, 4),
             "iou_after": round(self.iou_after, 4),
+            "edge_ncc": round(self.edge_ncc, 4),
             "ref_size": list(self.ref_size),
             "sil_size": list(self.sil_size),
         }
@@ -136,12 +138,22 @@ def register_reference_to_render_silhouette(
     manual_offset_xy: tuple[float, float] = (0.0, 0.0),
     manual_scale_xy: tuple[float, float] = (1.0, 1.0),
     max_scale_ratio: float = 1.24,
+    ref_rgb_u8: np.ndarray | None = None,
+    depth_f32: np.ndarray | None = None,
+    use_edge_aware: bool = False,
+    clip_side: str | None = None,
 ) -> RegistrationResult:
-    """Register a reference foreground mask onto an orthographic rendered silhouette mask via IoU.
+    """Register a reference onto an orthographic render via silhouette IoU + optional interior edge NCC.
 
     Maps render pixel coordinates (sx, sy) -> reference pixel coordinates (rx, ry):
         rx = ref_cx + (sx - sil_cx) / scale_x - offset_x
         ry = ref_cy + (sy - sil_cy) / scale_y - offset_y
+
+    When ``clip_side`` is set (``"bottom"``, ``"top"``, ``"left"``, or ``"right"``) for a
+    ``PlaneDomain``-clipped component whose reference artwork shows the full unclipped part
+    (e.g., head bust including neck), registration initializes scale from the unclipped axis,
+    anchors the opposite unclipped edge, and masks IoU past the cut plane so the extra
+    unclipped reference region never squashes or shifts the component's interior landmarks.
     """
     rh, rw = ref_fg_mask.shape
     sh, sw = render_sil_mask.shape
@@ -153,67 +165,161 @@ def register_reference_to_render_silhouette(
     ref_w, ref_h = max(1.0, rx1 - rx0), max(1.0, ry1 - ry0)
     sil_w, sil_h = max(1.0, sx1 - sx0), max(1.0, sy1 - sy0)
 
-    # Initial isotropic fit matching height primarily (robust against tail/wing/limb width variance)
-    iso_s = 0.5 * ((sil_w / ref_w) + (sil_h / ref_h))
-    # Work at 256px resolution for ultra-fast deterministic coarse-to-fine IoU optimization
+    # Work at 256px resolution for ultra-fast deterministic coarse-to-fine IoU + edge optimization
     work = 256
     sil_ds = cv2.resize(render_sil_mask.astype(np.uint8), (work, work), interpolation=cv2.INTER_NEAREST) > 0
     ws_x, ws_y = float(work) / max(1.0, float(sw)), float(work) / max(1.0, float(sh))
     ref_u8 = ref_fg_mask.astype(np.uint8)
 
-    def _warp_iou(sc_x: float, sc_y: float, ox: float, oy: float) -> float:
-        # Forward affine: sil_ds(u, v) -> ref(rx, ry), invert for cv2.warpAffine from ref -> sil_ds
-        # u = ((rx - ref_cx) + ox) * sc_x * ws_x + sil_cx * ws_x
+    # Optional cut-plane-aware isotropic initialization & IoU evaluation mask
+    valid_zone: np.ndarray | None = None
+    eff_max_ratio = float(max_scale_ratio)
+    if clip_side in ("bottom", "top"):
+        iso_s = sil_w / ref_w
+        eff_max_ratio = min(eff_max_ratio, 1.18)
+        valid_zone = np.zeros((work, work), dtype=bool)
+        if clip_side == "bottom":
+            cut_y = int(np.clip(round((sy1 - 4.0) * ws_y), 1, work))
+            valid_zone[:cut_y, :] = True
+        else:
+            cut_y = int(np.clip(round((sy0 + 4.0) * ws_y), 0, work - 1))
+            valid_zone[cut_y:, :] = True
+    elif clip_side in ("left", "right"):
+        iso_s = sil_h / ref_h
+        eff_max_ratio = min(eff_max_ratio, 1.18)
+        valid_zone = np.zeros((work, work), dtype=bool)
+        if clip_side == "left":
+            cut_x = int(np.clip(round((sx0 + 4.0) * ws_x), 0, work - 1))
+            valid_zone[:, cut_x:] = True
+        else:
+            cut_x = int(np.clip(round((sx1 - 4.0) * ws_x), 1, work))
+            valid_zone[:, :cut_x] = True
+    else:
+        # Initial isotropic fit matching average extent (robust against tail/wing/limb width variance)
+        iso_s = 0.5 * ((sil_w / ref_w) + (sil_h / ref_h))
+
+    # Optional interior contour edge maps (never double-counting outer silhouette)
+    edge_enabled = bool(use_edge_aware and ref_rgb_u8 is not None and depth_f32 is not None)
+    ref_edge: np.ndarray | None = None
+    dep_edge: np.ndarray | None = None
+    dep_int_mask: np.ndarray | None = None
+    if edge_enabled:
+        assert ref_rgb_u8 is not None and depth_f32 is not None
+        gray = cv2.cvtColor(ref_rgb_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        gx_r = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy_r = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        mag_r = np.sqrt(gx_r * gx_r + gy_r * gy_r)
+        r_er = cv2.erode(ref_u8, np.ones((9, 9), dtype=np.uint8), iterations=1) > 0
+        mag_r = np.where(r_er, mag_r, 0.0)
+        ref_edge = cv2.GaussianBlur(mag_r, (0, 0), sigmaX=2.0, sigmaY=2.0)
+
+        z_ds = cv2.resize(depth_f32.astype(np.float32), (work, work), interpolation=cv2.INTER_NEAREST)
+        gx_d = cv2.Sobel(z_ds, cv2.CV_32F, 1, 0, ksize=3)
+        gy_d = cv2.Sobel(z_ds, cv2.CV_32F, 0, 1, ksize=3)
+        mag_d = np.sqrt(gx_d * gx_d + gy_d * gy_d)
+        dep_int_mask = cv2.erode(sil_ds.astype(np.uint8), np.ones((7, 7), dtype=np.uint8), iterations=1) > 0
+        if valid_zone is not None:
+            dep_int_mask = dep_int_mask & valid_zone
+        mag_d = np.where(dep_int_mask, mag_d, 0.0)
+        p98 = float(np.percentile(mag_d[dep_int_mask], 98)) if dep_int_mask.any() else 1.0
+        mag_d = np.clip(mag_d / max(1e-5, p98), 0.0, 1.0)
+        dep_edge = cv2.GaussianBlur(mag_d, (0, 0), sigmaX=2.0, sigmaY=2.0)
+
+    def _edge_ncc(M: np.ndarray) -> float:
+        if not edge_enabled or ref_edge is None or dep_edge is None or dep_int_mask is None:
+            return 0.0
+        w_e = cv2.warpAffine(ref_edge, M, (work, work), flags=cv2.INTER_LINEAR, borderValue=0.0)
+        a = w_e[dep_int_mask]
+        b = dep_edge[dep_int_mask]
+        if a.size < 64:
+            return 0.0
+        a = a - a.mean()
+        b = b - b.mean()
+        den = float(np.linalg.norm(a) * np.linalg.norm(b))
+        if den < 1e-6:
+            return 0.0
+        return float(np.clip(np.dot(a, b) / den, 0.0, 1.0))
+
+    def _anchor_ox(sc_x: float) -> float:
+        if clip_side == "left":
+            return float((ref_cx - rx1) + (sx1 - sil_cx) / max(1e-6, sc_x))
+        if clip_side == "right":
+            return float((ref_cx - rx0) + (sx0 - sil_cx) / max(1e-6, sc_x))
+        return 0.0
+
+    def _anchor_oy(sc_y: float) -> float:
+        if clip_side == "bottom":
+            return float((ref_cy - ry0) + (sy0 - sil_cy) / max(1e-6, sc_y))
+        if clip_side == "top":
+            return float((ref_cy - ry1) + (sy1 - sil_cy) / max(1e-6, sc_y))
+        return 0.0
+
+    sil_masked = (sil_ds & valid_zone) if valid_zone is not None else sil_ds
+
+    def _warp_score(sc_x: float, sc_y: float, ox: float, oy: float) -> tuple[float, float, float]:
         tx = sil_cx * ws_x + (ox - ref_cx) * sc_x * ws_x
         ty = sil_cy * ws_y + (oy - ref_cy) * sc_y * ws_y
         M = np.array([[sc_x * ws_x, 0.0, tx], [0.0, sc_y * ws_y, ty]], dtype=np.float32)
         warped = cv2.warpAffine(ref_u8, M, (work, work), flags=cv2.INTER_NEAREST, borderValue=0) > 0
-        return _mask_iou(warped, sil_ds)
+        if valid_zone is not None:
+            warped = warped & valid_zone
+        iou = _mask_iou(warped, sil_masked)
+        ncc = _edge_ncc(M) if edge_enabled else 0.0
+        comb = (0.72 * iou + 0.28 * ncc) if edge_enabled else iou
+        return comb, iou, ncc
 
     base_sx = iso_s * float(manual_scale_xy[0])
     base_sy = iso_s * float(manual_scale_xy[1])
-    base_ox = float(manual_offset_xy[0])
-    base_oy = float(manual_offset_xy[1])
-    iou_before = _warp_iou(base_sx, base_sy, base_ox, base_oy)
+    base_ox = float(manual_offset_xy[0]) + _anchor_ox(base_sx)
+    base_oy = float(manual_offset_xy[1]) + _anchor_oy(base_sy)
+    sc0, iou_before, ncc0 = _warp_score(base_sx, base_sy, base_ox, base_oy)
 
-    best = (iou_before, base_sx, base_sy, base_ox, base_oy)
+    best = (sc0, iou_before, ncc0, base_sx, base_sy, base_ox, base_oy)
     # Coarse search allowing modest aspect ratio correction for AI geometry vs reference proportions
-    for f_iso in (0.90, 0.96, 1.0, 1.04, 1.10):
-        for aspect in (0.92, 1.0, 1.08):
-            sc_x = float(np.clip(base_sx * f_iso * aspect, base_sx / max_scale_ratio, base_sx * max_scale_ratio))
-            sc_y = float(np.clip(base_sy * f_iso / aspect, base_sy / max_scale_ratio, base_sy * max_scale_ratio))
-            for dox in (-0.04, 0.0, 0.04):
-                for doy in (-0.04, 0.0, 0.04):
-                    ox = base_ox + dox * ref_w
-                    oy = base_oy + doy * ref_h
-                    val = _warp_iou(sc_x, sc_y, ox, oy)
-                    if val > best[0]:
-                        best = (val, sc_x, sc_y, ox, oy)
+    f_grid = (0.90, 0.94, 0.98, 1.02, 1.06, 1.10) if clip_side else (0.90, 0.96, 1.0, 1.04, 1.10)
+    a_grid = (0.96, 1.0, 1.04) if clip_side else (0.92, 1.0, 1.08)
+    doy_grid = (-0.06, -0.03, 0.0, 0.03, 0.06) if clip_side else (-0.04, 0.0, 0.04)
+    dox_grid = (-0.06, -0.03, 0.0, 0.03, 0.06) if clip_side in ("left", "right") else (-0.04, 0.0, 0.04)
+    for f_iso in f_grid:
+        for aspect in a_grid:
+            sc_x = float(np.clip(base_sx * f_iso * aspect, base_sx / eff_max_ratio, base_sx * eff_max_ratio))
+            sc_y = float(np.clip(base_sy * f_iso / aspect, base_sy / eff_max_ratio, base_sy * eff_max_ratio))
+            anc_ox = float(manual_offset_xy[0]) + _anchor_ox(sc_x)
+            anc_oy = float(manual_offset_xy[1]) + _anchor_oy(sc_y)
+            for dox in dox_grid:
+                for doy in doy_grid:
+                    ox = anc_ox + dox * ref_w
+                    oy = anc_oy + doy * ref_h
+                    comb, iou, ncc = _warp_score(sc_x, sc_y, ox, oy)
+                    if comb > best[0]:
+                        best = (comb, iou, ncc, sc_x, sc_y, ox, oy)
 
     # Fine local refinement around best coarse match
-    _, bsx, bsy, box, boy = best
-    for dsc in (-0.03, 0.0, 0.03):
-        for dsy in (-0.03, 0.0, 0.03):
+    _, _, _, bsx, bsy, box, boy = best
+    sc_fine = (-0.025, 0.0, 0.025) if clip_side else (-0.03, 0.0, 0.03)
+    for dsc in sc_fine:
+        for dsy in sc_fine:
+            sc_x = float(np.clip(bsx * (1.0 + dsc), base_sx / eff_max_ratio, base_sx * eff_max_ratio))
+            sc_y = float(np.clip(bsy * (1.0 + dsy), base_sy / eff_max_ratio, base_sy * eff_max_ratio))
             for dox in (-0.02, -0.008, 0.0, 0.008, 0.02):
                 for doy in (-0.02, -0.008, 0.0, 0.008, 0.02):
-                    sc_x = float(np.clip(bsx * (1.0 + dsc), base_sx / max_scale_ratio, base_sx * max_scale_ratio))
-                    sc_y = float(np.clip(bsy * (1.0 + dsy), base_sy / max_scale_ratio, base_sy * max_scale_ratio))
                     ox = box + dox * ref_w
                     oy = boy + doy * ref_h
-                    val = _warp_iou(sc_x, sc_y, ox, oy)
-                    if val > best[0]:
-                        best = (val, sc_x, sc_y, ox, oy)
+                    comb, iou, ncc = _warp_score(sc_x, sc_y, ox, oy)
+                    if comb > best[0]:
+                        best = (comb, iou, ncc, sc_x, sc_y, ox, oy)
 
     return RegistrationResult(
         view_name=view_name,
-        scale_x=best[1],
-        scale_y=best[2],
-        offset_x=best[3],
-        offset_y=best[4],
+        scale_x=best[3],
+        scale_y=best[4],
+        offset_x=best[5],
+        offset_y=best[6],
         ref_center_xy=(ref_cx, ref_cy),
         sil_center_xy=(sil_cx, sil_cy),
         iou_before=iou_before,
-        iou_after=best[0],
+        iou_after=best[1],
+        edge_ncc=best[2],
         ref_size=(rw, rh),
         sil_size=(sw, sh),
     )
@@ -252,6 +358,18 @@ def _eval_domain_mask(
         sd = np.min(np.minimum(d_lo, d_hi), axis=1)
         t = np.clip((sd + 0.5 * cw) / cw, 0.0, 1.0)
         mask[valid_mask] = t * t * (3.0 - 2.0 * t)
+    # Apply optional exclude_aabbs (e.g. AssemblyGraph cut_spec.protected_aabbs)
+    if domain.exclude_aabbs:
+        for box in domain.exclude_aabbs:
+            bmin = box.get("min") or box.get("bounds_min")
+            bmax = box.get("max") or box.get("bounds_max")
+            if bmin and bmax:
+                in_ex = (
+                    (pos_ws[:, :, 0] >= bmin[0]) & (pos_ws[:, :, 0] <= bmax[0])
+                    & (pos_ws[:, :, 1] >= bmin[1]) & (pos_ws[:, :, 1] <= bmax[1])
+                    & (pos_ws[:, :, 2] >= bmin[2]) & (pos_ws[:, :, 2] <= bmax[2])
+                )
+                mask[in_ex] = 0.0
     return mask
 
 
@@ -320,6 +438,7 @@ def _project_domain_views(
     obs_out = np.zeros((h, w), dtype=bool)
     cnt_out = np.zeros((h, w), dtype=np.uint8)
     dis_out = np.zeros((h, w), dtype=bool)
+    excl_occ_out = np.zeros((h, w), dtype=bool)
     reg_info: dict[str, dict[str, Any]] = {}
     if n_px == 0 or not view_specs:
         return rgb_out, wsum_out, obs_out, cnt_out, dis_out, reg_info
@@ -382,15 +501,49 @@ def _project_domain_views(
         )
         ref_rgb_f = ref_rgb_u8.astype(np.float32) / 255.0
 
-        # Register reference foreground silhouette onto exact orthographic rendered silhouette
+        # Derive analytical clip_side when a PlaneDomain truncates a component whose ref is unclipped
+        clip_side: str | None = None
+        if isinstance(vspec.component_domain, PlaneDomain):
+            n_w = np.asarray(vspec.component_domain.normal, dtype=np.float32)
+            n_w = n_w / max(1e-8, float(np.linalg.norm(n_w)))
+            if vspec.component_domain.keep_side != "positive":
+                n_w = -n_w
+            n_cam = mwi[:3, :3] @ n_w
+            if n_cam[1] > 0.5:
+                clip_side = "bottom"
+            elif n_cam[1] < -0.5:
+                clip_side = "top"
+            elif n_cam[0] > 0.5:
+                clip_side = "left"
+            elif n_cam[0] < -0.5:
+                clip_side = "right"
+
+        # Register reference foreground silhouette (+ optional interior edge NCC) onto rendered ortho view
         reg = register_reference_to_render_silhouette(
             vname,
             ref_fg,
             sil_mask,
             manual_offset_xy=(float(vspec.manual_offset_xy[0]), float(vspec.manual_offset_xy[1])),
             manual_scale_xy=(float(vspec.manual_scale_xy[0]), float(vspec.manual_scale_xy[1])),
+            ref_rgb_u8=ref_rgb_u8,
+            depth_f32=z_buf,
+            use_edge_aware=bool(config.use_edge_aware_registration),
+            clip_side=clip_side,
         )
         reg_info[f"{vspec.domain_id}:{vname}"] = reg.to_dict()
+
+        # Optional removable-attachment occluder mask (strictly excludes host texels behind mounted parts!)
+        occ_dil_mask: np.ndarray | None = None
+        occ_p_str = str(cam.get("occluder_mask_png_path") or "")
+        if occ_p_str and Path(occ_p_str).exists():
+            with Image.open(occ_p_str) as oim:
+                occ_raw = (np.asarray(oim.convert("RGB"))[:, :, 0] > 127).astype(np.uint8)
+            dil_px = int(getattr(config, "occluder_dilate_px", 0) or 0)
+            if dil_px > 0:
+                ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dil_px + 1, 2 * dil_px + 1))
+                occ_dil_mask = cv2.dilate(occ_raw, ker, iterations=1) > 0
+            else:
+                occ_dil_mask = occ_raw > 0
 
         dist_to_fg, nn_idx = _nearest_interior_map(ref_eroded)
 
@@ -420,6 +573,12 @@ def _project_domain_views(
             h_ref = hit_buf[y_v, x_v]
             zg = z_grad[y_v, x_v]
             ok_d = h_ref & ((z_view[vi] - z_ref) <= depth_tol)
+            if occ_dil_mask is not None:
+                behind_att = occ_dil_mask[y_v, x_v]
+                if behind_att.any():
+                    occ_vi = vi[behind_att]
+                    excl_occ_out[ys[occ_vi], xs[occ_vi]] = True
+                ok_d = ok_d & (~behind_att)
             occ_ok[vi] = ok_d
             # Downweight pixels right on a depth discontinuity edge
             edge_w[vi] = np.where(zg > depth_grad_tol, 0.25, 1.0)
@@ -461,6 +620,13 @@ def _project_domain_views(
         ang_w = np.power(np.clip(ndotv[kept_px_idx], 0.0, 1.0), float(config.angle_power))
         snap_w = np.where(use_snap, np.exp(-d_fg[keep_local] / 2.5) * 0.14, 1.0).astype(np.float32)
         w_k = (ang_w * edge_w[kept_px_idx] * snap_w * float(vspec.weight_multiplier)).astype(np.float32)
+        score_k = (
+            np.clip(ndotv[kept_px_idx], 0.0, 1.0)
+            * np.where(use_snap, 0.25, 1.0)
+            * np.where(edge_w[kept_px_idx] < 0.5, 0.6, 1.0)
+            * (0.75 + 0.25 * float(reg.iou_after))
+            * float(vspec.weight_multiplier)
+        ).astype(np.float32)
 
         per_view_samples.append(
             {
@@ -468,6 +634,7 @@ def _project_domain_views(
                 "px_idx": kept_px_idx,
                 "rgb": sampled_rgb,
                 "weight": w_k,
+                "score": score_k,
                 "ndotv": ndotv[kept_px_idx].astype(np.float32),
             }
         )
@@ -521,27 +688,60 @@ def _project_domain_views(
         de = np.linalg.norm(lab_v - best_lab[pi], axis=1)
         max_de[pi] = np.maximum(max_de[pi], de)
 
-    # Continuous smooth disagreement sharpening (avoids hard binary shards on slight multi-view offsets
-    # while still letting the most front-facing view dominate asymmetric armor/equipment cleanly).
-    thresh = float(config.disagreement_de_threshold)
-    disagree = max_de >= thresh
-    # Smooth sigmoid ramp alpha in [0, 1] centered at thresh with transition width 6 ΔE
-    alpha_full = 1.0 / (1.0 + np.exp(-np.clip((max_de - thresh) / 6.0, -10.0, 10.0))).astype(np.float32)
-    base_p = float(config.angle_power)
-    for vs in per_view_samples:
-        pi = vs["px_idx"]
-        a_loc = alpha_full[pi]
-        # Smoothly increase effective angular exponent from base_p -> base_p + 3.0 * a_loc
-        # and gently suppress non-dominant views proportionally to a_loc
-        wk_raw = vs["weight"].copy()
-        nd = np.clip(vs["ndotv"], 0.0, 1.0)
-        ratio = np.power(np.maximum(nd, 1e-4), 3.0 * a_loc)
-        is_best = wk_raw >= best_w[pi] * 0.99
-        suppress = np.where(is_best, 1.0 + 1.5 * a_loc, 1.0 - 0.85 * a_loc)
-        wk = wk_raw * (0.25 + 0.75 * ratio) * suppress
-        acc_rgb[pi] += vs["rgb"] * wk[:, None]
-        acc_w[pi] += wk
-        acc_cnt[pi] = np.minimum(255, acc_cnt[pi] + (vs["weight"] > 0.02).astype(np.uint8))
+    # Choose dominant-view softmax partitioning (NEVER average inconsistent facial features!)
+    # or legacy smooth disagreement-sharpened weighted average.
+    proj_mode = getattr(config, "projection_mode", "weighted_average")
+    if proj_mode == "dominant_view":
+        best_sc = np.full(n_px, -1.0, dtype=np.float32)
+        best_lab_d = np.zeros((n_px, 3), dtype=np.float32)
+        for vs in per_view_samples:
+            pi = vs["px_idx"]
+            sc = vs["score"]
+            lab_v = cv2.cvtColor(vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
+            higher = sc > best_sc[pi]
+            hi_pi = pi[higher]
+            best_sc[hi_pi] = sc[higher]
+            best_lab_d[hi_pi] = lab_v[higher]
+
+        sec_ratio = float(getattr(config, "dominant_secondary_ratio", 0.72))
+        max_sec_de = float(getattr(config, "max_secondary_de", 16.0))
+        sharp = float(getattr(config, "dominant_sharpness", 12.0))
+        disagree = np.zeros(n_px, dtype=bool)
+        for vs in per_view_samples:
+            pi = vs["px_idx"]
+            sc = vs["score"]
+            lab_v = cv2.cvtColor(vs["rgb"][None, :, :], cv2.COLOR_RGB2LAB)[0]
+            de = np.linalg.norm(lab_v - best_lab_d[pi], axis=1)
+            is_dom = sc >= best_sc[pi] * 0.9999
+            band_t = np.clip((sc / np.maximum(best_sc[pi], 1e-6) - sec_ratio) / max(1e-4, 1.0 - sec_ratio), 0.0, 1.0)
+            band_w = (band_t * band_t * (3.0 - 2.0 * band_t)).astype(np.float32)
+            agree_w = (1.0 / (1.0 + np.exp(np.clip((de - max_sec_de) / 4.0, -10.0, 10.0)))).astype(np.float32)
+            disagree[pi] |= (de > max_sec_de) & (band_w > 0.05)
+            # Dominant ALWAYS keeps weight 1.0; secondary smoothly fades across transition band & ΔE agreement
+            wk = np.where(
+                is_dom,
+                1.0,
+                np.exp(np.clip(sharp * (sc - best_sc[pi]), -20.0, 0.0)) * band_w * agree_w,
+            ).astype(np.float32)
+            acc_rgb[pi] += vs["rgb"] * wk[:, None]
+            acc_w[pi] += wk
+            acc_cnt[pi] = np.minimum(255, acc_cnt[pi] + (wk > 0.08).astype(np.uint8))
+    else:
+        thresh = float(config.disagreement_de_threshold)
+        disagree = max_de >= thresh
+        alpha_full = 1.0 / (1.0 + np.exp(-np.clip((max_de - thresh) / 6.0, -10.0, 10.0))).astype(np.float32)
+        for vs in per_view_samples:
+            pi = vs["px_idx"]
+            a_loc = alpha_full[pi]
+            wk_raw = vs["weight"].copy()
+            nd = np.clip(vs["ndotv"], 0.0, 1.0)
+            ratio = np.power(np.maximum(nd, 1e-4), 3.0 * a_loc)
+            is_best = wk_raw >= best_w[pi] * 0.99
+            suppress = np.where(is_best, 1.0 + 1.5 * a_loc, 1.0 - 0.85 * a_loc)
+            wk = wk_raw * (0.25 + 0.75 * ratio) * suppress
+            acc_rgb[pi] += vs["rgb"] * wk[:, None]
+            acc_w[pi] += wk
+            acc_cnt[pi] = np.minimum(255, acc_cnt[pi] + (vs["weight"] > 0.02).astype(np.uint8))
 
     obs = acc_w > 1e-5
     blended = np.zeros((n_px, 3), dtype=np.float32)
@@ -552,6 +752,7 @@ def _project_domain_views(
     obs_out[ys, xs] = obs
     cnt_out[ys, xs] = acc_cnt
     dis_out[ys, xs] = disagree & obs
+    reg_info["_meta_excluded_behind_attachment_px"] = {"count": int(np.sum(excl_occ_out))}
     return rgb_out, wsum_out, obs_out, cnt_out, dis_out, reg_info
 
 
@@ -614,7 +815,7 @@ def project_multiview_references(
         d_rgb, d_w, d_obs, _d_cnt, d_dis, d_reg = _project_domain_views(
             pos_ws, nrm_ws, d_island, d_specs, d_cam, bbox_diag=bbox_diag, config=config
         )
-        all_reg.update(d_reg)
+        all_reg.update({k: v for k, v in d_reg.items() if not k.startswith("_meta_")})
 
         # Gentle Lab tone match ONLY inside the collar overlap so dedicated color fidelity stays primary
         collar = d_obs & g_obs & (dom_mask > 0.05) & (dom_mask < 0.95)

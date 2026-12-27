@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 1–4D Complete (`2015bba`) + Phase 4.5A–4.5B.2 Complete (`80a5831`) + Phase 5 Milestone 5A.1 (`c115733`) + **Phase 5 Milestone 5A.2 Complete & Verified** — **Phase 5A.3+ Pending User Approval** ([PHASE5_ARCHITECTURE.md](PHASE5_ARCHITECTURE.md))  
+**Current Phase**: Phase 1–4D Complete (`2015bba`) + Phase 4.5A–4.5B.2 Complete (`80a5831`) + Phase 5 Milestones 5A.1 (`c115733`), 5A.2 (`9e386e1`) & **5A.2.1 Complete & Verified** — **Phase 5A.3+ Pending User Review** ([PHASE5_ARCHITECTURE.md](PHASE5_ARCHITECTURE.md))  
 **Last Updated**: 2026-12-27  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
