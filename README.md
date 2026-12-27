@@ -4,7 +4,7 @@
 
 It is designed for artist-directed and future autonomous 3D asset creation with **no mandatory cloud services, paid APIs, external accounts, or asset uploads**.
 
-> **Status**: Phases 1/1.1, 2/2.1, 3A–3E, and **Phase 4 Milestones 4A, 4A.1, 4B & 4C** (transactional deterministic-first refinement engine, GLB export fidelity hardening, geodesic deformation masks, multi-view silhouette correction, strict 8-gate completion criteria, iterative multi-step refinement, tube-slice & Taubin relaxation ops, supervised `suggest_only` real-world proposal cards, guarded Blender 5.2 repair/deformation ops, and frozen-camera standalone HTML proofs) are implemented and verified. Default mode remains `suggest_only`; Milestone 4D is pending explicit approval. See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) and [PROJECT_STATUS.md](PROJECT_STATUS.md).
+> **Status**: Phases 1/1.1, 2/2.1, 3A–3E, and **Phase 4 Milestones 4A, 4A.1, 4B, 4C & 4C.1** (transactional deterministic-first refinement engine, GLB export fidelity hardening, geodesic deformation masks, multi-view silhouette correction, strict 8-gate + independent per-defect & surface-quality completion criteria, canonical `Red=Missing, Blue=Excess` discrepancy overlays & unclipped proposal cards, iterative multi-step refinement with persistent render bridge (`2.11×` faster full suite: `3,364s → 1,592s`), tube-slice & tangential Taubin relaxation ops, disposable-copy real-world `T0` hygiene verification, and frozen-camera standalone HTML proofs) are implemented and verified. Default mode remains `suggest_only`; Milestone 4D is pending explicit approval. See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) and [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ---
 

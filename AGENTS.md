@@ -8,7 +8,7 @@ This file documents the invariants, architecture, commands, and workflows that A
 
 **Forge3D** is a local, offline-first, AI-assisted 3D asset creation studio for **Windows 11**, built with **PySide6**, an **OpenGL 3.3 Core** viewport, an authenticated **Blender 5.2 LTS** IPC bridge, isolated local **Hunyuan3D-2mv** image-to-3D generation, and Phase 3 geometry/silhouette inspection & local VLM infrastructure.
 
-- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestones 4A, 4A.1, 4B & 4C** (transactional deterministic-first refinement engine, guarded Blender 5.2 repair/deformation/relaxation ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, geodesic vertex-group masks, DT-gradient multi-view silhouette & tube-slice correction, strict 8-gate completion criteria, bounded multi-step iterative refinement, bounded multi-candidate search, residual embedded-stub cleanup, supervised `suggest_only` real-world proposal cards, frozen-camera standalone embedded HTML proofs, SQLite refinement persistence, and crash recovery) are **complete and verified**.
+- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestones 4A, 4A.1, 4B, 4C & 4C.1** (transactional deterministic-first refinement engine, guarded Blender 5.2 repair/deformation/relaxation ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, geodesic vertex-group masks, DT-gradient multi-view silhouette & tube-slice correction, strict 8-gate + independent per-defect & surface-quality completion criteria, canonical `Red=Missing, Blue=Excess` discrepancy semantics & inverse-registered proposal cards, bounded multi-step iterative refinement with persistent `render_bridge` & `StageProfiler`, bounded multi-candidate search, residual embedded-stub cleanup, disposable-copy real-world `T0` hygiene verification, supervised `suggest_only` proposal cards, frozen-camera standalone embedded HTML proofs, SQLite refinement persistence, and crash recovery) are **complete and verified**.
 - **Active Gate**: **Milestone 4D** (Live Blender `Forge3D_Refined` sync, 4-mode Approval Workspace UI, before/after comparison controls, checkpoint timeline, Pause/Stop/E-Stop rollback UI, and resource/budget governance) is **pending explicit user approval**.
 - **Scope Rule**: Do **not** download additional models/runtimes or begin Milestone 4D, Phase 4.5, or texturing unless the user explicitly asks.
 
@@ -86,16 +86,16 @@ Forge3D/
   src/forge3d/
     config/                       # AppSettings (atomic Pydantic v2) & structured logging
     core/                         # Domain models & SQLite WAL database
-    diagnostics/                  # Stage timers & GuiResponsivenessWatchdog
+    diagnostics/                  # Stage timers, StageProfiler & GuiResponsivenessWatchdog
     hardware/                     # Hardware detection, live VRAM monitor & GpuResourceManager
     project/                      # Atomic ProjectManager, recovery & safe non-overwriting exporter
     models/                       # Model catalog, resumable HTTP Range downloader & ModelManagerService
     generation/                   # Preprocessing, O(F) validator, worker_server, job runner & backends/
     inspection/                   # Standardized render wrapper, O(F) geometry, silhouette comparison,
                                   #   depth-aware regions, reports, scoring, HTML/JSON export, agent_interface
-    refinement/                   # Phase 4A–4C sandbox, clustering, authority gate, cutter, evaluator, completion,
+    refinement/                   # Phase 4A–4C.1 sandbox, clustering, authority gate, cutter, evaluator, completion,
                                   #   iterative, silhouette_solver, candidates, residuals, RepairTransaction, RefinementEngine,
-                                  #   visual_report / _4b / _4c & eval-only fixtures / _4b / _4c
+                                  #   visual_report / _4b / _4c & eval-only fixtures / _4b / _4c / _4c1
     vision/                       # Prompts, structured inspector, vision_worker_server & backends/
     references/                   # 9 canonical slots & OpenCV non-destructive processor
     tools/                        # Allowlisted Pydantic-validated ToolRegistry

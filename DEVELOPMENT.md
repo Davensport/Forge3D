@@ -27,13 +27,13 @@ Forge3D/
   src/forge3d/
     config/                       # Settings persistence & structured logging
     core/                         # Pydantic v2 domain models & SQLite DB
-    diagnostics/                  # Stage timers & GuiResponsivenessWatchdog
+    diagnostics/                  # Stage timers, StageProfiler & GuiResponsivenessWatchdog
     hardware/                     # Environment detection & live VRAM monitor
     project/                      # Atomic project manager, recovery & safe exporter
     models/                       # Model catalog, resumable downloader & ModelManagerService
     generation/                   # Phase 2 preprocessor, validator, worker_server, backends, job_runner
     inspection/                   # Phase 3 renderer, O(F) geometry, CV comparison, hybrid fusion, regions, reports, eval_metrics
-    refinement/                   # Phase 4A–4C sandbox, clustering, authority, cutter, residuals, evaluator, completion, iterative, transaction, engine, visual_report(_4b/_4c), fixtures(_4b/_4c)
+    refinement/                   # Phase 4A–4C.1 sandbox, clustering, authority, cutter, residuals, evaluator, completion, iterative, transaction, engine, visual_report(_4b/_4c), fixtures(_4b/_4c/_4c1)
     vision/                       # Phase 3D/3E prompts, Observe-Then-Compare v5, loopback llama.cpp/external/transformers backends
     references/                   # 9-slot definitions & OpenCV processor
     tools/                        # Extensible Pydantic-validated tool registry
@@ -45,7 +45,7 @@ Forge3D/
   launch_forge3d.bat              # Double-click Windows batch launcher
 ```
 
-See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) for the Phase 3 readiness classification, Deterministic-First Authority Model, and staged Phase 4 implementation plan (planning only — do not begin Phase 4 implementation until approved).
+See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) for the Phase 3 readiness classification, Deterministic-First Authority Model, and staged Phase 4 implementation plan (Milestones 4A–4C.1 complete & verified; Milestone 4D pending explicit approval).
 
 ## 3. Coding Standards
 
@@ -88,7 +88,14 @@ See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) for the Phase 3 readiness c
 # Phase 4C unit + Blender integration tests (9 checks)
 .\.venv\Scripts\python.exe -m pytest -v tests/test_phase4c_unit.py tests/test_phase4c_blender_integration.py
 
-# Phase 4C Tier 3 validation (dev / targeted, or full suite incl. unseen 4C holdouts + supervised proposals)
-.\.venv\Scripts\python.exe .\scripts\run_phase4c_validation.py --stage dev
-.\.venv\Scripts\python.exe .\scripts\run_phase4c_validation.py --stage all
+# Phase 4C.1 unit + Blender integration tests (8 checks)
+.\.venv\Scripts\python.exe -m pytest -v tests/test_phase4c1_unit.py tests/test_phase4c1_blender_integration.py
+
+# Phase 4C.1 profiling (baseline vs post-opt with persistent render bridge)
+.\.venv\Scripts\python.exe .\scripts\profile_phase4c_bottlenecks.py --tag baseline
+.\.venv\Scripts\python.exe .\scripts\profile_phase4c_bottlenecks.py --tag post_opt --use-render-bridge
+
+# Phase 4C.1 Tier 3 validation (targeted --only, dev / realworld / all)
+.\.venv\Scripts\python.exe .\scripts\run_phase4c1_validation.py --stage dev --only def_distorted_tail
+.\.venv\Scripts\python.exe .\scripts\run_phase4c1_validation.py --stage all
 ```

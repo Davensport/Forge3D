@@ -239,6 +239,15 @@ def reset_scene() -> dict[str, Any]:
     for mat in list(bpy.data.materials):
         if mat.users == 0:
             bpy.data.materials.remove(mat)
+    for img in list(bpy.data.images):
+        if img.users == 0:
+            bpy.data.images.remove(img)
+    for cam in list(bpy.data.cameras):
+        if cam.users == 0:
+            bpy.data.cameras.remove(cam)
+    for lt in list(bpy.data.lights):
+        if lt.users == 0:
+            bpy.data.lights.remove(lt)
     return {"cleared": True, **inspect_scene_mesh_stats()}
 
 
