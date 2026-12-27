@@ -153,3 +153,71 @@ def test_r3b_tool_registry_schemas() -> None:
     # Verify ProtectedRegionBox schema accepts canonical fields
     box = ProtectedRegionBox(label="horn", min_bl=[-1, -1, 1], max_bl=[1, 1, 2], source="manual_config")
     assert box.source == "manual_config"
+
+
+def test_windows_showcase_launcher_ascii_escaping_and_spaces(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    from forge3d.evaluation.godot_showcase import write_windows_showcase_launcher
+
+    proj_dir = tmp_path / "Forge3D Showcase With Spaces"
+    proj_dir.mkdir(parents=True)
+    # Create a pre-imported stub so mock launcher runs launch path cleanly
+    (proj_dir / ".godot" / "imported").mkdir(parents=True)
+    (proj_dir / "assets").mkdir(parents=True)
+
+    hostile_title = 'Forge3D R3-B — Anatomy & Movement • "Test" $env:USERPROFILE'
+    mock_godot = proj_dir / "mock godot.bat"
+    log_file = proj_dir / "mock_args.log"
+    mock_godot.write_text(f'@echo off\r\necho %* > "{log_file}"\r\nexit /b 0\r\n', encoding="ascii")
+
+    res = write_windows_showcase_launcher(
+        proj_dir,
+        mock_godot,
+        base_name="Launch_Test_Showcase",
+        title=hostile_title,
+    )
+    bat_path = Path(res["bat"])
+    ps1_path = Path(res["ps1"])
+
+    # Strict 7-bit ASCII (zero UTF-8 mojibake bytes)
+    bat_raw = bat_path.read_bytes()
+    ps1_raw = ps1_path.read_bytes()
+    assert all(b < 128 for b in bat_raw)
+    assert all(b < 128 for b in ps1_raw)
+    assert b"title Forge3D R3-B - Anatomy ^& Movement" in bat_raw
+    assert b"\r\n" in bat_raw and b"\r\n" in ps1_raw
+
+    # Zero PowerShell 5.1 AST parser errors
+    parse_cmd = (
+        "$errs = $null; "
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{ps1_path}', [ref]$null, [ref]$errs); "
+        "if ($errs -and $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 2 }"
+    )
+    p_chk = subprocess.run(["powershell.exe", "-NoProfile", "-Command", parse_cmd], capture_output=True, text=True)
+    assert p_chk.returncode == 0, f"PS1 parser error: {p_chk.stderr}\n{p_chk.stdout}"
+
+    # Execute actual PS1 through Windows PowerShell 5.1
+    env = dict(os.environ)
+    env["GODOT_EXE"] = str(mock_godot)
+    p_ps1 = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert p_ps1.returncode == 0, f"PS1 exec failed: {p_ps1.stderr}\n{p_ps1.stdout}"
+    assert "not allowed" not in p_ps1.stderr.lower()
+    assert str(proj_dir) in log_file.read_text(encoding="ascii")
+
+    # Execute actual BAT through cmd.exe
+    log_file.unlink()
+    p_bat = subprocess.run(
+        ["cmd.exe", "/c", str(bat_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert p_bat.returncode == 0, f"BAT exec failed: {p_bat.stderr}\n{p_bat.stdout}"
+    assert "is not recognized" not in p_bat.stderr.lower()
+    assert str(proj_dir) in log_file.read_text(encoding="ascii")

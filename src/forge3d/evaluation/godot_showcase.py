@@ -157,75 +157,129 @@ def import_and_verify_godot_project(
     }
 
 
+def _sanitize_ascii_launcher_text(text: str) -> str:
+    """Normalize punctuation and strip non-ASCII characters so BAT/PS1 files never suffer mojibake."""
+    replacements = {
+        "\u2014": "-",  # em dash
+        "\u2013": "-",  # en dash
+        "\u2212": "-",  # minus sign
+        "\u2022": "-",  # bullet
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u00d7": "x",
+        "\u00b0": " deg",
+        "\u2192": "->",
+        "\r": " ",
+        "\n": " ",
+        "\t": " ",
+    }
+    out = str(text)
+    for src, dst in replacements.items():
+        out = out.replace(src, dst)
+    out = "".join(ch for ch in out if 32 <= ord(ch) <= 126)
+    return " ".join(out.split())
+
+
+def _escape_cmd_title(text: str) -> str:
+    """Escape cmd.exe metacharacters for a bare `title ...` statement."""
+    safe = _sanitize_ascii_launcher_text(text)
+    for ch, esc in (("^", "^^"), ("&", "^&"), ("|", "^|"), ("<", "^<"), (">", "^>"), ("%", "%%")):
+        safe = safe.replace(ch, esc)
+    return safe
+
+
+def _ps_single_quote(text: str) -> str:
+    """Format a literal single-quoted PowerShell string (immune to $, &, quotes, spaces)."""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
 def write_windows_showcase_launcher(
     project_dir: str | Path,
     godot_exe: str | Path,
     base_name: str = "Launch_Showcase",
     title: str = "Forge3D Godot Showcase",
 ) -> dict[str, str]:
-    """Write double-clickable Windows .bat + .ps1 launchers that auto-import before launching Godot."""
+    """Write strict-ASCII, space- and metacharacter-safe Windows .bat + .ps1 auto-import launchers."""
     pdir = Path(project_dir).resolve()
     pdir.mkdir(parents=True, exist_ok=True)
     gexe_str = str(Path(godot_exe))
 
-    ps1_path = pdir / f"{base_name}.ps1"
-    bat_path = pdir / f"{base_name}.bat"
+    safe_title = _sanitize_ascii_launcher_text(title)
+    cmd_title = _escape_cmd_title(safe_title)
+    ps_title = _ps_single_quote(safe_title)
+    ps_default_godot = _ps_single_quote(gexe_str)
+    safe_base = _sanitize_ascii_launcher_text(base_name).replace(" ", "_")
 
-    ps1_content = f"""# {title} — Auto-Import & Interactive Launcher
-$ErrorActionPreference = "Stop"
-$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$DefaultGodot = "{gexe_str}"
+    ps1_path = pdir / f"{safe_base}.ps1"
+    bat_path = pdir / f"{safe_base}.bat"
 
-function Resolve-GodotExe {{
-    if ($env:GODOT_EXE -and (Test-Path $env:GODOT_EXE)) {{ return $env:GODOT_EXE }}
-    if (Test-Path $DefaultGodot) {{ return $DefaultGodot }}
-    $cmd = Get-Command godot, godot4, Godot_v4.7.2-stable_win64_console.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) {{ return $cmd.Source }}
-    throw "Godot 4.7.2 executable not found. Set GODOT_EXE or place it at: $DefaultGodot"
-}}
-
-$GodotExe = Resolve-GodotExe
-$ImportedDir = Join-Path $ProjectDir ".godot\\imported"
-$AssetsDir = Join-Path $ProjectDir "assets"
-
-$NeedImport = -not (Test-Path $ImportedDir)
-if (-not $NeedImport -and (Test-Path $AssetsDir)) {{
-    $Glbs = Get-ChildItem -Path $AssetsDir -Filter "*.glb" -File -ErrorAction SilentlyContinue
-    foreach ($g in $Glbs) {{
-        $imp = $g.FullName + ".import"
-        if (-not (Test-Path $imp)) {{
-            $NeedImport = $true
-            break
-        }}
-    }}
-    $Scns = Get-ChildItem -Path $ImportedDir -Filter "*.scn" -File -ErrorAction SilentlyContinue
-    if ($Glbs.Count -gt 0 -and $Scns.Count -lt $Glbs.Count) {{
-        $NeedImport = $true
-    }}
-}}
-
-if ($NeedImport) {{
-    Write-Host "[Forge3D] Importing GLB assets into Godot cache before launch..." -ForegroundColor Cyan
-    & $GodotExe --headless --path $ProjectDir --import --quit
-    if ($LASTEXITCODE -ne 0) {{
-        throw "Godot headless import failed (exit $LASTEXITCODE)."
-    }}
-    Write-Host "[Forge3D] Import complete." -ForegroundColor Green
-}} else {{
-    Write-Host "[Forge3D] Godot import cache is ready." -ForegroundColor Green
-}}
-
-Write-Host "[Forge3D] Launching {title}..." -ForegroundColor Cyan
-& $GodotExe --path $ProjectDir
-"""
-    bat_content = (
-        "@echo off\r\n"
-        f"title {title}\r\n"
-        f'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0{base_name}.ps1"\r\n'
-        "if errorlevel 1 pause\r\n"
-    )
-    ps1_path.write_text(ps1_content, encoding="utf-8")
-    bat_path.write_text(bat_content, encoding="utf-8")
+    ps1_lines = [
+        f"# {safe_title} - Auto-Import & Interactive Launcher",
+        '$ErrorActionPreference = "Stop"',
+        "$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path",
+        f"$Title = {ps_title}",
+        f"$DefaultGodot = {ps_default_godot}",
+        "",
+        "function Resolve-GodotExe {",
+        "    if ($env:GODOT_EXE -and (Test-Path -LiteralPath $env:GODOT_EXE)) { return $env:GODOT_EXE }",
+        "    if (Test-Path -LiteralPath $DefaultGodot) { return $DefaultGodot }",
+        "    $cmd = Get-Command godot, godot4, Godot_v4.7.2-stable_win64_console.exe -ErrorAction SilentlyContinue | Select-Object -First 1",
+        "    if ($cmd) { return $cmd.Source }",
+        '    throw "Godot 4.7.2 executable not found. Set GODOT_EXE or place it at: $DefaultGodot"',
+        "}",
+        "",
+        "$GodotExe = Resolve-GodotExe",
+        '$ImportedDir = Join-Path $ProjectDir ".godot\\imported"',
+        '$AssetsDir = Join-Path $ProjectDir "assets"',
+        "",
+        "$NeedImport = -not (Test-Path -LiteralPath $ImportedDir)",
+        "if (-not $NeedImport -and (Test-Path -LiteralPath $AssetsDir)) {",
+        '    $Glbs = @(Get-ChildItem -LiteralPath $AssetsDir -Filter "*.glb" -File -ErrorAction SilentlyContinue)',
+        "    foreach ($g in $Glbs) {",
+        '        $imp = $g.FullName + ".import"',
+        "        if (-not (Test-Path -LiteralPath $imp)) {",
+        "            $NeedImport = $true",
+        "            break",
+        "        }",
+        "    }",
+        '    $Scns = @(Get-ChildItem -LiteralPath $ImportedDir -Filter "*.scn" -File -ErrorAction SilentlyContinue)',
+        "    if ($Glbs.Count -gt 0 -and $Scns.Count -lt $Glbs.Count) {",
+        "        $NeedImport = $true",
+        "    }",
+        "}",
+        "",
+        "if ($NeedImport) {",
+        '    Write-Host "[Forge3D] Importing GLB assets into Godot cache before launch..." -ForegroundColor Cyan',
+        '    & $GodotExe --headless --path "$ProjectDir" --import --quit',
+        "    if ($LASTEXITCODE -ne 0) {",
+        '        throw "Godot headless import failed (exit $LASTEXITCODE)."',
+        "    }",
+        '    Write-Host "[Forge3D] Import complete." -ForegroundColor Green',
+        "} else {",
+        '    Write-Host "[Forge3D] Godot import cache is ready." -ForegroundColor Green',
+        "}",
+        "",
+        'Write-Host ("[Forge3D] Launching " + $Title + "...") -ForegroundColor Cyan',
+        '& $GodotExe --path "$ProjectDir" @args',
+        "exit $LASTEXITCODE",
+        "",
+    ]
+    bat_lines = [
+        "@echo off",
+        "setlocal",
+        f"title {cmd_title}",
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0{safe_base}.ps1" %*',
+        "set \"EXIT_CODE=%ERRORLEVEL%\"",
+        "if not \"%EXIT_CODE%\"==\"0\" pause",
+        "exit /b %EXIT_CODE%",
+        "",
+    ]
+    ps1_bytes = "\r\n".join(ps1_lines).encode("ascii")
+    bat_bytes = "\r\n".join(bat_lines).encode("ascii")
+    ps1_path.write_bytes(ps1_bytes)
+    bat_path.write_bytes(bat_bytes)
     return {"bat": str(bat_path), "ps1": str(ps1_path)}
 
 
