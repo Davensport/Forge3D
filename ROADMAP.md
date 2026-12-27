@@ -28,6 +28,24 @@ Forge3D aims to let a user upload **one or more reference images** and automatic
 **Supported Universal Asset Categories (Zero Character-Specific Core Assumptions):**
 Humans · Creatures · Animals · Props · Weapons · Armor · Architecture · Furniture · Vehicles · Vegetation · Modular Equipment · Custom Objects.
 
+### Permanent Requirement: Local Runtime Autonomy & Unattended Batch Operation *(D12)*
+
+Antigravity is the **development tool** — Forge3D must own the runtime intelligence and processing capabilities. After installation, Forge3D must independently generate, inspect, diagnose, correct, regenerate, and export assets **100% locally and offline**, including unattended batch generation of large asset libraries without subscription limits, external API calls, cloud inference, or per-generation token costs.
+
+- **Required Future Runtime Capabilities**:
+  - Deterministic geometry and material validation
+  - Local AI-assisted visual inspection *(preserving the frozen Phase 3E VLM system until its accuracy is properly reevaluated)*
+  - Reference similarity evaluation
+  - Anatomical and functional validation
+  - Automatic targeted correction & regional regeneration
+  - Configurable quality thresholds, bounded retry, and rollback mechanisms
+  - Confidence-based escalation to user review
+  - Unattended batch processing with persistent job queues and recovery
+  - Resource-aware GPU and RAM scheduling
+  - Fully offline application operation after installation
+- **Mandatory 5-Bucket Attribution During Development**: Never silently treat external-agent visual inspection as completed Forge3D automation. Reports must distinguish: (1) problems detected automatically by Forge3D, (2) problems detected via external agent inspection, (3) corrections performed automatically by Forge3D, (4) corrections requiring developer-written adjustments, and (5) corrections requiring artistic user judgment. Convert recurring inspection and correction techniques into reusable production code where practical.
+- **Future Zero-Intervention Validation Gate**: Future end-to-end validation (R5 / R8+) must generate previously unseen assets through the **actual Forge3D application** without Antigravity intervention, asset-specific code changes, or manual developer corrections.
+
 ---
 
 ## Approved Architectural Decisions (D1–D11)
@@ -45,6 +63,7 @@ Humans · Creatures · Animals · Props · Weapons · Armor · Architecture · F
 | **D9** | Texture Studio UI | Approved | Defer interactive Texture Studio UI (old 5A.3) until after R3 hero Drake milestone (→ **R7**) |
 | **D10** | Advanced Technologies | Approved | Defer Strategy C (`TRELLIS.2`, `Hunyuan-2.1 PBR`, `SAM 3D Body`) until evidence justifies per asset category |
 | **D11** | Generalization Testing | Approved | Test unfamiliar holdout assets (hard-surface, architecture, vegetation, weapons) in **R5** |
+| **D12** | Local Runtime Autonomy | Approved | Forge3D owns all runtime generation, inspection, diagnosis, correction, regeneration, batch queueing, and export locally/offline (zero Antigravity/cloud/token dependency); preserve frozen VLM inspection until reevaluated; zero-intervention unseen-asset validation |
 
 ---
 

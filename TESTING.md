@@ -76,6 +76,10 @@ Use the lowest tier that covers the code you changed. Never weaken final accepta
 | **Tier 3 — Feature validation** | `5–15 min` | Representative workflows, safety scenarios, real-GPU visual acceptance | `python scripts/run_phase4d_validation.py` (`166.61s`) |
 | **Tier 4 — Comprehensive validation** | Closure / overnight | Milestone closure, significant shared architecture changes, release readiness | Full `pytest -v` + `tests/test_gl_desktop_validation.py` + `run_phase4c1_validation.py --stage all` |
 
+### Future Zero-Intervention End-to-End Validation Rule (D12)
+
+Future generalization and release validation (R5 / R8+) must include generating previously unseen assets end-to-end through the **actual Forge3D application** without Antigravity intervention, asset-specific code changes, or manual developer corrections. Never report external-agent visual inspection as completed Forge3D automation; preserve the frozen Phase 3E VLM inspection system until its accuracy can be properly reevaluated.
+
 ## 4. Phase 3 Verification Results (2026-12-26, RTX 4070 Ti SUPER)
 
 - **Offscreen Regression Suite**: **47 passed, 1 skipped** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).

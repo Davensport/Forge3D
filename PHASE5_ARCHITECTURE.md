@@ -6,6 +6,7 @@
 > - **5A.4** (AI Delighting / MV-Adapter) → **R2 Comparison Plan** ([`R2_AI_TEXTURING_PREP.md`](R2_AI_TEXTURING_PREP.md), installs pending approval).
 > - **4.5C** (Component Libraries / Decomposition) → **R6**.
 > - **5B–9** → **R3–R8+**.
+> - **D12 (Local Runtime Autonomy)** → Forge3D must own runtime generation, inspection, diagnosis, correction, regeneration, batch queueing, and export fully locally/offline with zero Antigravity, cloud API, or token dependency; future R5/R8+ end-to-end validation must process unseen assets through the actual Forge3D app with zero external-agent or developer intervention. Frozen Phase 3E VLM inspection remains preserved until reevaluated.
 >
 > **Status**: **Milestones 5A.1–5A.2.1 Complete & Verified — R1 Completed — R2 Prep Only (Installs Pending User Approval)**  
 > **Baseline Commit**: `80a5831` (plan `de9701d`; Milestone 5A.1 `c115733`; Milestone 5A.2 verified 2026-12-27)  

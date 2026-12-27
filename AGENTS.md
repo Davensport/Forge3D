@@ -71,6 +71,17 @@ Binary wheels for Qt, OpenCV, and PyTorch lag behind bleeding-edge CPython; alwa
 - Exports must never silently overwrite existing user files (use versioned filenames on collision).
 - Preserve raw AI-generated meshes untouched in `meshes/generated_raw/`; run cleanup only on working copies, and import into Blender non-destructively inside the `Forge3D_Generated` collection.
 
+### Local Autonomy & Honest Automation Attribution (D12)
+- Antigravity is the **development tool**, never Forge3D's runtime brain. Forge3D must operate fully locally and offline after installation so it can eventually run unattended batch generation without subscription limits, external APIs, cloud inference, or per-generation token costs.
+- Never silently treat external-agent visual inspection or developer tuning as completed Forge3D automation. In milestone/validation summaries, explicitly distinguish:
+  1. Problems detected automatically by Forge3D
+  2. Problems detected through external agent inspection
+  3. Corrections performed automatically by Forge3D
+  4. Corrections requiring developer-written adjustments
+  5. Corrections requiring artistic user judgment
+- Where practical, convert recurring inspection and correction checks into reusable production code. Preserve the frozen Phase 3E VLM inspection system until its accuracy can be properly reevaluated.
+- Future end-to-end validation must run previously unseen assets through the actual Forge3D application with zero Antigravity intervention, asset-specific code edits, or manual developer corrections.
+
 ### GPU VRAM Coordination
 - Coordinate residency across `generation`, `vision`, `blender_render`, `viewport`, and future `texture` slots via `GpuResourceManager` (`src/forge3d/hardware/gpu_manager.py`).
 - Respect `gpu_vram_reserve_mb` and user-pinned models.
