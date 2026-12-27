@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops
+from . import assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops, texture_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -293,6 +293,63 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         float(p.get("roughness", 0.45)),
         float(p.get("transmission", 0.0)),
         float(p.get("ior", 1.45)),
+    ),
+    "generate_decimated_proxy": lambda p: texture_ops.generate_decimated_proxy(
+        p["source_glb_path"],
+        p["output_glb_path"],
+        target_triangles=int(p.get("target_triangles", 70000)),
+        per_object_targets=p.get("per_object_targets"),
+        min_object_triangles=int(p.get("min_object_triangles", 250)),
+        feature_protection_zones=p.get("feature_protection_zones"),
+        socket_positions_blender=p.get("socket_positions_blender"),
+        vg_factor=float(p.get("vg_factor", 0.25)),
+        curvature_weight=float(p.get("curvature_weight", 0.25)),
+        sharp_edge_weight=float(p.get("sharp_edge_weight", 0.45)),
+        boundary_weight=float(p.get("boundary_weight", 0.75)),
+        dist_diag_glb_path=str(p.get("dist_diag_glb_path", "")),
+        heat_max_dist_ratio=float(p.get("heat_max_dist_ratio", 0.006)),
+        merge_source_vertices=bool(p.get("merge_source_vertices", True)),
+    ),
+    "unwrap_proxy_smart_uv": lambda p: texture_ops.unwrap_proxy_smart_uv(
+        p["proxy_glb_path"],
+        p["output_glb_path"],
+        resolution=int(p.get("resolution", 2048)),
+        padding_px=int(p.get("padding_px", 8)),
+        angle_limit_deg=float(p.get("angle_limit_deg", 66.0)),
+        feature_priority_zones=p.get("feature_priority_zones"),
+        priority_scale=float(p.get("priority_scale", 1.6)),
+    ),
+    "bake_high_to_low_maps": lambda p: texture_ops.bake_high_to_low_maps(
+        p["high_glb_path"],
+        p["low_uv_glb_path"],
+        p["output_dir"],
+        exported_baked_glb_path=str(p.get("exported_baked_glb_path", "")),
+        resolution=int(p.get("resolution", 2048)),
+        padding_px=int(p.get("padding_px", 8)),
+        cage_extrusion_ratio=float(p.get("cage_extrusion_ratio", 0.012)),
+        max_ray_distance_ratio=float(p.get("max_ray_distance_ratio", 0.035)),
+        ao_distance_ratio=float(p.get("ao_distance_ratio", 0.14)),
+        cavity_distance_ratio=float(p.get("cavity_distance_ratio", 0.018)),
+        ao_samples=int(p.get("ao_samples", 32)),
+        prefer_gpu=bool(p.get("prefer_gpu", True)),
+        retry_miss_threshold=float(p.get("retry_miss_threshold", 0.015)),
+        component_id_prefix=str(p.get("component_id_prefix", "")),
+    ),
+    "render_texture_proof_views": lambda p: texture_ops.render_texture_proof_views(
+        p["glb_path"],
+        p["output_dir"],
+        mode=str(p.get("mode", "clay")),
+        views=p.get("views"),
+        resolution=int(p.get("resolution", 768)),
+        normal_map_path=str(p.get("normal_map_path", "")),
+        ao_map_path=str(p.get("ao_map_path", "")),
+        per_object_maps=p.get("per_object_maps"),
+        closeup_regions=p.get("closeup_regions"),
+        articulation_overrides=p.get("articulation_overrides"),
+        fixed_bbox_min=p.get("fixed_bbox_min"),
+        fixed_bbox_max=p.get("fixed_bbox_max"),
+        file_prefix=str(p.get("file_prefix", "")),
+        transparent_bg=bool(p.get("transparent_bg", False)),
     ),
     "shutdown": _handle_shutdown,
 }

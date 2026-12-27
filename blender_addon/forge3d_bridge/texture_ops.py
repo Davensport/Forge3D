@@ -1,0 +1,1636 @@
+"""Pure bpy/bmesh/mathutils Phase 5A.1 proxy optimization, fallback UV, Cycles baking & proof rendering.
+
+Strictly zero third-party pip dependencies (stdlib + bpy + bmesh + mathutils only).
+
+Empirical Blender 5.2 notes:
+- `DecimateModifier.delimit` (SHARP/SEAM/MATERIAL/UV) does NOT affect `COLLAPSE` mode
+  (only `DISSOLVE` / planar mode). Feature preservation in `COLLAPSE` uses calibrated
+  continuous vertex-group weights (`Forge3D_DecimateProtect`) + `invert_vertex_group=True`.
+- `view_settings.view_transform = 'Raw'` is enforced whenever saving linear/non-color
+  baked maps (normals, AO, curvature, cavity, component_id, position_ws.exr, normal_ws.exr)
+  so AgX tone-mapping never corrupts data textures.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from pathlib import Path
+from typing import Any
+
+import bmesh
+import bpy
+from mathutils import Euler, Matrix, Vector
+from mathutils.bvhtree import BVHTree
+
+from . import geometry_ops, inspection_render
+
+
+def _ensure_node_tree(mat: bpy.types.Material) -> bpy.types.NodeTree:
+    nt = getattr(mat, "node_tree", None)
+    if nt is None:
+        mat.use_nodes = True
+        nt = mat.node_tree
+    return nt
+
+
+def _clear_scene_clean() -> None:
+    geometry_ops.reset_scene()
+    for grp in list(bpy.data.node_groups):
+        if grp.users == 0:
+            bpy.data.node_groups.remove(grp)
+
+
+def _world_bbox_of_objects(objs: list[bpy.types.Object]) -> tuple[Vector, Vector, float]:
+    mn = Vector((float("inf"), float("inf"), float("inf")))
+    mx = Vector((float("-inf"), float("-inf"), float("-inf")))
+    for obj in objs:
+        if obj.type != "MESH":
+            continue
+        for corner in obj.bound_box:
+            wc = obj.matrix_world @ Vector(corner)
+            mn.x = min(mn.x, wc.x)
+            mn.y = min(mn.y, wc.y)
+            mn.z = min(mn.z, wc.z)
+            mx.x = max(mx.x, wc.x)
+            mx.y = max(mx.y, wc.y)
+            mx.z = max(mx.z, wc.z)
+    if mn.x == float("inf"):
+        mn = Vector((-0.5, -0.5, -0.5))
+        mx = Vector((0.5, 0.5, 0.5))
+    diag = (mx - mn).length
+    return mn, mx, max(diag, 1e-6)
+
+
+def _obj_tri_count(obj: bpy.types.Object) -> int:
+    me = obj.data
+    me.calc_loop_triangles()
+    return len(me.loop_triangles)
+
+
+def _obj_topology_metrics(obj: bpy.types.Object) -> dict[str, Any]:
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        bmesh.ops.triangulate(bm, faces=list(bm.faces))
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        open_edges = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+        nm_edges = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+        degen = sum(1 for f in bm.faces if f.calc_area() < 1e-10)
+        comps = geometry_ops.count_connected_components(bm) if len(bm.verts) else 0
+        return {
+            "vertex_count": len(bm.verts),
+            "triangle_count": len(bm.faces),
+            "open_boundary_edges": open_edges,
+            "non_manifold_edges": nm_edges,
+            "degenerate_triangles": degen,
+            "components": comps,
+            "watertight": (open_edges == 0 and nm_edges == 0 and len(bm.faces) > 0),
+        }
+    finally:
+        bm.free()
+
+
+def _collapse_degenerates_safe(obj: bpy.types.Object, area_eps: float = 1e-10) -> int:
+    bm = bmesh.new()
+    removed = 0
+    try:
+        bm.from_mesh(obj.data)
+        bmesh.ops.triangulate(bm, faces=list(bm.faces))
+        bm.edges.ensure_lookup_table()
+        before_bd = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+        bad_faces = [f for f in bm.faces if f.calc_area() < area_eps]
+        if bad_faces:
+            bmesh.ops.dissolve_degenerate(bm, dist=1e-7, edges=list(bm.edges))
+            bm.faces.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
+            # Only remove remaining truly degenerate faces if boundary edges do not grow
+            still_bad = [f for f in bm.faces if f.calc_area() < area_eps]
+            for f in still_bad:
+                if f.is_valid:
+                    shortest = min(f.edges, key=lambda e: e.calc_length())
+                    if shortest.is_valid and not shortest.is_boundary:
+                        try:
+                            bmesh.ops.collapse(bm, edges=[shortest])
+                            removed += 1
+                        except Exception:
+                            pass
+            bm.edges.ensure_lookup_table()
+            after_bd = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+            if after_bd > before_bd:
+                # Safe revert: skip destructive collapse
+                return 0
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        bm.to_mesh(obj.data)
+        obj.data.update()
+        return removed
+    finally:
+        bm.free()
+
+
+def _build_bvh_world(obj: bpy.types.Object) -> tuple[BVHTree, bmesh.types.BMesh]:
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.triangulate(bm, faces=list(bm.faces))
+    mw = obj.matrix_world
+    for v in bm.verts:
+        v.co = mw @ v.co
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    bvh = BVHTree.FromBMesh(bm)
+    return bvh, bm
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _heat_color(t: float) -> tuple[float, float, float, float]:
+    """Map normalized [0, 1] distance -> Blue -> Cyan -> Green -> Yellow -> Red."""
+    x = max(0.0, min(1.0, float(t)))
+    if x < 0.25:
+        u = x / 0.25
+        return (0.05, 0.20 + 0.70 * u, 0.92, 1.0)
+    if x < 0.50:
+        u = (x - 0.25) / 0.25
+        return (0.05 + 0.15 * u, 0.90, 0.92 - 0.78 * u, 1.0)
+    if x < 0.75:
+        u = (x - 0.50) / 0.25
+        return (0.20 + 0.78 * u, 0.90 - 0.08 * u, 0.14, 1.0)
+    u = (x - 0.75) / 0.25
+    return (0.98, 0.82 - 0.68 * u, 0.14 - 0.06 * u, 1.0)
+
+
+def _count_pairwise_bvh_overlaps(objs: list[bpy.types.Object]) -> dict[str, int]:
+    """Count overlapping triangle pairs across independent rigid mesh objects."""
+    if len(objs) < 2:
+        return {}
+    trees: list[tuple[str, BVHTree, bmesh.types.BMesh]] = []
+    try:
+        for obj in objs:
+            tree, bm = _build_bvh_world(obj)
+            trees.append((obj.name, tree, bm))
+        overlaps: dict[str, int] = {}
+        for i in range(len(trees)):
+            for j in range(i + 1, len(trees)):
+                n1, t1, _ = trees[i]
+                n2, t2, _ = trees[j]
+                pairs = t1.overlap(t2)
+                overlaps[f"{n1}__{n2}"] = len(pairs)
+        return overlaps
+    finally:
+        for _, _, bm in trees:
+            bm.free()
+
+
+def _zone_tri_counts(
+    obj: bpy.types.Object, zones: list[dict[str, Any]]
+) -> dict[str, int]:
+    if not zones:
+        return {}
+    mw = obj.matrix_world
+    counts = {str(z.get("label", f"zone_{i}")): 0 for i, z in enumerate(zones)}
+    for poly in obj.data.polygons:
+        wc = mw @ poly.center
+        for i, z in enumerate(zones):
+            bmin = z["bounds_min"]
+            bmax = z["bounds_max"]
+            if (
+                bmin[0] <= wc.x <= bmax[0]
+                and bmin[1] <= wc.y <= bmax[1]
+                and bmin[2] <= wc.z <= bmax[2]
+            ):
+                counts[str(z.get("label", f"zone_{i}"))] += 1
+    return counts
+
+
+def _assign_protection_vertex_group(
+    obj: bpy.types.Object,
+    *,
+    zones: list[dict[str, Any]],
+    socket_positions: list[list[float]],
+    diag: float,
+    curvature_weight: float = 0.25,
+    sharp_edge_weight: float = 0.45,
+    boundary_weight: float = 0.75,
+    socket_radius_ratio: float = 0.035,
+) -> tuple[str, int]:
+    """Assign continuous calibrated protection weights (0.0 .. 0.90) to Forge3D_DecimateProtect."""
+    vg_name = "Forge3D_DecimateProtect"
+    existing = obj.vertex_groups.get(vg_name)
+    if existing is not None:
+        obj.vertex_groups.remove(existing)
+    vg = obj.vertex_groups.new(name=vg_name)
+
+    me = obj.data
+    n_verts = len(me.vertices)
+    if n_verts == 0:
+        return vg_name, 0
+
+    weights = [0.0] * n_verts
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        mw = obj.matrix_world
+
+        # Dihedral curvature & sharp mechanical edge ramp + open boundary protection
+        for e in bm.edges:
+            n_faces = len(e.link_faces)
+            if n_faces == 1:
+                w = boundary_weight
+            elif n_faces == 2:
+                ang = e.calc_face_angle(0.0)
+                deg = math.degrees(ang)
+                if deg >= 42.0:
+                    w = sharp_edge_weight
+                elif deg >= 16.0:
+                    t = (deg - 16.0) / (42.0 - 16.0)
+                    w = curvature_weight * t
+                else:
+                    w = 0.0
+            else:
+                w = boundary_weight
+            if w > 0.0:
+                for v in e.verts:
+                    if w > weights[v.index]:
+                        weights[v.index] = w
+
+        sock_vecs = [Vector(p) for p in socket_positions]
+        sock_rad = max(1e-5, diag * float(socket_radius_ratio))
+
+        for v in bm.verts:
+            idx = v.index
+            wc = mw @ v.co
+            add_w = 0.0
+            for z in zones:
+                bmin = z["bounds_min"]
+                bmax = z["bounds_max"]
+                if (
+                    bmin[0] <= wc.x <= bmax[0]
+                    and bmin[1] <= wc.y <= bmax[1]
+                    and bmin[2] <= wc.z <= bmax[2]
+                ):
+                    zw = float(z.get("weight", 0.35))
+                    if zw > add_w:
+                        add_w = zw
+            if sock_vecs:
+                for sv in sock_vecs:
+                    if (wc - sv).length <= sock_rad:
+                        add_w = max(add_w, boundary_weight)
+                        break
+            if add_w > 0.0:
+                weights[idx] = min(0.90, max(weights[idx], add_w))
+    finally:
+        bm.free()
+
+    protected_count = 0
+    for idx, w in enumerate(weights):
+        if w > 1e-4:
+            vg.add([idx], float(w), "REPLACE")
+            protected_count += 1
+    return vg_name, protected_count
+
+
+def generate_decimated_proxy(
+    source_glb_path: str,
+    output_glb_path: str,
+    *,
+    target_triangles: int = 70000,
+    per_object_targets: dict[str, int] | None = None,
+    min_object_triangles: int = 250,
+    feature_protection_zones: list[dict[str, Any]] | None = None,
+    socket_positions_blender: list[list[float]] | None = None,
+    vg_factor: float = 0.25,
+    curvature_weight: float = 0.25,
+    sharp_edge_weight: float = 0.45,
+    boundary_weight: float = 0.75,
+    dist_diag_glb_path: str = "",
+    heat_max_dist_ratio: float = 0.006,
+    merge_source_vertices: bool = True,
+) -> dict[str, Any]:
+    """Generate a non-destructive feature-weighted decimated baking proxy preserving hierarchy & sockets."""
+    t0 = time.perf_counter()
+    _clear_scene_clean()
+
+    src = Path(source_glb_path).resolve()
+    out = Path(output_glb_path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not src.exists():
+        raise FileNotFoundError(f"Master GLB not found: {src}")
+
+    geometry_ops.import_model(str(src), merge_vertices=merge_source_vertices, import_shading="NORMALS")
+    meshes = geometry_ops.get_mesh_objects()
+    if not meshes:
+        raise ValueError(f"No mesh objects found in {src}")
+    empties = [o for o in bpy.context.scene.objects if o.type == "EMPTY"]
+
+    _, _, diag = _world_bbox_of_objects(meshes)
+    zones = list(feature_protection_zones or [])
+    sock_pts = list(socket_positions_blender or [])
+
+    # Also auto-include Socket_* empty world positions for rim protection
+    for em in empties:
+        if em.name.startswith("Socket_"):
+            loc = em.matrix_world.translation
+            sock_pts.append([float(loc.x), float(loc.y), float(loc.z)])
+
+    hi_overlaps = _count_pairwise_bvh_overlaps(meshes)
+    total_hi_tris = sum(_obj_tri_count(o) for o in meshes)
+
+    # Compute per-object triangle targets (never merge rigid components!)
+    targets: dict[str, int] = {}
+    if per_object_targets:
+        for obj in meshes:
+            matched = None
+            for k, val in per_object_targets.items():
+                if k == obj.name or k.lower() in obj.name.lower():
+                    matched = int(val)
+                    break
+            hi_t = _obj_tri_count(obj)
+            targets[obj.name] = max(min_object_triangles, min(hi_t, matched if matched is not None else int(round(target_triangles * hi_t / max(1, total_hi_tris)))))
+    else:
+        for obj in meshes:
+            hi_t = _obj_tri_count(obj)
+            alloc = int(round(target_triangles * (hi_t / max(1, total_hi_tris))))
+            targets[obj.name] = max(min(hi_t, min_object_triangles), min(hi_t, alloc))
+
+    hi_bvhs: dict[str, tuple[BVHTree, bmesh.types.BMesh]] = {}
+    hi_stats: dict[str, dict[str, Any]] = {}
+    hi_zone_counts: dict[str, dict[str, int]] = {}
+    diag_copies: list[bpy.types.Object] = []
+    obj_reports: list[dict[str, Any]] = []
+    all_dists: list[float] = []
+
+    try:
+        for obj in meshes:
+            # Keep immutable high-poly BVH for exact surface distance evaluation
+            hi_bvhs[obj.name] = _build_bvh_world(obj)
+            hi_stats[obj.name] = _obj_topology_metrics(obj)
+            hi_zone_counts[obj.name] = _zone_tri_counts(obj, zones)
+
+            hi_t = hi_stats[obj.name]["triangle_count"]
+            tgt_t = targets[obj.name]
+            ratio = max(0.001, min(1.0, float(tgt_t) / max(1, hi_t)))
+
+            vg_name, prot_v_cnt = _assign_protection_vertex_group(
+                obj,
+                zones=zones,
+                socket_positions=sock_pts,
+                diag=diag,
+                curvature_weight=curvature_weight,
+                sharp_edge_weight=sharp_edge_weight,
+                boundary_weight=boundary_weight,
+            )
+
+            # Note: In Blender 5.2, DecimateModifier.delimit only applies to DISSOLVE, not COLLAPSE.
+            if ratio < 0.9999:
+                mod = obj.modifiers.new(name="Forge3D_ProxyDecimate", type="DECIMATE")
+                mod.decimate_type = "COLLAPSE"
+                mod.ratio = ratio
+                mod.use_collapse_triangulate = True
+                if prot_v_cnt > 0 and vg_factor > 0.0:
+                    mod.vertex_group = vg_name
+                    mod.invert_vertex_group = True
+                    mod.vertex_group_factor = float(vg_factor)
+                geometry_ops.apply_modifier(obj, mod.name)
+
+            degen_collapsed = _collapse_degenerates_safe(obj)
+            geometry_ops.set_smooth_shading(obj)
+
+            lo_stat = _obj_topology_metrics(obj)
+            lo_zones = _zone_tri_counts(obj, zones)
+            hi_z = hi_zone_counts[obj.name]
+            global_keep_ratio = float(lo_stat["triangle_count"]) / max(1, hi_t)
+            zone_retention: dict[str, dict[str, Any]] = {}
+            for zlabel, z_hi in hi_z.items():
+                z_lo = lo_zones.get(zlabel, 0)
+                z_keep = float(z_lo) / max(1, z_hi)
+                zone_retention[zlabel] = {
+                    "high_tris": z_hi,
+                    "proxy_tris": z_lo,
+                    "keep_ratio": round(z_keep, 4),
+                    "density_boost_vs_global": round(z_keep / max(1e-6, global_keep_ratio), 3),
+                }
+
+            # Exact BVH surface distance from every proxy vertex to high-poly master
+            hi_tree, _ = hi_bvhs[obj.name]
+            mw = obj.matrix_world
+            v_dists: list[float] = []
+            for v in obj.data.vertices:
+                wc = mw @ v.co
+                _loc, _nrm, _idx, d = hi_tree.find_nearest(wc)
+                val = float(d) if d is not None else 0.0
+                v_dists.append(val)
+            all_dists.extend(v_dists)
+            s_dists = sorted(v_dists)
+            mean_d = sum(s_dists) / max(1, len(s_dists))
+            p50 = _percentile(s_dists, 50.0)
+            p95 = _percentile(s_dists, 95.0)
+            p99 = _percentile(s_dists, 99.0)
+            dmax = s_dists[-1] if s_dists else 0.0
+
+            # Build optional vertex-color surface-distance diagnostic copy
+            if dist_diag_glb_path:
+                dup = obj.copy()
+                dup.data = obj.data.copy()
+                bpy.context.scene.collection.objects.link(dup)
+                c_attr = dup.data.color_attributes.get("DistHeat")
+                if c_attr is None:
+                    c_attr = dup.data.color_attributes.new(name="DistHeat", type="BYTE_COLOR", domain="CORNER")
+                max_ref = max(1e-6, diag * float(heat_max_dist_ratio))
+                col_flat = [0.0] * (len(dup.data.loops) * 4)
+                for li, loop in enumerate(dup.data.loops):
+                    r, g, b, a = _heat_color(v_dists[loop.vertex_index] / max_ref)
+                    base = li * 4
+                    col_flat[base] = r
+                    col_flat[base + 1] = g
+                    col_flat[base + 2] = b
+                    col_flat[base + 3] = a
+                c_attr.data.foreach_set("color", col_flat)
+                dup.data.color_attributes.active_color = c_attr
+                diag_copies.append(dup)
+
+            # Remove temporary decimation helper group before export
+            vg_rm = obj.vertex_groups.get(vg_name)
+            if vg_rm is not None:
+                obj.vertex_groups.remove(vg_rm)
+
+            obj_reports.append(
+                {
+                    "object_name": obj.name,
+                    "high_verts": hi_stats[obj.name]["vertex_count"],
+                    "high_tris": hi_t,
+                    "target_tris": tgt_t,
+                    "proxy_verts": lo_stat["vertex_count"],
+                    "proxy_tris": lo_stat["triangle_count"],
+                    "reduction_ratio": round(float(hi_t) / max(1, lo_stat["triangle_count"]), 3),
+                    "protected_verts": prot_v_cnt,
+                    "degenerates_collapsed": degen_collapsed,
+                    "new_open_boundary_edges": max(0, lo_stat["open_boundary_edges"] - hi_stats[obj.name]["open_boundary_edges"]),
+                    "new_non_manifold_edges": max(0, lo_stat["non_manifold_edges"] - hi_stats[obj.name]["non_manifold_edges"]),
+                    "proxy_open_boundary_edges": lo_stat["open_boundary_edges"],
+                    "proxy_non_manifold_edges": lo_stat["non_manifold_edges"],
+                    "proxy_degenerate_triangles": lo_stat["degenerate_triangles"],
+                    "proxy_components": lo_stat["components"],
+                    "proxy_watertight": lo_stat["watertight"],
+                    "dist_mean": round(mean_d, 6),
+                    "dist_p50": round(p50, 6),
+                    "dist_p95": round(p95, 6),
+                    "dist_p99": round(p99, 6),
+                    "dist_max": round(dmax, 6),
+                    "dist_p95_pct_diag": round(100.0 * p95 / diag, 4),
+                    "dist_max_pct_diag": round(100.0 * dmax / diag, 4),
+                    "zone_retention": zone_retention,
+                }
+            )
+
+        lo_overlaps = _count_pairwise_bvh_overlaps(meshes)
+
+        # Export optional distance heatmap diagnostic GLB (without polluting main proxy)
+        if dist_diag_glb_path and diag_copies:
+            diag_out = Path(dist_diag_glb_path).resolve()
+            diag_out.parent.mkdir(parents=True, exist_ok=True)
+            geometry_ops.ensure_object_mode()
+            geometry_ops.deselect_all()
+            for d in diag_copies:
+                d.select_set(True)
+            bpy.ops.export_scene.gltf(
+                filepath=str(diag_out),
+                export_format="GLB",
+                use_selection=True,
+                export_yup=True,
+                export_normals=True,
+                export_attributes=True,
+                export_materials="NONE",
+            )
+            for d in diag_copies:
+                bpy.data.objects.remove(d, do_unlink=True)
+            diag_copies.clear()
+
+        # Export main proxy GLB preserving hierarchy, empties, pivots & extras
+        geometry_ops.ensure_object_mode()
+        geometry_ops.deselect_all()
+        for obj in meshes:
+            obj.select_set(True)
+        for em in empties:
+            em.select_set(True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(out),
+            export_format="GLB",
+            use_selection=True,
+            export_apply=False,
+            export_yup=True,
+            export_normals=True,
+            export_texcoords=False,
+            export_extras=True,
+            export_materials="NONE",
+        )
+    finally:
+        for _, bm in hi_bvhs.values():
+            bm.free()
+
+    s_all = sorted(all_dists)
+    total_lo_tris = sum(r["proxy_tris"] for r in obj_reports)
+    total_lo_verts = sum(r["proxy_verts"] for r in obj_reports)
+    total_hi_verts = sum(r["high_verts"] for r in obj_reports)
+
+    return {
+        "source_glb": str(src),
+        "output_glb": str(out),
+        "output_size_bytes": int(out.stat().st_size),
+        "dist_diag_glb": str(Path(dist_diag_glb_path).resolve()) if dist_diag_glb_path else "",
+        "bbox_diagonal": round(diag, 6),
+        "object_count": len(meshes),
+        "socket_count": sum(1 for e in empties if e.name.startswith("Socket_")),
+        "total_high_verts": total_hi_verts,
+        "total_high_tris": total_hi_tris,
+        "total_proxy_verts": total_lo_verts,
+        "total_proxy_tris": total_lo_tris,
+        "total_reduction_ratio": round(float(total_hi_tris) / max(1, total_lo_tris), 3),
+        "dist_mean": round(sum(s_all) / max(1, len(s_all)), 6),
+        "dist_p50": round(_percentile(s_all, 50.0), 6),
+        "dist_p95": round(_percentile(s_all, 95.0), 6),
+        "dist_p99": round(_percentile(s_all, 99.0), 6),
+        "dist_max": round(s_all[-1] if s_all else 0.0, 6),
+        "dist_p95_pct_diag": round(100.0 * _percentile(s_all, 95.0) / diag, 4),
+        "dist_max_pct_diag": round(100.0 * (s_all[-1] if s_all else 0.0) / diag, 4),
+        "high_pairwise_overlaps": hi_overlaps,
+        "proxy_pairwise_overlaps": lo_overlaps,
+        "objects": obj_reports,
+        "delimit_note": (
+            "Blender 5.2 DECIMATE COLLAPSE ignores delimit flags; feature preservation uses "
+            "calibrated continuous Forge3D_DecimateProtect weights (invert_vertex_group=True)."
+        ),
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
+def unwrap_proxy_smart_uv(
+    proxy_glb_path: str,
+    output_glb_path: str,
+    *,
+    resolution: int = 2048,
+    padding_px: int = 8,
+    angle_limit_deg: float = 66.0,
+    feature_priority_zones: list[dict[str, Any]] | None = None,
+    priority_scale: float = 1.6,
+) -> dict[str, Any]:
+    """Zero-dependency Blender 5.2 Smart UV + Pack fallback preserving hierarchy & sockets."""
+    t0 = time.perf_counter()
+    _clear_scene_clean()
+    src = Path(proxy_glb_path).resolve()
+    out = Path(output_glb_path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    geometry_ops.import_model(str(src), merge_vertices=False, import_shading="NORMALS")
+
+    meshes = geometry_ops.get_mesh_objects()
+    empties = [o for o in bpy.context.scene.objects if o.type == "EMPTY"]
+    margin_norm = max(0.001, float(padding_px) / max(64.0, float(resolution)))
+    zones = list(feature_priority_zones or [])
+
+    for obj in meshes:
+        geometry_ops.ensure_object_mode()
+        geometry_ops.deselect_all()
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        if not obj.data.uv_layers:
+            obj.data.uv_layers.new(name="UVMap")
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.smart_project(
+            angle_limit=math.radians(float(angle_limit_deg)),
+            island_margin=margin_norm,
+            area_weight=0.0,
+            correct_aspect=True,
+            scale_to_bounds=False,
+        )
+        bpy.ops.uv.average_islands_scale()
+        bpy.ops.uv.pack_islands(rotate=True, margin=margin_norm)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        # Optional bounded texel boost for focal zones before re-pack
+        if zones and priority_scale > 1.01 and obj.data.uv_layers.active is not None:
+            uv_layer = obj.data.uv_layers.active.data
+            mw = obj.matrix_world
+            boosted = False
+            for poly in obj.data.polygons:
+                wc = mw @ poly.center
+                in_zone = any(
+                    z["bounds_min"][0] <= wc.x <= z["bounds_max"][0]
+                    and z["bounds_min"][1] <= wc.y <= z["bounds_max"][1]
+                    and z["bounds_min"][2] <= wc.z <= z["bounds_max"][2]
+                    for z in zones
+                )
+                if in_zone:
+                    # Scale face UV loops around face centroid
+                    cx = sum(uv_layer[li].uv.x for li in poly.loop_indices) / max(1, len(poly.loop_indices))
+                    cy = sum(uv_layer[li].uv.y for li in poly.loop_indices) / max(1, len(poly.loop_indices))
+                    for li in poly.loop_indices:
+                        u, v = uv_layer[li].uv.x, uv_layer[li].uv.y
+                        uv_layer[li].uv = (cx + (u - cx) * priority_scale, cy + (v - cy) * priority_scale)
+                    boosted = True
+            if boosted:
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.mesh.select_all(action="SELECT")
+                bpy.ops.uv.pack_islands(rotate=True, margin=margin_norm)
+                bpy.ops.object.mode_set(mode="OBJECT")
+
+    geometry_ops.ensure_object_mode()
+    geometry_ops.deselect_all()
+    for obj in meshes:
+        if not obj.data.materials:
+            mat = bpy.data.materials.get("Mat_Forge3D_UVProxy") or bpy.data.materials.new("Mat_Forge3D_UVProxy")
+            _ensure_node_tree(mat)
+            obj.data.materials.append(mat)
+        obj.select_set(True)
+    for em in empties:
+        em.select_set(True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out),
+        export_format="GLB",
+        use_selection=True,
+        export_apply=False,
+        export_yup=True,
+        export_normals=True,
+        export_texcoords=True,
+        export_tangents=True,
+        export_extras=True,
+        export_materials="EXPORT",
+    )
+    return {
+        "method": "blender_smart_uv",
+        "output_glb": str(out),
+        "output_size_bytes": int(out.stat().st_size),
+        "object_count": len(meshes),
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _configure_cycles_device(scene: bpy.types.Scene, prefer_gpu: bool = True) -> str:
+    scene.render.engine = "CYCLES"
+    if not prefer_gpu:
+        scene.cycles.device = "CPU"
+        return "CPU"
+    try:
+        addon = bpy.context.preferences.addons.get("cycles")
+        if addon is not None:
+            cp = addon.preferences
+            # Prefer CUDA over OPTIX: empirically verified faster & zero cold JIT stall/miss drop on Blender 5.2
+            for ctype in ("CUDA", "OPTIX"):
+                try:
+                    cp.compute_device_type = ctype
+                    cp.refresh_devices()
+                    has_dev = any(d.type == ctype for d in cp.devices)
+                    if has_dev:
+                        for d in cp.devices:
+                            d.use = (d.type == ctype)
+                        scene.cycles.device = "GPU"
+                        scene.cycles.use_denoising = False
+                        return ctype
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    scene.cycles.device = "CPU"
+    return "CPU"
+
+
+def _make_bake_target_image(name: str, res: int, *, alpha: bool, float_buffer: bool, colorspace: str = "Non-Color") -> bpy.types.Image:
+    old = bpy.data.images.get(name)
+    if old is not None:
+        bpy.data.images.remove(old)
+    img = bpy.data.images.new(name=name, width=res, height=res, alpha=alpha, float_buffer=float_buffer)
+    img.colorspace_settings.name = colorspace
+    return img
+
+
+def _save_image_raw(scene: bpy.types.Scene, img: bpy.types.Image, out_path: Path, *, file_format: str = "PNG", color_depth: str = "16", color_mode: str = "RGB") -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    prev_vt = scene.view_settings.view_transform
+    prev_look = scene.view_settings.look
+    prev_exp = scene.view_settings.exposure
+    prev_gam = scene.view_settings.gamma
+    prev_fmt = scene.render.image_settings.file_format
+    prev_depth = scene.render.image_settings.color_depth
+    prev_mode = scene.render.image_settings.color_mode
+    try:
+        scene.view_settings.view_transform = "Raw"
+        scene.view_settings.look = "None"
+        scene.view_settings.exposure = 0.0
+        scene.view_settings.gamma = 1.0
+        scene.render.image_settings.file_format = file_format
+        scene.render.image_settings.color_depth = color_depth
+        scene.render.image_settings.color_mode = color_mode
+        if file_format == "OPEN_EXR":
+            img.filepath_raw = str(out_path)
+            img.file_format = "OPEN_EXR"
+            img.save_render(filepath=str(out_path), scene=scene)
+        else:
+            img.save_render(filepath=str(out_path), scene=scene)
+    finally:
+        scene.view_settings.view_transform = prev_vt
+        scene.view_settings.look = prev_look
+        scene.view_settings.exposure = prev_exp
+        scene.view_settings.gamma = prev_gam
+        scene.render.image_settings.file_format = prev_fmt
+        scene.render.image_settings.color_depth = prev_depth
+        scene.render.image_settings.color_mode = prev_mode
+
+
+def _set_active_bake_node(mat: bpy.types.Material, img: bpy.types.Image) -> bpy.types.Node:
+    nt = _ensure_node_tree(mat)
+    bake_node = nt.nodes.get("_Forge3D_BakeTarget")
+    if bake_node is None:
+        bake_node = nt.nodes.new("ShaderNodeTexImage")
+        bake_node.name = "_Forge3D_BakeTarget"
+    bake_node.image = img
+    for n in nt.nodes:
+        n.select = False
+    bake_node.select = True
+    nt.nodes.active = bake_node
+    return bake_node
+
+
+def _make_emit_solid_mat(name: str, rgba: tuple[float, float, float, float]) -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Color"].default_value = rgba
+    em.inputs["Strength"].default_value = 1.0
+    nt.nodes.new("ShaderNodeBsdfPrincipled")  # unused sentinel keeps Blender happy
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _make_emit_curvature_mat(name: str) -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    geom = nt.nodes.new("ShaderNodeNewGeometry")
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    mr.clamp = True
+    mr.inputs["From Min"].default_value = 0.45
+    mr.inputs["From Max"].default_value = 0.55
+    mr.inputs["To Min"].default_value = 0.0
+    mr.inputs["To Max"].default_value = 1.0
+    nt.links.new(geom.outputs["Pointiness"], mr.inputs["Value"])
+    nt.links.new(mr.outputs["Result"], em.inputs["Color"])
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _make_emit_cavity_mat(name: str, distance: float, samples: int = 16) -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+    ao.samples = int(samples)
+    ao.inputs["Distance"].default_value = float(distance)
+    nt.links.new(ao.outputs["AO"], em.inputs["Color"])
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _make_emit_world_pos_mat(name: str) -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    geom = nt.nodes.new("ShaderNodeNewGeometry")
+    nt.links.new(geom.outputs["Position"], em.inputs["Color"])
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _make_emit_world_normal_mat(name: str) -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    geom = nt.nodes.new("ShaderNodeNewGeometry")
+    nt.links.new(geom.outputs["Normal"], em.inputs["Color"])
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _make_smooth_cage(low_obj: bpy.types.Object, extrusion: float) -> bpy.types.Object:
+    cage = low_obj.copy()
+    cage.data = low_obj.data.copy()
+    cage.name = f"_ForgeCage_{low_obj.name}"
+    bpy.context.scene.collection.objects.link(cage)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(cage.data)
+        bm.normal_update()
+        # Smooth vertex-normal extrusion prevents ray splits at hard corners
+        for v in bm.verts:
+            v.co += v.normal * float(extrusion)
+        bm.to_mesh(cage.data)
+        cage.data.update()
+    finally:
+        bm.free()
+    return cage
+
+
+def _coverage_stats(cov_img: bpy.types.Image, island_img: bpy.types.Image) -> tuple[int, int, int, float]:
+    """Compare high-poly coverage raster against low-poly UV island raster using RGB only (never alpha)."""
+    n = cov_img.size[0] * cov_img.size[1] * 4
+    cov_px = [0.0] * n
+    isl_px = [0.0] * n
+    cov_img.pixels.foreach_get(cov_px)
+    island_img.pixels.foreach_get(isl_px)
+    island_cnt = 0
+    hit_cnt = 0
+    miss_cnt = 0
+    for i in range(0, n, 4):
+        # Blender initializes bake buffers with alpha=1.0 even on cleared black gutter pixels
+        if isl_px[i] > 0.5:
+            island_cnt += 1
+            if cov_px[i] > 0.5:
+                hit_cnt += 1
+            else:
+                miss_cnt += 1
+    miss_ratio = float(miss_cnt) / max(1, island_cnt)
+    return island_cnt, hit_cnt, miss_cnt, miss_ratio
+
+
+def _deterministic_component_color(idx: int) -> tuple[float, float, float, float]:
+    palette = (
+        (0.22, 0.55, 0.88, 1.0),
+        (0.90, 0.45, 0.22, 1.0),
+        (0.25, 0.78, 0.48, 1.0),
+        (0.76, 0.34, 0.82, 1.0),
+        (0.92, 0.78, 0.24, 1.0),
+        (0.22, 0.80, 0.82, 1.0),
+        (0.86, 0.28, 0.38, 1.0),
+        (0.55, 0.68, 0.24, 1.0),
+    )
+    return palette[idx % len(palette)]
+
+
+def _sanitize_file_token(name: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in name.strip())
+    return cleaned[:48] or "component"
+
+
+def _attach_gltf_normal_ao_material(
+    obj: bpy.types.Object,
+    mat_name: str,
+    normal_path: Path,
+    ao_path: Path | None,
+) -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=mat_name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (0.68, 0.70, 0.72, 1.0)
+    bsdf.inputs["Metallic"].default_value = 0.0
+    bsdf.inputs["Roughness"].default_value = 0.52
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    n_tex = nt.nodes.new("ShaderNodeTexImage")
+    n_img = bpy.data.images.load(str(normal_path), check_existing=False)
+    n_img.colorspace_settings.name = "Non-Color"
+    n_tex.image = n_img
+    n_map = nt.nodes.new("ShaderNodeNormalMap")
+    n_map.space = "TANGENT"
+    n_map.inputs["Strength"].default_value = 1.0
+    nt.links.new(n_tex.outputs["Color"], n_map.inputs["Color"])
+    nt.links.new(n_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+    # Wire AO via glTF Material Output if supported in Blender 5.2 (keeps Base Color neutral!)
+    if ao_path is not None and ao_path.exists():
+        try:
+            ao_tex = nt.nodes.new("ShaderNodeTexImage")
+            ao_img = bpy.data.images.load(str(ao_path), check_existing=False)
+            ao_img.colorspace_settings.name = "Non-Color"
+            ao_tex.image = ao_img
+            # Check if built-in glTF Material Output node group exists in exporter
+            ng = bpy.data.node_groups.get("glTF Material Output")
+            if ng is None:
+                ng = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+                ng.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+            grp = nt.nodes.new("ShaderNodeGroup")
+            grp.node_tree = ng
+            nt.links.new(ao_tex.outputs["Color"], grp.inputs["Occlusion"])
+        except Exception:
+            pass
+
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    return mat
+
+
+def _match_high_low_pairs(
+    hi_objs: list[bpy.types.Object],
+    lo_objs: list[bpy.types.Object],
+) -> list[tuple[bpy.types.Object, bpy.types.Object]]:
+    if len(hi_objs) == 1 and len(lo_objs) == 1:
+        return [(hi_objs[0], lo_objs[0])]
+    pairs: list[tuple[bpy.types.Object, bpy.types.Object]] = []
+    used_hi: set[str] = set()
+    # First match by exact name or stripped suffix
+    for lo in lo_objs:
+        base_lo = lo.name.split(".")[0].lower()
+        found = next((h for h in hi_objs if h.name not in used_hi and h.name == lo.name), None)
+        if found is None:
+            found = next((h for h in hi_objs if h.name not in used_hi and h.name.split(".")[0].lower() == base_lo), None)
+        if found is not None:
+            pairs.append((found, lo))
+            used_hi.add(found.name)
+    # Fallback: match remaining by nearest world bbox center
+    rem_lo = [lo for lo in lo_objs if lo not in [p[1] for p in pairs]]
+    for lo in rem_lo:
+        lc = _world_bbox_of_objects([lo])[0] * 0.5 + _world_bbox_of_objects([lo])[1] * 0.5
+        cand = [h for h in hi_objs if h.name not in used_hi]
+        if not cand:
+            break
+        best = min(cand, key=lambda h: ((_world_bbox_of_objects([h])[0] * 0.5 + _world_bbox_of_objects([h])[1] * 0.5) - lc).length)
+        pairs.append((best, lo))
+        used_hi.add(best.name)
+    return pairs
+
+
+def bake_high_to_low_maps(
+    high_glb_path: str,
+    low_uv_glb_path: str,
+    output_dir: str,
+    *,
+    exported_baked_glb_path: str = "",
+    resolution: int = 2048,
+    padding_px: int = 8,
+    cage_extrusion_ratio: float = 0.012,
+    max_ray_distance_ratio: float = 0.035,
+    ao_distance_ratio: float = 0.14,
+    cavity_distance_ratio: float = 0.018,
+    ao_samples: int = 32,
+    prefer_gpu: bool = True,
+    retry_miss_threshold: float = 0.015,
+    component_id_prefix: str = "",
+) -> dict[str, Any]:
+    """Bake Normal, AO, Curvature, Cavity, Component ID, Position EXR & Normal EXR with isolated pairs."""
+    t0 = time.perf_counter()
+    _clear_scene_clean()
+    scene = bpy.context.scene
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    hi_path = Path(high_glb_path).resolve()
+    lo_path = Path(low_uv_glb_path).resolve()
+    if not hi_path.exists() or not lo_path.exists():
+        raise FileNotFoundError(f"Bake input missing: hi={hi_path.exists()} lo={lo_path.exists()}")
+
+    # Import high-poly master (merge_vertices=True for smooth un-split master normals)
+    geometry_ops.import_model(str(hi_path), merge_vertices=True, import_shading="NORMALS")
+    hi_objs = list(geometry_ops.get_mesh_objects())
+    hi_names_set = {o.name for o in hi_objs}
+    for o in hi_objs:
+        geometry_ops.set_smooth_shading(o)
+
+    # Import UV-mapped proxy (merge_vertices=False to preserve exact xatlas seam vertices & UVs!)
+    geometry_ops.import_model(str(lo_path), merge_vertices=False, import_shading="NORMALS")
+    lo_objs = [o for o in geometry_ops.get_mesh_objects() if o.name not in hi_names_set]
+    empties = [o for o in bpy.context.scene.objects if o.type == "EMPTY" and o.name.startswith("Socket_")]
+
+    pairs = _match_high_low_pairs(hi_objs, lo_objs)
+    if not pairs:
+        raise ValueError("Failed to match high-poly and low-poly objects for baking.")
+
+    device_used = _configure_cycles_device(scene, prefer_gpu=prefer_gpu)
+    fallback_triggered = False
+
+    def _run_bake_op(**kwargs: Any) -> None:
+        nonlocal device_used, fallback_triggered
+        try:
+            bpy.ops.object.bake(**kwargs)
+        except Exception:
+            if device_used != "CPU":
+                scene.cycles.device = "CPU"
+                device_used = "CPU"
+                fallback_triggered = True
+                bpy.ops.object.bake(**kwargs)
+            else:
+                raise
+
+    _, _, global_diag = _world_bbox_of_objects(hi_objs)
+    # Hide unused empties from render
+    for em in empties:
+        em.hide_render = True
+
+    component_results: list[dict[str, Any]] = []
+    # Deduplicate low empties created during double import (keep proxy's Socket_* empties only)
+    for idx, (hi, lo) in enumerate(pairs):
+        comp_tok = _sanitize_file_token(component_id_prefix or lo.name)
+        comp_dir = out_root / comp_tok if len(pairs) > 1 else out_root
+        comp_dir.mkdir(parents=True, exist_ok=True)
+        _, _, comp_diag = _world_bbox_of_objects([lo])
+        local_diag = max(comp_diag, global_diag * 0.15)
+
+        cage_ext = max(1e-5, local_diag * float(cage_extrusion_ratio))
+        max_ray = max(cage_ext * 1.5, local_diag * float(max_ray_distance_ratio))
+        ao_dist = max(1e-4, local_diag * float(ao_distance_ratio))
+        cav_dist = max(1e-4, local_diag * float(cavity_distance_ratio))
+
+        # STRICT COMPONENT ISOLATION: hide every other mesh object during this pair's bake
+        for o in hi_objs + lo_objs:
+            o.hide_render = (o not in (hi, lo))
+            o.hide_viewport = False
+
+        # Ensure low has active UV layer & working bake material
+        if not lo.data.uv_layers:
+            raise ValueError(f"Low-poly proxy object '{lo.name}' has no UV layer.")
+        work_mat = bpy.data.materials.new(name=f"_ForgeWorkBake_{idx}")
+        _ensure_node_tree(work_mat)
+        lo.data.materials.clear()
+        lo.data.materials.append(work_mat)
+
+        # Save white emit helper materials
+        mat_white = _make_emit_solid_mat(f"_ForgeWhite_{idx}", (1.0, 1.0, 1.0, 1.0))
+        mat_curv = _make_emit_curvature_mat(f"_ForgeCurv_{idx}")
+        mat_cav = _make_emit_cavity_mat(f"_ForgeCav_{idx}", distance=cav_dist, samples=min(24, max(8, ao_samples // 2)))
+        mat_cid = _make_emit_solid_mat(f"_ForgeCID_{idx}", _deterministic_component_color(idx))
+        mat_pos = _make_emit_world_pos_mat(f"_ForgePos_{idx}")
+        mat_nrm = _make_emit_world_normal_mat(f"_ForgeNrm_{idx}")
+
+        def _set_hi_mat(m: bpy.types.Material) -> None:
+            hi.data.materials.clear()
+            hi.data.materials.append(m)
+
+        # Build UV island occupancy raster (proxy self-bake white, margin=0)
+        lo_isl_img = _make_bake_target_image(f"_isl_{idx}", resolution, alpha=True, float_buffer=False)
+        _set_hi_mat(mat_white)
+        lo.data.materials[0] = mat_white
+        _set_active_bake_node(mat_white, lo_isl_img)
+        geometry_ops.ensure_object_mode()
+        geometry_ops.deselect_all()
+        lo.select_set(True)
+        bpy.context.view_layer.objects.active = lo
+        scene.cycles.samples = 1
+        scene.render.bake.use_selected_to_active = False
+        scene.render.bake.use_clear = True
+        scene.render.bake.margin = 0
+        _run_bake_op(type="EMIT")
+        lo.data.materials[0] = work_mat
+
+        # Coverage check + bounded 1 retry with expanded cage extrusion
+        retry_count = 0
+        best_cov_ratio = -1.0
+        best_cov_stats = (0, 0, 0, 1.0)
+        best_cage_ext = cage_ext
+        best_max_ray = max_ray
+        cov_img = _make_bake_target_image(f"_cov_{idx}", resolution, alpha=True, float_buffer=False)
+        _set_hi_mat(mat_white)
+
+        for attempt in range(2):
+            cur_ext = cage_ext if attempt == 0 else cage_ext * 1.65
+            cur_ray = max_ray if attempt == 0 else max_ray * 1.75
+            cage_obj = _make_smooth_cage(lo, cur_ext)
+            try:
+                cage_obj.hide_render = True
+                _set_active_bake_node(work_mat, cov_img)
+                geometry_ops.deselect_all()
+                hi.select_set(True)
+                lo.select_set(True)
+                bpy.context.view_layer.objects.active = lo
+                scene.cycles.samples = 1
+                scene.render.bake.use_selected_to_active = True
+                scene.render.bake.use_cage = True
+                scene.render.bake.cage_object = cage_obj
+                scene.render.bake.cage_extrusion = cur_ext
+                scene.render.bake.max_ray_distance = cur_ray
+                scene.render.bake.use_clear = True
+                scene.render.bake.margin = 0
+                _run_bake_op(type="EMIT")
+                isl_cnt, hit_cnt, miss_cnt, miss_ratio = _coverage_stats(cov_img, lo_isl_img)
+                cov_ratio = 1.0 - miss_ratio
+                if cov_ratio > best_cov_ratio:
+                    best_cov_ratio = cov_ratio
+                    best_cov_stats = (isl_cnt, hit_cnt, miss_cnt, miss_ratio)
+                    best_cage_ext = cur_ext
+                    best_max_ray = cur_ray
+                if miss_ratio <= retry_miss_threshold:
+                    break
+                retry_count += 1
+            finally:
+                scene.render.bake.cage_object = None
+                bpy.data.objects.remove(cage_obj, do_unlink=True)
+
+        # Safety guard: if GPU bake returned suspiciously low coverage, retry coverage on CPU
+        if device_used != "CPU" and best_cov_ratio < 0.85:
+            scene.cycles.device = "CPU"
+            device_used = "CPU"
+            fallback_triggered = True
+            cage_fb = _make_smooth_cage(lo, best_cage_ext)
+            try:
+                cage_fb.hide_render = True
+                _set_active_bake_node(work_mat, cov_img)
+                geometry_ops.deselect_all()
+                hi.select_set(True)
+                lo.select_set(True)
+                bpy.context.view_layer.objects.active = lo
+                scene.cycles.samples = 1
+                scene.render.bake.use_selected_to_active = True
+                scene.render.bake.use_cage = True
+                scene.render.bake.cage_object = cage_fb
+                scene.render.bake.cage_extrusion = best_cage_ext
+                scene.render.bake.max_ray_distance = best_max_ray
+                scene.render.bake.use_clear = True
+                scene.render.bake.margin = 0
+                bpy.ops.object.bake(type="EMIT")
+                isl_cnt, hit_cnt, miss_cnt, miss_ratio = _coverage_stats(cov_img, lo_isl_img)
+                best_cov_ratio = 1.0 - miss_ratio
+                best_cov_stats = (isl_cnt, hit_cnt, miss_cnt, miss_ratio)
+                retry_count += 1
+            finally:
+                scene.render.bake.cage_object = None
+                bpy.data.objects.remove(cage_fb, do_unlink=True)
+
+        cov_path = comp_dir / "coverage_mask.png"
+        isl_path = comp_dir / "uv_island_mask.png"
+        _save_image_raw(scene, cov_img, cov_path, file_format="PNG", color_depth="8", color_mode="RGBA")
+        _save_image_raw(scene, lo_isl_img, isl_path, file_format="PNG", color_depth="8", color_mode="RGBA")
+
+        # Bake final maps using best smooth cage
+        cage_final = _make_smooth_cage(lo, best_cage_ext)
+        maps_out: dict[str, str] = {
+            "coverage_mask": str(cov_path),
+            "uv_island_mask": str(isl_path),
+        }
+        try:
+            cage_final.hide_render = True
+            geometry_ops.deselect_all()
+            hi.select_set(True)
+            lo.select_set(True)
+            bpy.context.view_layer.objects.active = lo
+            scene.render.bake.use_selected_to_active = True
+            scene.render.bake.use_cage = True
+            scene.render.bake.cage_object = cage_final
+            scene.render.bake.cage_extrusion = best_cage_ext
+            scene.render.bake.max_ray_distance = best_max_ray
+            scene.render.bake.use_clear = True
+            scene.render.bake.margin = int(padding_px)
+            scene.render.bake.margin_type = "ADJACENT_FACES"
+
+            # 1. Tangent-space Normal (OpenGL +X/+Y/+Z -> native Godot 4.x!)
+            nrm_img = _make_bake_target_image(f"_nrm_{idx}", resolution, alpha=False, float_buffer=True)
+            _set_active_bake_node(work_mat, nrm_img)
+            scene.cycles.samples = 1
+            scene.render.bake.normal_space = "TANGENT"
+            scene.render.bake.normal_r = "POS_X"
+            scene.render.bake.normal_g = "POS_Y"
+            scene.render.bake.normal_b = "POS_Z"
+            _run_bake_op(type="NORMAL")
+            nrm_path = comp_dir / "normal_tangent.png"
+            _save_image_raw(scene, nrm_img, nrm_path, file_format="PNG", color_depth="16", color_mode="RGB")
+            maps_out["normal_tangent"] = str(nrm_path)
+            bpy.data.images.remove(nrm_img)
+
+            # 2. Ambient Occlusion (isolated component — zero closed-lid shadow bleed!)
+            ao_img = _make_bake_target_image(f"_ao_{idx}", resolution, alpha=False, float_buffer=True)
+            _set_active_bake_node(work_mat, ao_img)
+            scene.cycles.samples = int(ao_samples)
+            # Configure world AO distance via cavity/AO shader emit for deterministic distance control
+            ao_mat = _make_emit_cavity_mat(f"_ForgeAO_{idx}", distance=ao_dist, samples=min(32, max(8, ao_samples)))
+            _set_hi_mat(ao_mat)
+            _run_bake_op(type="EMIT")
+            ao_path = comp_dir / "ao.png"
+            _save_image_raw(scene, ao_img, ao_path, file_format="PNG", color_depth="16", color_mode="BW")
+            maps_out["ao"] = str(ao_path)
+            bpy.data.images.remove(ao_img)
+
+            # 3. Curvature (Pointiness emit)
+            curv_img = _make_bake_target_image(f"_curv_{idx}", resolution, alpha=False, float_buffer=True)
+            _set_active_bake_node(work_mat, curv_img)
+            _set_hi_mat(mat_curv)
+            scene.cycles.samples = 1
+            _run_bake_op(type="EMIT")
+            curv_path = comp_dir / "curvature.png"
+            _save_image_raw(scene, curv_img, curv_path, file_format="PNG", color_depth="16", color_mode="BW")
+            maps_out["curvature"] = str(curv_path)
+            bpy.data.images.remove(curv_img)
+
+            # 4. Cavity (short-radius crevice AO)
+            cav_img = _make_bake_target_image(f"_cav_{idx}", resolution, alpha=False, float_buffer=True)
+            _set_active_bake_node(work_mat, cav_img)
+            _set_hi_mat(mat_cav)
+            scene.cycles.samples = max(8, ao_samples // 2)
+            _run_bake_op(type="EMIT")
+            cav_path = comp_dir / "cavity.png"
+            _save_image_raw(scene, cav_img, cav_path, file_format="PNG", color_depth="16", color_mode="BW")
+            maps_out["cavity"] = str(cav_path)
+            bpy.data.images.remove(cav_img)
+
+            # 5. Geometric Component ID mask (NOT invented semantic materials)
+            cid_img = _make_bake_target_image(f"_cid_{idx}", resolution, alpha=False, float_buffer=False)
+            _set_active_bake_node(work_mat, cid_img)
+            _set_hi_mat(mat_cid)
+            scene.cycles.samples = 1
+            _run_bake_op(type="EMIT")
+            cid_path = comp_dir / "component_id.png"
+            _save_image_raw(scene, cid_img, cid_path, file_format="PNG", color_depth="8", color_mode="RGB")
+            maps_out["component_id"] = str(cid_path)
+            bpy.data.images.remove(cid_img)
+
+            # 6. UV-space World Position (32-bit float EXR for Phase 5A.2 ref projection)
+            pos_img = _make_bake_target_image(f"_pos_{idx}", resolution, alpha=True, float_buffer=True)
+            _set_active_bake_node(work_mat, pos_img)
+            _set_hi_mat(mat_pos)
+            scene.cycles.samples = 1
+            _run_bake_op(type="EMIT")
+            pos_path = comp_dir / "position_ws.exr"
+            _save_image_raw(scene, pos_img, pos_path, file_format="OPEN_EXR", color_depth="32", color_mode="RGBA")
+            maps_out["position_ws_exr"] = str(pos_path)
+            bpy.data.images.remove(pos_img)
+
+            # 7. UV-space World Normal (32-bit float EXR for Phase 5A.2 ref projection)
+            wnrm_img = _make_bake_target_image(f"_wnrm_{idx}", resolution, alpha=True, float_buffer=True)
+            _set_active_bake_node(work_mat, wnrm_img)
+            _set_hi_mat(mat_nrm)
+            scene.cycles.samples = 1
+            _run_bake_op(type="EMIT")
+            wnrm_path = comp_dir / "normal_ws.exr"
+            _save_image_raw(scene, wnrm_img, wnrm_path, file_format="OPEN_EXR", color_depth="32", color_mode="RGBA")
+            maps_out["normal_ws_exr"] = str(wnrm_path)
+            bpy.data.images.remove(wnrm_img)
+        finally:
+            scene.render.bake.cage_object = None
+            bpy.data.objects.remove(cage_final, do_unlink=True)
+            bpy.data.images.remove(cov_img)
+            bpy.data.images.remove(lo_isl_img)
+
+        # Bind clean glTF-compatible material (normal + AO) onto proxy object
+        _attach_gltf_normal_ao_material(lo, f"Mat_{comp_tok}", Path(maps_out["normal_tangent"]), Path(maps_out["ao"]))
+
+        isl_cnt, hit_cnt, miss_cnt, miss_ratio = best_cov_stats
+        component_results.append(
+            {
+                "component_name": lo.name,
+                "high_object_name": hi.name,
+                "component_dir": str(comp_dir),
+                "resolution": int(resolution),
+                "padding_px": int(padding_px),
+                "cage_extrusion": round(best_cage_ext, 6),
+                "max_ray_distance": round(best_max_ray, 6),
+                "ao_distance": round(ao_dist, 6),
+                "cavity_distance": round(cav_dist, 6),
+                "uv_island_pixels": isl_cnt,
+                "hit_pixels": hit_cnt,
+                "missed_ray_pixels": miss_cnt,
+                "coverage_pct": round(100.0 * (1.0 - miss_ratio), 3),
+                "missed_ray_pct": round(100.0 * miss_ratio, 3),
+                "retry_count": retry_count,
+                "component_id_color_rgba": list(_deterministic_component_color(idx)),
+                "maps": maps_out,
+            }
+        )
+
+    # Export baked normal-mapped proxy GLB preserving exact triangulation, split normals & MikkTSpace tangents
+    out_glb = ""
+    if exported_baked_glb_path:
+        glb_p = Path(exported_baked_glb_path).resolve()
+        glb_p.parent.mkdir(parents=True, exist_ok=True)
+        geometry_ops.ensure_object_mode()
+        geometry_ops.deselect_all()
+        for lo in lo_objs:
+            lo.hide_render = False
+            lo.hide_viewport = False
+            lo.select_set(True)
+        for em in empties:
+            em.hide_render = False
+            em.select_set(True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(glb_p),
+            export_format="GLB",
+            use_selection=True,
+            export_apply=False,
+            export_yup=True,
+            export_texcoords=True,
+            export_normals=True,
+            export_tangents=True,
+            export_materials="EXPORT",
+            export_extras=True,
+            export_image_format="AUTO",
+        )
+        out_glb = str(glb_p)
+
+    return {
+        "device_used": device_used,
+        "gpu_to_cpu_fallback": fallback_triggered,
+        "resolution": int(resolution),
+        "padding_px": int(padding_px),
+        "ao_samples": int(ao_samples),
+        "component_count": len(component_results),
+        "components": component_results,
+        "exported_baked_glb": out_glb,
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _make_uv_checker_material(name: str = "_ForgeProof_UVChecker") -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Roughness"].default_value = 0.55
+
+    # Crisp procedural high-contrast color UV checker image
+    img = bpy.data.images.get("_ForgeUVCheckerImg")
+    if img is None:
+        sz = 1024
+        img = bpy.data.images.new("_ForgeUVCheckerImg", width=sz, height=sz, alpha=False)
+        px = [0.0] * (sz * sz * 4)
+        grid = 16
+        cell = sz // grid
+        quad_colors = (
+            (0.20, 0.52, 0.85),  # blue
+            (0.24, 0.72, 0.45),  # green
+            (0.88, 0.54, 0.18),  # amber
+            (0.72, 0.30, 0.62),  # magenta
+        )
+        for y in range(sz):
+            gy = y // cell
+            border_y = (y % cell) < 2 or (y % cell) >= cell - 2
+            for x in range(sz):
+                gx = x // cell
+                border_x = (x % cell) < 2 or (x % cell) >= cell - 2
+                idx = (y * sz + x) * 4
+                if border_x or border_y:
+                    r, g, b = 0.08, 0.09, 0.11
+                else:
+                    light = ((gx + gy) % 2) == 0
+                    qr = (gx // 8) + 2 * (gy // 8)
+                    cr, cg, cb = quad_colors[qr % 4]
+                    if light:
+                        r, g, b = 0.72 * cr + 0.28, 0.72 * cg + 0.28, 0.72 * cb + 0.28
+                    else:
+                        r, g, b = 0.48 * cr + 0.08, 0.48 * cg + 0.08, 0.48 * cb + 0.08
+                px[idx] = r
+                px[idx + 1] = g
+                px[idx + 2] = b
+                px[idx + 3] = 1.0
+        img.pixels.foreach_set(px)
+
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return mat
+
+
+def _make_vertex_color_heat_material(name: str = "_ForgeProof_DistHeat", attr_name: str = "DistHeat") -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Strength"].default_value = 1.0
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = attr_name
+    nt.links.new(attr.outputs["Color"], em.inputs["Color"])
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _make_normal_ao_proof_material(
+    name: str,
+    normal_path: str = "",
+    ao_path: str = "",
+    use_ao: bool = False,
+) -> bpy.types.Material:
+    mat = bpy.data.materials.new(name=name)
+    nt = _ensure_node_tree(mat)
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Roughness"].default_value = 0.46
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.48
+    base_col = (0.58, 0.59, 0.62, 1.0)
+    if use_ao and ao_path and Path(ao_path).exists():
+        ao_tex = nt.nodes.new("ShaderNodeTexImage")
+        ao_img = bpy.data.images.load(str(Path(ao_path).resolve()), check_existing=False)
+        ao_img.colorspace_settings.name = "Non-Color"
+        ao_tex.image = ao_img
+        mix = nt.nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        mix.inputs["Factor"].default_value = 0.85
+        mix.inputs[6].default_value = base_col
+        nt.links.new(ao_tex.outputs["Color"], mix.inputs[7])
+        nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+    else:
+        bsdf.inputs["Base Color"].default_value = base_col
+    if normal_path and Path(normal_path).exists():
+        n_tex = nt.nodes.new("ShaderNodeTexImage")
+        n_img = bpy.data.images.load(str(Path(normal_path).resolve()), check_existing=False)
+        n_img.colorspace_settings.name = "Non-Color"
+        n_tex.image = n_img
+        n_map = nt.nodes.new("ShaderNodeNormalMap")
+        n_map.space = "TANGENT"
+        n_map.inputs["Strength"].default_value = 1.0
+        nt.links.new(n_tex.outputs["Color"], n_map.inputs["Color"])
+        nt.links.new(n_map.outputs["Normal"], bsdf.inputs["Normal"])
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return mat
+
+
+def _setup_studio_lights(scene: bpy.types.Scene, target: Vector, dist: float) -> list[bpy.types.Object]:
+    """Use crisp distance-independent 5-SUN sculptural rig matching inspection_render.py."""
+    _ = target, dist
+    return inspection_render._setup_studio_lighting(scene, scene.collection)
+
+
+def render_texture_proof_views(
+    glb_path: str,
+    output_dir: str,
+    *,
+    mode: str = "clay",
+    views: list[str] | None = None,
+    resolution: int = 768,
+    normal_map_path: str = "",
+    ao_map_path: str = "",
+    per_object_maps: dict[str, dict[str, str]] | None = None,
+    closeup_regions: list[dict[str, Any]] | None = None,
+    articulation_overrides: dict[str, list[float]] | None = None,
+    fixed_bbox_min: list[float] | None = None,
+    fixed_bbox_max: list[float] | None = None,
+    file_prefix: str = "",
+    transparent_bg: bool = False,
+    bg_color: tuple[float, float, float] = (0.11, 0.12, 0.14),
+) -> dict[str, Any]:
+    """Render high-contrast frozen-camera studio proof views & macro close-ups."""
+    t0 = time.perf_counter()
+    _clear_scene_clean()
+    out_dir = Path(output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    geometry_ops.import_model(str(Path(glb_path).resolve()), merge_vertices=(mode == "clay" or mode == "wireframe"), import_shading="NORMALS")
+
+    meshes = geometry_ops.get_mesh_objects()
+    if not meshes:
+        raise ValueError(f"No mesh objects in {glb_path}")
+    for o in meshes:
+        geometry_ops.set_smooth_shading(o)
+
+    # Apply optional rigid articulation overrides (supports optional world hinge pivot!)
+    if articulation_overrides:
+        for obj in meshes:
+            for key, spec in articulation_overrides.items():
+                if key.lower() in obj.name.lower():
+                    if isinstance(spec, dict):
+                        degs = spec.get("euler_deg", [0.0, 0.0, 0.0])
+                        piv = Vector(spec.get("pivot", [0.0, 0.0, 0.0]))
+                    else:
+                        degs = spec
+                        piv = obj.matrix_world.translation.copy()
+                    rot_m = Euler((math.radians(degs[0]), math.radians(degs[1]), math.radians(degs[2])), "XYZ").to_matrix().to_4x4()
+                    pivot_xf = Matrix.Translation(piv) @ rot_m @ Matrix.Translation(-piv)
+                    obj.matrix_world = pivot_xf @ obj.matrix_world
+        bpy.context.view_layer.update()
+
+    # Assign material according to proof mode
+    if mode == "uv_checker":
+        mat = _make_uv_checker_material()
+        for o in meshes:
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+    elif mode == "surface_distance":
+        for idx, o in enumerate(meshes):
+            ca_name = o.data.color_attributes[0].name if (o.data.color_attributes and len(o.data.color_attributes) > 0) else "DistHeat"
+            mat = _make_vertex_color_heat_material(f"_ForgeProof_DistHeat_{idx}", attr_name=ca_name)
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+    elif mode == "wireframe":
+        mat = inspection_render._make_wireframe_material()
+        for o in meshes:
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+    elif mode in ("normal_only", "normal_ao"):
+        use_ao = (mode == "normal_ao")
+        for idx, o in enumerate(meshes):
+            np_path = normal_map_path
+            ap_path = ao_map_path
+            if per_object_maps:
+                for k, mdict in per_object_maps.items():
+                    if k == o.name or k.lower() in o.name.lower():
+                        np_path = mdict.get("normal_tangent", np_path)
+                        ap_path = mdict.get("ao", ap_path)
+                        break
+            mat = _make_normal_ao_proof_material(f"_ProofNrm_{idx}", np_path, ap_path, use_ao=use_ao)
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+    else:
+        mat = inspection_render._make_clay_material()
+        for o in meshes:
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x = int(resolution)
+    scene.render.resolution_y = int(resolution)
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = bool(transparent_bg)
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA" if transparent_bg else "RGB"
+    scene.view_settings.view_transform = "AgX"
+    scene.view_settings.look = "None"
+    scene.view_settings.exposure = 0.0
+
+    world = scene.world or bpy.data.worlds.new("_FP_World")
+    scene.world = world
+    wnt = getattr(world, "node_tree", None)
+    if wnt is None:
+        world.use_nodes = True
+        wnt = world.node_tree
+    bg = next((n for n in wnt.nodes if n.type == "BACKGROUND"), None)
+    if bg is not None:
+        bg.inputs["Color"].default_value = (*bg_color, 1.0)
+        bg.inputs["Strength"].default_value = 0.35
+
+    if fixed_bbox_min and fixed_bbox_max:
+        bmin = Vector(fixed_bbox_min)
+        bmax = Vector(fixed_bbox_max)
+    else:
+        bmin, bmax, _ = _world_bbox_of_objects(meshes)
+    center = (bmin + bmax) * 0.5
+    extent = max(bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z, 0.2)
+    dist = extent * 2.2
+
+    _setup_studio_lights(scene, center, dist)
+
+    cam_data = bpy.data.cameras.new("_FP_Cam")
+    cam_data.type = "ORTHO"
+    cam_data.clip_start = 0.001
+    cam_data.clip_end = dist * 20.0
+    cam_obj = bpy.data.objects.new("_FP_Cam", cam_data)
+    scene.collection.objects.link(cam_obj)
+    scene.camera = cam_obj
+
+    prefix = f"{file_prefix}_" if file_prefix else ""
+    rendered: dict[str, str] = {}
+
+    # 1. Full-asset canonical views
+    for vname in (views or ["front", "back", "left", "right", "front_left_3q"]):
+        pos, euler = inspection_render._view_pose(vname, center, dist)
+        cam_obj.location = pos
+        if euler is not None:
+            cam_obj.rotation_euler = euler
+        else:
+            cam_obj.rotation_euler = (center - pos).to_track_quat("-Z", "Y").to_euler()
+        cam_data.ortho_scale = extent * 1.18
+        out_png = out_dir / f"{prefix}{mode}_{vname}.png"
+        scene.render.filepath = str(out_png)
+        bpy.ops.render.render(write_still=True)
+        rendered[vname] = str(out_png)
+
+    # 2. Macro close-up regions
+    for reg in (closeup_regions or []):
+        rname = _sanitize_file_token(str(reg.get("name", "closeup")))
+        rbmin = Vector(reg["bbox_min"])
+        rbmax = Vector(reg["bbox_max"])
+        rc = (rbmin + rbmax) * 0.5
+        rext = max(rbmax.x - rbmin.x, rbmax.y - rbmin.y, rbmax.z - rbmin.z, 0.05)
+        rdist = max(dist, rext * 4.5)
+        cam_data.ortho_scale = rext * float(reg.get("margin", 1.25))
+        for vname in (reg.get("views") or ["front", "front_left_3q"]):
+            pos, euler = inspection_render._view_pose(vname, rc, rdist)
+            cam_obj.location = pos
+            if euler is not None:
+                cam_obj.rotation_euler = euler
+            else:
+                cam_obj.rotation_euler = (rc - pos).to_track_quat("-Z", "Y").to_euler()
+            out_png = out_dir / f"{prefix}{mode}_cu_{rname}_{vname}.png"
+            scene.render.filepath = str(out_png)
+            bpy.ops.render.render(write_still=True)
+            rendered[f"cu_{rname}_{vname}"] = str(out_png)
+
+    return {
+        "mode": mode,
+        "resolution": int(resolution),
+        "renders": rendered,
+        "bbox_min": [round(bmin.x, 5), round(bmin.y, 5), round(bmin.z, 5)],
+        "bbox_max": [round(bmax.x, 5), round(bmax.y, 5), round(bmax.z, 5)],
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+    }

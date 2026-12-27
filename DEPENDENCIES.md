@@ -31,6 +31,7 @@
 | `Pillow` | `>=10.4` | `13.0.0` | Reference image I/O, alpha, thumbnails |
 | `pydantic` | `>=2.7,<3.0` | `2.14.4` | Structured schema & IPC parameter validation |
 | `psutil` | `>=6.0` | `7.2.2` | CPU/RAM telemetry & PID-scoped process control |
+| `xatlas` | `>=0.0.11` | `0.0.11` *(MIT, `cp313` `win_amd64`, `207 kB`)* | Fast automatic UV chart parameterization & packing (Phase 5A.1) |
 | `pytest` *(dev)* | `>=8.0` | `9.2.0` | Automated unit & Blender integration tests |
 | `pytest-qt` *(dev)* | `>=4.4` | `4.5.0` | Offscreen PySide6 widget smoke testing |
 

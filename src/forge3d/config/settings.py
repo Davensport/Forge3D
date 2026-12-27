@@ -25,6 +25,11 @@ def get_app_data_dir() -> Path:
     return base
 
 
+def is_isolated_config_dir() -> bool:
+    """Return True when FORGE3D_CONFIG_DIR redirects config/logs away from user APPDATA."""
+    return bool(os.environ.get("FORGE3D_CONFIG_DIR"))
+
+
 def get_settings_path() -> Path:
     return get_app_data_dir() / "settings.json"
 
@@ -83,9 +88,21 @@ class AppSettings(BaseModel):
         "bounded_auto_verified",
     ] = Field(default="suggest_only")
     refinement_max_disk_mb: int = Field(default=1024, ge=128, le=16384)
+    # Phase 5A texturing & external validation config
+    godot_executable: str = Field(default="")
+    default_texture_resolution: int = Field(default=2048, ge=512, le=4096)
+    prefer_cycles_gpu: bool = Field(default=True)
     window_geometry_b64: str = Field(default="")
     window_state_b64: str = Field(default="")
     recent_projects: list[str] = Field(default_factory=list)
+
+    def resolve_godot_executable(self) -> Path | None:
+        """Return configured Godot executable path if present on disk (never auto-installs)."""
+        raw = self.godot_executable.strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        return p if p.exists() and p.is_file() else None
 
     def resolve_ai_worker_python(self) -> Path:
         """Return configured AI worker python executable or default <repo>/.venv-ai/Scripts/python.exe."""

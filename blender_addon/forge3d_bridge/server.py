@@ -115,7 +115,14 @@ def _handle_client(conn: socket.socket) -> None:
 
             pending = _PendingCommand(req)
             _CMD_QUEUE.put(pending)
-            completed = pending.done.wait(timeout=115.0)
+            long_tools = {
+                "bake_high_to_low_maps",
+                "generate_decimated_proxy",
+                "render_texture_proof_views",
+                "unwrap_proxy_smart_uv",
+            }
+            wait_s = 900.0 if req.get("tool") in long_tools else 115.0
+            completed = pending.done.wait(timeout=wait_s)
             if not completed:
                 send_frame(
                     conn,

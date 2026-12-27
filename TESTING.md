@@ -36,6 +36,8 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase4c1_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: persistent `render_bridge` matching subprocess cameras & silhouettes, and tangential Taubin `relax_and_smooth_region` preserving locked region & sharp box |
 | `tests/test_phase4d_unit.py` | unit + `ui` | 7 tests: paired contour-shift detection (`contour_deviation`, never blind trim), 4 approval modes & AI-only hard block, non-bypassable `can_accept` & stale invalidation, branching timeline/return-to-original preserving history & restart persistence, conflict detection & disconnect recovery, `RefineWorkspacePanel` offscreen UI interactions |
 | `tests/test_phase4d_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: `Forge3D_Refined` sync/conflict block/pull preserving `UserKeepCube`, and `ManagedRenderWorker` safe boundary-only recycling |
+| `tests/test_phase5a1_unit.py` | unit | 5 tests: `FORGE3D_CONFIG_DIR` isolation & `godot_executable`, `promote_project_to_permanent` external relocation & path rewriting, `xatlas 0.0.11` MIT license & multi-node unwrap audit, `ToolRegistry` Phase 5A.1 schemas, and cache-key / honest rigid-vs-merged invalidation |
+| `tests/test_phase5a1_blender_integration.py` | `blender` | 2 real Blender 5.2 + Godot 4.7.2 tests: continuous feature-weighted `DECIMATE`, `xatlas` + Smart UV fallback, Cycles `CUDA` 7-map high-to-low bake (`normal_tangent`, `ao`, `curvature`, `cavity`, `component_id`, `position_ws.exr`, `normal_ws.exr`), OpenGL `Y+` verification, rigid 2-part isolated bake, and live headless Godot 4.7.2 import smoke |
 
 ## 2. Permanent 4-Tier Testing Efficiency Workflow
 
@@ -482,3 +484,14 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 
 - **Real-GPU UI Badge Proof**: `gl_ready=True, last_gl_error=0, accept_enabled=True`, `'Safety Gate: PASSED (13: 13 pass · 0 warn · 0 fail · 0 unv)'` over live `334,401v / 668,818t` Scout master.
 - **Standalone Data-Driven Report**: `milestone45b2_proof/milestone45b2_report.html` (`7.47 MB`, base64-embedded cross-sections, 3-part visual separation, 6-angle Scout close-ups, 4.5B.1 vs 4.5B.2 comparisons, Drake C2 regression, and real-GPU UI screenshot).
+
+## 15. Milestone 5A.1 Permanent Archival, Proxy Optimization, `xatlas` UV & Cycles Baking Verification (2026-12-26)
+
+- **Tier 1 + Tier 2 (`tests/test_phase5a1_unit.py` + `tests/test_phase5a1_blender_integration.py`)**: **`7 passed in 17.49s`**.
+- **Tier 4 Offscreen Full Regression Suite**: **`161 passed, 1 skipped in 157.50s`**.
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 6.38s`**.
+- **Real-World Validation (`scripts/run_phase5a1_validation.py`, `558.9s`, `all_originals_sha256_intact=True` across `215` watched files, `orphaned_processes=[]`)**:
+  - **Drake C2 (`2,374,432t`)**: `35k` (`67.8×`, `sil_iou=0.99627`, `p95=0.044%`), **`70k [RECOMMENDED]`** (`33.9×`, `sil_iou=0.99721`, `p95=0.029%`, `1.26 MB`), `120k` (`19.8×`, `sil_iou=0.99761`, `p95=0.020%`, `2.16 MB`). `xatlas 4K`: `46.5%` pack (`626` islands, `ov=0.0007%`, `degen=0`, `13.5s`). Cycles `4K CUDA`: **`99.993%` true RGB cov** (`563` miss, `111.7s`, `2,650 MiB` VRAM). Godot `4.7.2`: `structural_glb_ok=True`, `godot_engine_import_ok=True`, `0` errors.
+  - **Scout Human (`668,818t`)**: `48,000t` (`13.9×`, `sil_iou=0.99621`, `p95=0.023%`), `xatlas 2K`: `50.5%` pack (`489` islands, `ov=0.0048%`), Cycles `2K CUDA`: **`99.993%` true RGB cov** (`152` miss, `49.5s`).
+  - **Treasure Chest Modular (`620,740t`)**: `11,998t` rigid split (`5,533`/`4,123`/`2,342t`, `sil_iou=0.99741`), `xatlas 2K`: `53.0%` mean pack (3 independent UV spaces), isolated Cycles `2K CUDA` (`50.8s`, **`99.901%–99.969%`** true RGB cov), `0°/35°/70°` lid articulation & lock swap (`11,199t`). Godot `4.7.2`: `structural_glb_ok=True`, `godot_engine_import_ok=True`, `3` meshes, `3` normal mats, `0` errors.
+- **Standalone Embedded Report**: `milestone5a1_proof/milestone5a1_report.html` (`3.21 MB`, bright 5-`SUN` studio lighting, matched cameras, close-ups, wireframes, `DistHeat` heatmaps, UV layouts/checkers, baked maps, and true RGB coverage diagnostics).

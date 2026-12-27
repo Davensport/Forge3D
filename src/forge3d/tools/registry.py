@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -381,6 +381,67 @@ class ToolRegistry:
         return validated.model_dump()
 
 
+class GenerateDecimatedProxyParams(BaseModel):
+    source_glb_path: str
+    output_glb_path: str
+    target_triangles: int = Field(default=70000, ge=100, le=2000000)
+    per_object_targets: dict[str, int] | None = None
+    min_object_triangles: int = Field(default=250, ge=20, le=500000)
+    feature_protection_zones: list[dict[str, Any]] | None = None
+    socket_positions_blender: list[list[float]] | None = None
+    vg_factor: float = Field(default=0.25, ge=0.0, le=5.0)
+    curvature_weight: float = Field(default=0.25, ge=0.0, le=0.9)
+    sharp_edge_weight: float = Field(default=0.45, ge=0.0, le=0.9)
+    boundary_weight: float = Field(default=0.75, ge=0.0, le=0.95)
+    dist_diag_glb_path: str = ""
+    heat_max_dist_ratio: float = Field(default=0.006, gt=0.0001, le=0.25)
+    merge_source_vertices: bool = True
+
+
+class UnwrapProxySmartUvParams(BaseModel):
+    proxy_glb_path: str
+    output_glb_path: str
+    resolution: int = Field(default=2048, ge=256, le=8192)
+    padding_px: int = Field(default=8, ge=1, le=64)
+    angle_limit_deg: float = Field(default=66.0, ge=15.0, le=89.0)
+    feature_priority_zones: list[dict[str, Any]] | None = None
+    priority_scale: float = Field(default=1.6, ge=1.0, le=4.0)
+
+
+class BakeHighToLowMapsParams(BaseModel):
+    high_glb_path: str
+    low_uv_glb_path: str
+    output_dir: str
+    exported_baked_glb_path: str = ""
+    resolution: int = Field(default=2048, ge=256, le=4096)
+    padding_px: int = Field(default=8, ge=1, le=64)
+    cage_extrusion_ratio: float = Field(default=0.012, gt=0.0001, le=0.25)
+    max_ray_distance_ratio: float = Field(default=0.035, gt=0.0005, le=0.5)
+    ao_distance_ratio: float = Field(default=0.14, gt=0.005, le=2.0)
+    cavity_distance_ratio: float = Field(default=0.018, gt=0.001, le=0.5)
+    ao_samples: int = Field(default=32, ge=4, le=256)
+    prefer_gpu: bool = True
+    retry_miss_threshold: float = Field(default=0.015, ge=0.0, le=0.5)
+    component_id_prefix: str = ""
+
+
+class RenderTextureProofViewsParams(BaseModel):
+    glb_path: str
+    output_dir: str
+    mode: Literal["clay", "wireframe", "uv_checker", "normal_only", "normal_ao", "surface_distance"] = "clay"
+    views: list[str] | None = None
+    resolution: int = Field(default=768, ge=128, le=2048)
+    normal_map_path: str = ""
+    ao_map_path: str = ""
+    per_object_maps: dict[str, dict[str, str]] | None = None
+    closeup_regions: list[dict[str, Any]] | None = None
+    articulation_overrides: dict[str, Any] | None = None
+    fixed_bbox_min: list[float] | None = None
+    fixed_bbox_max: list[float] | None = None
+    file_prefix: str = ""
+    transparent_bg: bool = False
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default Forge3D tool registry with Phase 1 active tools and future schemas."""
     reg = ToolRegistry()
@@ -681,6 +742,34 @@ def build_default_tool_registry() -> ToolRegistry:
             category=ToolCategory.PROJECT,
             description="Gracefully shut down the Forge3D-owned Blender bridge process.",
             params_model=EmptyParams,
+        ),
+        ToolDefinition(
+            name="generate_decimated_proxy",
+            category=ToolCategory.MATERIALS,
+            description="Generate a non-destructive feature-weighted decimated baking proxy preserving rigid hierarchy & sockets.",
+            phase_target="Phase 5A.1",
+            params_model=GenerateDecimatedProxyParams,
+        ),
+        ToolDefinition(
+            name="unwrap_proxy_smart_uv",
+            category=ToolCategory.MATERIALS,
+            description="Blender 5.2 Smart UV + Pack fallback unwrap for optimized proxy meshes.",
+            phase_target="Phase 5A.1",
+            params_model=UnwrapProxySmartUvParams,
+        ),
+        ToolDefinition(
+            name="bake_high_to_low_maps",
+            category=ToolCategory.MATERIALS,
+            description="Bake isolated high-to-low Cycles maps (Normal, AO, Curvature, Cavity, Component ID, Pos/Nrm EXR).",
+            phase_target="Phase 5A.1",
+            params_model=BakeHighToLowMapsParams,
+        ),
+        ToolDefinition(
+            name="render_texture_proof_views",
+            category=ToolCategory.INSPECTION,
+            description="Render frozen-camera studio proof views (clay, wireframe, UV checker, normal, normal+AO, distance).",
+            phase_target="Phase 5A.1",
+            params_model=RenderTextureProofViewsParams,
         ),
     ]
     for t in active_tools:
