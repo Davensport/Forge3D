@@ -26,6 +26,7 @@ from forge3d.components.schemas import (
     SeamIntegrationSpec,
     Transform3D,
 )
+from forge3d.components.exporter import parse_glb_json_chunk
 from forge3d.core.models import new_id, utc_now_iso
 from forge3d.inspection.geometry import inspect_glb_attributes
 from forge3d.refinement.sandbox import compute_file_sha256
@@ -159,11 +160,26 @@ class AssemblyService:
                 "host_interface_diameter": float(sock.interface_radius * 2.0),
                 "fit_spec": fs.model_dump(mode="json"),
                 "explicit_transform": explicit_transform.model_dump(mode="json") if explicit_transform else None,
-                "original_extracted_glb_path": str(ghost_p) if (ghost_p is not None and ghost_p.is_file()) else "",
+                # NEVER bake Original_Ghost into fitted_preview.glb (prevents double-head / 4-horn previews).
+                # Ghost overlay is exposed strictly via FitPreviewRecord.ghost_original_glb_rel_path.
+                "original_extracted_glb_path": "",
                 "fitted_preview_glb_path": str(prev_out),
                 "export_normals": self._component_export_normals(host_p),
             },
         )
+        # Guardrail: verify fitted_preview.glb contains strictly Host_Base + Candidate_Fitted (no stale ghost/dups)
+        if prev_out.exists():
+            gltf = parse_glb_json_chunk(prev_out)
+            mesh_nodes = [
+                str(n.get("name") or "")
+                for n in (gltf.get("nodes") or [])
+                if n.get("mesh") is not None
+            ]
+            if any("ghost" in nm.lower() for nm in mesh_nodes) or len(mesh_nodes) != 2:
+                raise RuntimeError(
+                    f"Fitted preview GLB duplicate/ghost guard failed — expected 2 mesh nodes "
+                    f"(Host_Base, Candidate_Fitted), got {mesh_nodes}"
+                )
         new_xf = Transform3D.model_validate(res["computed_transform"])
         if node.fit_transform is not None:
             node.fit_history.append(node.fit_transform.model_copy(deep=True))
@@ -368,11 +384,19 @@ class AssemblyService:
         )
 
     def accept_seam_preview(self, graph: AssemblyGraph, preview: FitPreviewRecord) -> Path:
-        """Promote an accepted Mode 2 seam preview atomically (blocks failed/unverified checks)."""
+        """Promote an accepted Mode 2 seam preview atomically (blocks failed/unverified/empty checks)."""
         rep = preview.safety_report
-        if rep is None or not rep.overall_passed:
-            reasons = [c.name + ":" + c.status for c in (rep.checks if rep else []) if c.status in ("failed", "unverified")]
-            raise ValueError(f"Cannot accept seam assembly — mandatory safety checks failed/unverified: {reasons}")
+        if rep is None or not rep.checks:
+            raise ValueError("Cannot accept seam assembly — mandatory safety report is missing or empty (unverified).")
+        blocking = [
+            f"{c.name}:{c.status} ({c.detail or c.value})"
+            for c in rep.checks
+            if c.status in ("failed", "unverified")
+        ]
+        if blocking or not rep.overall_passed or rep.failed_count > 0 or rep.unverified_count > 0:
+            raise ValueError(
+                f"Cannot accept seam assembly — mandatory safety checks failed/unverified: {blocking}"
+            )
         src = resolve_project_path(self.mgr.project, preview.preview_glb_rel_path)
         if not src.exists():
             raise FileNotFoundError(f"Preview mesh missing: {src}")

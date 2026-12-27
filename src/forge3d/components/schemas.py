@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from forge3d.core.models import AssetCategory, new_id, utc_now_iso
 from forge3d.inspection.schemas import ReferenceProvenance
@@ -26,6 +26,7 @@ ComponentSourceType = Literal["extracted", "generated_regional", "imported", "pr
 CandidateSourceType = Literal["generated_regional", "imported_external", "extracted_original"]
 ComponentStatus = Literal["draft", "cleaned", "fitted", "integrated", "textured", "archived"]
 FloatingAction = Literal["keep_primary", "inspect_detail", "candidate_micro_speck"]
+SafetyOverallStatus = Literal["passed", "passed_with_warnings", "failed", "unverified"]
 
 
 class Transform3D(BaseModel):
@@ -245,10 +246,20 @@ class SafetyCheckResult(BaseModel):
 
 
 class AssemblySafetyReport(BaseModel):
-    """Comprehensive Mode 1 / Mode 2 assembly safety & quality verification report."""
+    """Comprehensive Mode 1 / Mode 2 assembly safety & quality verification report.
+
+    The post-validation hook always recomputes counts and overall_status directly from
+    `checks` so callers or persisted payloads can never spoof a clean pass.
+    """
 
     overall_passed: bool = False
+    overall_status: SafetyOverallStatus = "unverified"
     has_unverified: bool = False
+    passed_count: int = 0
+    warning_count: int = 0
+    failed_count: int = 0
+    unverified_count: int = 0
+    total_count: int = 0
     checks: list[SafetyCheckResult] = Field(default_factory=list)
     measured_boundary_host: BoundaryMetrics | None = None
     measured_boundary_candidate: BoundaryMetrics | None = None
@@ -259,9 +270,37 @@ class AssemblySafetyReport(BaseModel):
     assembled_face_count: int = 0
     peak_rss_mb: float = 0.0
     elapsed_seconds: float = 0.0
+    diagnostic_summary: dict[str, Any] = Field(default_factory=dict)
     subjective_visual_review_note: str = (
         "Automated geometry checks do NOT replace human visual review of silhouette, proportion, and style."
     )
+
+    @model_validator(mode="after")
+    def _recompute_status_from_checks(self) -> "AssemblySafetyReport":
+        p = sum(1 for c in self.checks if c.status == "passed")
+        w = sum(1 for c in self.checks if c.status == "warning")
+        f = sum(1 for c in self.checks if c.status == "failed")
+        u = sum(1 for c in self.checks if c.status == "unverified")
+        tot = len(self.checks)
+        self.passed_count = p
+        self.warning_count = w
+        self.failed_count = f
+        self.unverified_count = u
+        self.total_count = tot
+        self.has_unverified = u > 0
+        if f > 0:
+            self.overall_status = "failed"
+            self.overall_passed = False
+        elif u > 0 or tot == 0:
+            self.overall_status = "unverified"
+            self.overall_passed = False
+        elif w > 0:
+            self.overall_status = "passed_with_warnings"
+            self.overall_passed = True
+        else:
+            self.overall_status = "passed"
+            self.overall_passed = True
+        return self
 
 
 class CandidatePrepSpec(BaseModel):

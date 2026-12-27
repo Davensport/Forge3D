@@ -450,3 +450,20 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 | Real-GPU desktop UI capture (RTX 4070 Ti SUPER) | PASS | `gl_ready=True, last_gl_error=0, mode_sync_verified=True`; live `2.42M`-tri Drake + `-70°` Chest lid pivot displayed in OpenGL 3.3 Core |
 
 - **Standalone Embedded Report**: `milestone45b_proof/milestone45b_report.html` (`9.25 MB`, all studio clay renders, wireframe diagnostics, contact sheets, and real-GPU desktop UI screenshots base64-embedded).
+
+## 13. Milestone 4.5B.1 Localized Seam Quality Hardening & Safety Gate Integrity Verification (2026-12-26)
+
+- **Tier 1 (`tests/test_phase45b1_unit.py` + `test_phase45b_unit.py`)**: **`13 passed in 1.42s`** (4-state anti-spoofing validator, Accept blocking missing/empty/failed/unverified, `preview_fit` duplicate-ghost guard, UI 5-count badge + disabled Accept).
+- **Tier 2 (`tests/test_phase45b1_seam_integration.py` + `test_phase45b_blender_integration.py`)**: **`4 passed in 13.62s`** (6-case synthetic seam matrix: equal, 5× unequal, irregular jittered, offset+tilted, narrow-to-wide, curved organic flare; deep collision rejection; C1→C2→C1 candidate-switch 2-node guard).
+- **Tier 4 Offscreen Full Regression Suite**: **`152 passed, 1 skipped in 160.16s`**.
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.36s`**.
+- **Tier 3 Disposable-Copy Before/After Validation (`scripts/run_phase45b1_validation.py`, `all_originals_sha256_intact=True` across `216` watched files, `orphaned_processes=[]`, zero AI/Chest regeneration)**:
+
+| Asset | 4.5B → 4.5B.1 Status | Open / NM | Confirmed SI | Inverted | Slivers (`AR > 16`) | Max AR | Internal Dihedral | Protected / Outside Disp |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Drake C2** | `PASSED` *(bug)* → **`PASSED_WITH_WARNINGS (12p/1w/0f/0u)`** | `0 / 0` | `53` BVH → **`0`** | `4` → **`0`** | `61.4%` → **`0.0%`** | `1,629.74` → **`8.84`** | `179.9°` → `113.5°` (junc `50.2°`) | `0.000000 / 0.000000` |
+| **Drake C1** | `PASSED` *(bug)* → **`PASSED_WITH_WARNINGS (12p/1w/0f/0u)`** | `0 / 0` | `158` BVH → **`0`** | `16` → **`0`** | `65.1%` → **`0.0%`** | `1,320.73` → **`6.54`** | `179.9°` → **`88.1°`** (junc `68.7°`) | `0.000000 / 0.000000` |
+| **Scout** | `PASSED` *(bug)* → **`FAILED (12p/0w/1f/0u)`** *(Accept blocked)* | `0 / 0` | `100` BVH → **`0`** | `5` → **`0`** | `30.8%` → **`0.9%`** | `556.61` → `196.75` | `179.9°` → **`69.7°`** (PASS) | `0.000000 / 0.000000` |
+
+- **Four-Horn Root-Cause Fix**: `c2_fit_preview.glb` nodes `['Candidate_Fitted', 'Host_Base', 'Original_Ghost']` (`3` nodes) → `['Candidate_Fitted', 'Host_Base']` (`2` nodes).
+- **Standalone Data-Driven Report**: `milestone45b1_proof/milestone45b1_report.html` (`8.28 MB`).

@@ -864,27 +864,47 @@ class ComponentsPanel(QWidget):
     def update_safety_report(self, report: AssemblySafetyReport | None) -> None:
         if report is None:
             self.safety_badge_lbl.setText("Safety Gate: Not Run")
+            self.safety_badge_lbl.setToolTip("Run 'Preview Seam' to execute all mandatory checks.")
             self.safety_badge_lbl.setStyleSheet(
                 f"background:#23272D; border:1px solid {TEXT_MUTED}; border-radius:6px; "
                 f"padding:2px 6px; font-size:7.3pt; color:{TEXT_MUTED};"
             )
+            self.accept_asm_btn.setEnabled(False)
             return
         n_pass = sum(1 for c in report.checks if c.status == "passed")
+        n_warn = sum(1 for c in report.checks if c.status == "warning")
         n_fail = sum(1 for c in report.checks if c.status == "failed")
         n_unv = sum(1 for c in report.checks if c.status == "unverified")
-        if report.overall_passed and n_unv == 0 and n_fail == 0:
-            col, bg, head = ACCENT_EMERALD, "#1A2D24", "PASSED"
-        elif n_fail > 0:
+        n_tot = len(report.checks)
+        if n_fail > 0:
             col, bg, head = "#E05252", "#3A1D1D", "FAILED"
-        else:
+            can_accept = False
+        elif n_unv > 0 or n_tot == 0:
             col, bg, head = WARN_AMBER, "#2D2514", "UNVERIFIED"
+            can_accept = False
+        elif n_warn > 0:
+            col, bg, head = WARN_AMBER, "#2D2514", "PASSED WITH WARNINGS"
+            can_accept = True
+        else:
+            col, bg, head = ACCENT_EMERALD, "#1A2D24", "PASSED"
+            can_accept = True
+
         self.safety_badge_lbl.setText(
-            f"Safety Gate: {head} ({n_pass} pass, {n_fail} fail, {n_unv} unverified)"
+            f"Safety Gate: {head} ({n_tot}: {n_pass} pass · {n_warn} warn · {n_fail} fail · {n_unv} unv)"
+        )
+        non_pass = [
+            f"[{c.status.upper()}] {c.name}: {c.value} (thresh: {c.threshold}) — {c.detail}"
+            for c in report.checks
+            if c.status != "passed"
+        ]
+        self.safety_badge_lbl.setToolTip(
+            "\n".join(non_pass) if non_pass else "All mandatory safety checks passed cleanly."
         )
         self.safety_badge_lbl.setStyleSheet(
             f"background:{bg}; border:1px solid {col}; border-radius:6px; "
             f"padding:2px 6px; font-size:7.3pt; color:{col};"
         )
+        self.accept_asm_btn.setEnabled(can_accept)
 
     def set_clearance_info(self, text: str) -> None:
         self.clearance_lbl.setText(text)

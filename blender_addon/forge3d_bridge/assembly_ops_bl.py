@@ -21,6 +21,7 @@ import bmesh
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.geometry import intersect_ray_tri
 
 from .component_ops import (
     _audit_connected_components_bm,
@@ -460,8 +461,24 @@ def fit_component_to_socket(
     bm_cw.free()
 
     bvh_stats = _bvh_overlap_and_gap_stats(host_obj, cand_obj)
+    # Signed axial separation along socket normal: positive = candidate sits clear above host rim
+    bm_hw = bmesh.new()
+    bm_hw.from_mesh(host_obj.data)
+    h_bd_local = _measure_boundary_loops_bm(bm_hw, host_obj.matrix_world)
+    bm_hw.free()
+    host_ctr_w = Vector(tuple(h_bd_local["interface_centroid_blender"])) if h_bd_local["boundary_edge_count"] > 0 else sock_pos
+    cand_ctr_w = Vector(tuple(cand_bd_world["interface_centroid_blender"])) if cand_bd_world["boundary_edge_count"] > 0 else (cand_obj.matrix_world @ cand_anchor)
+    h_min_w, h_max_w = _world_aabb(host_obj)
+    c_min_w, c_max_w = _world_aabb(cand_obj)
+    host_body_ctr_w = 0.5 * (h_min_w + h_max_w)
+    cand_body_ctr_w = 0.5 * (c_min_w + c_max_w)
+    sock_norm_out = sock_norm.copy()
+    if (cand_body_ctr_w - host_body_ctr_w).dot(sock_norm_out) < 0.0:
+        sock_norm_out = -sock_norm_out
+    signed_axial_sep = float((cand_ctr_w - host_ctr_w).dot(sock_norm_out))
 
-    # Export non-destructive fitted preview GLB (Host + Fitted Candidate + optional Ghost Original)
+    # Export non-destructive fitted preview GLB — strictly Host_Base + Candidate_Fitted ONLY.
+    # NEVER bake Original_Ghost into fitted_preview.glb (prevents double-head / four-horn artifacts).
     out_prev = ""
     if fitted_preview_glb_path:
         host_obj.data.materials.clear()
@@ -469,14 +486,6 @@ def fit_component_to_socket(
         cand_obj.data.materials.clear()
         cand_obj.data.materials.append(_make_flat_mat("Mat_F3D_CandidateFit", (0.20, 0.78, 0.70, 1.0), 0.44))
         export_objs = [host_obj, cand_obj]
-        if original_extracted_glb_path and Path(original_extracted_glb_path).exists():
-            ghost_obj = _import_glb_as_single_mesh(original_extracted_glb_path, "Original_Ghost")
-            ghost_mat = _make_flat_mat("Mat_F3D_OriginalGhost", (0.95, 0.70, 0.25, 0.35), 0.5)
-            if hasattr(ghost_mat, "blend_method"):
-                ghost_mat.blend_method = "BLEND"
-            ghost_obj.data.materials.clear()
-            ghost_obj.data.materials.append(ghost_mat)
-            export_objs.append(ghost_obj)
 
         out = Path(fitted_preview_glb_path).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -503,6 +512,7 @@ def fit_component_to_socket(
         "host_boundary_world": host_bd_world,
         "candidate_boundary_world": cand_bd_world,
         "common_coord_boundary_ratio": ratio,
+        "signed_axial_separation": round(signed_axial_sep, 5),
         "collision_stats": bvh_stats,
         "fitted_preview_glb_path": out_prev,
         "candidate_aabb_world": [[round(float(x), 5) for x in v] for v in _world_aabb(cand_obj)],
@@ -795,13 +805,557 @@ def _taubin_smooth_weighted(bm: bmesh.types.BMesh, weights: dict[int, float], pa
             deltas: dict[int, Vector] = {}
             for vi in active_ids:
                 v = bm.verts[vi]
-                nbs = [e.other_vert(v) for e in v.link_edges]
+                if not v.is_valid:
+                    continue
+                nbs = [e.other_vert(v) for e in v.link_edges if e.other_vert(v).is_valid]
                 if not nbs:
                     continue
                 avg = sum((nb.co for nb in nbs), Vector((0.0, 0.0, 0.0))) / len(nbs)
                 deltas[vi] = (avg - v.co) * (lam * weights[vi])
             for vi, d in deltas.items():
-                bm.verts[vi].co += d
+                if vi < len(bm.verts) and bm.verts[vi].is_valid:
+                    bm.verts[vi].co += d
+
+
+def _loop_arclength_params(coords: list[Vector]) -> tuple[list[float], float]:
+    """Return normalized cumulative arc-length parameters s in [0, 1) and total perimeter."""
+    n = len(coords)
+    if n == 0:
+        return [], 0.0
+    cum = [0.0]
+    for i in range(n):
+        d = (coords[(i + 1) % n] - coords[i]).length
+        cum.append(cum[-1] + d)
+    perim = cum[-1]
+    if perim < 1e-12:
+        return [i / max(1, n) for i in range(n)], 0.0
+    return [cum[i] / perim for i in range(n)], perim
+
+
+def _sample_closed_polyline(coords: list[Vector], s_vals: list[float], s_q: float) -> Vector:
+    """Linear periodic interpolation on a closed polyline parametrized by s in [0, 1)."""
+    n = len(coords)
+    if n == 0:
+        return Vector((0.0, 0.0, 0.0))
+    if n == 1:
+        return coords[0].copy()
+    sq = s_q % 1.0
+    # Binary search interval [s_vals[lo], s_vals[hi]]
+    lo, hi = 0, n - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if s_vals[mid] <= sq:
+            lo = mid
+        else:
+            hi = mid - 1
+    i0 = lo
+    i1 = (i0 + 1) % n
+    s0 = s_vals[i0]
+    s1 = s_vals[i1] if i1 > 0 else 1.0
+    span = s1 - s0
+    if span < 1e-12:
+        return coords[i0].copy()
+    t = max(0.0, min(1.0, (sq - s0) / span))
+    return coords[i0].lerp(coords[i1], t)
+
+
+def _optimal_cyclic_shift(
+    coords_a: list[Vector],
+    s_a: list[float],
+    coords_b: list[Vector],
+    s_b: list[float],
+    m_samples: int = 64,
+) -> float:
+    """Find arc-length shift delta_s in [0, 1) minimizing L2 distance between aligned loops."""
+    pts_a = [_sample_closed_polyline(coords_a, s_a, k / m_samples) for k in range(m_samples)]
+    pts_b = [_sample_closed_polyline(coords_b, s_b, k / m_samples) for k in range(m_samples)]
+    best_shift = 0
+    best_cost = float("inf")
+    for sh in range(m_samples):
+        cost = 0.0
+        for k in range(m_samples):
+            d = pts_a[k] - pts_b[(k + sh) % m_samples]
+            cost += d.length_squared
+            if cost >= best_cost:
+                break
+        if cost < best_cost:
+            best_cost = cost
+            best_shift = sh
+    return best_shift / m_samples
+
+
+def _estimate_loop_tangents(
+    loop_verts: list[bmesh.types.BMVert],
+    advance_dir: Vector,
+    smooth_passes: int = 3,
+) -> list[Vector]:
+    """Estimate smooth outward-advancing surface tangents from interior 1-ring neighbors."""
+    n = len(loop_verts)
+    loop_set = {v.index for v in loop_verts}
+    tangents: list[Vector] = []
+    for v in loop_verts:
+        acc = Vector((0.0, 0.0, 0.0))
+        cnt = 0
+        for e in v.link_edges:
+            ov = e.other_vert(v)
+            if ov.index not in loop_set:
+                dv = v.co - ov.co
+                ln = dv.length
+                if ln > 1e-8:
+                    acc += dv / ln
+                    cnt += 1
+        t = (acc / cnt) if cnt > 0 else advance_dir.copy()
+        if t.length < 1e-6:
+            t = advance_dir.copy()
+        else:
+            t.normalize()
+        # Blend lightly with advance_dir and enforce monotonic forward progression
+        t = (t * 0.55 + advance_dir * 0.45)
+        if t.length < 1e-6:
+            t = advance_dir.copy()
+        t.normalize()
+        dot_n = t.dot(advance_dir)
+        if dot_n < 0.35:
+            t = (t + advance_dir * (0.35 - dot_n + 0.15)).normalized()
+        tangents.append(t)
+
+    # Circularly smooth tangent field so loft transitions stay ridge-free
+    for _ in range(smooth_passes):
+        nxt: list[Vector] = []
+        for i in range(n):
+            avg = tangents[(i - 1) % n] * 0.25 + tangents[i] * 0.5 + tangents[(i + 1) % n] * 0.25
+            if avg.length < 1e-6:
+                avg = advance_dir.copy()
+            nxt.append(avg.normalized())
+        tangents = nxt
+    return tangents
+
+
+def _condition_boundary_edges(
+    bm: bmesh.types.BMesh,
+    loop_verts: list[bmesh.types.BMVert],
+    l_target: float,
+    hard_locked_verts: set[bmesh.types.BMVert],
+) -> tuple[int, int]:
+    """Eliminate bisect micro-edges & overly long spans strictly on one open boundary loop.
+
+    Uses live BMVert identity (never stale integer indices) across collapse/split operations.
+    Never collapses protected vertices or destroys manifold topology.
+    """
+    collapsed = 0
+    split = 0
+    min_len = l_target * 0.45
+    max_len = l_target * 1.90
+    loop_vset: set[bmesh.types.BMVert] = {v for v in loop_verts if v.is_valid}
+
+    # 0. Triangulate any quads/n-gons created by bisect_plane along the open boundary loop
+    # so the manifold-safe triangle collapse pass never skips non-triangle rim faces.
+    rim_ngons = list({
+        f for v in loop_vset
+        for f in v.link_faces if f.is_valid and len(f.verts) > 3
+    })
+    if rim_ngons:
+        bmesh.ops.triangulate(bm, faces=rim_ngons, quad_method="BEAUTY", ngon_method="BEAUTY")
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bm.verts.index_update()
+        bm.edges.index_update()
+        bm.faces.index_update()
+
+    # 1. Iterative micro-edge collapse (strictly boundary-only, preserving >= 24 verts per loop)
+    for _ in range(8):
+        loop_vset = {v for v in loop_vset if v.is_valid}
+        if len(loop_vset) <= 24:
+            break
+        short_edges: list[bmesh.types.BMEdge] = []
+        seen_e: set[bmesh.types.BMEdge] = set()
+        for v in loop_vset:
+            for e in v.link_edges:
+                if e in seen_e or not e.is_valid or len(e.link_faces) != 1:
+                    continue
+                seen_e.add(e)
+                v0, v1 = e.verts[0], e.verts[1]
+                if v0 in hard_locked_verts or v1 in hard_locked_verts:
+                    continue
+                if v0 not in loop_vset or v1 not in loop_vset:
+                    continue
+                if e.calc_length() < min_len:
+                    short_edges.append(e)
+        if not short_edges:
+            break
+        short_edges.sort(key=lambda ed: ed.calc_length())
+        used_verts: set[bmesh.types.BMVert] = set()
+        batch: list[bmesh.types.BMEdge] = []
+        for e in short_edges:
+            v0, v1 = e.verts[0], e.verts[1]
+            if v0 in used_verts or v1 in used_verts:
+                continue
+            f_inc = e.link_faces[0]
+            if len(f_inc.verts) != 3:
+                continue
+            if any(ed != e and len(ed.link_faces) == 1 for ed in f_inc.edges):
+                continue
+            used_verts.add(v0)
+            used_verts.add(v1)
+            batch.append(e)
+            if len(loop_vset) - len(batch) <= 24:
+                break
+        if not batch:
+            break
+        res = bmesh.ops.collapse(bm, edges=batch, uvs=False)
+        collapsed += len(batch)
+        # Note: bmesh.ops.collapse keeps surviving verts inside loop_vset (dead ones filtered next iter)
+        for g in ((res or {}).get("geom") or []):
+            if isinstance(g, bmesh.types.BMVert) and g.is_valid:
+                loop_vset.add(g)
+        if len(batch) < 2:
+            break
+
+    # 2. Split overly long boundary edges so adjacent ring spacing stays uniform
+    for _ in range(2):
+        loop_vset = {v for v in loop_vset if v.is_valid}
+        long_edges: list[bmesh.types.BMEdge] = []
+        seen_le: set[bmesh.types.BMEdge] = set()
+        for v in loop_vset:
+            for e in v.link_edges:
+                if e in seen_le or not e.is_valid or len(e.link_faces) != 1:
+                    continue
+                seen_le.add(e)
+                v0, v1 = e.verts[0], e.verts[1]
+                if v0 in loop_vset and v1 in loop_vset and v0 not in hard_locked_verts and v1 not in hard_locked_verts:
+                    if e.calc_length() > max_len:
+                        long_edges.append(e)
+        if not long_edges:
+            break
+        sub_res = bmesh.ops.subdivide_edges(bm, edges=long_edges, cuts=1, use_grid_fill=False)
+        split += len(long_edges)
+        for g in ((sub_res or {}).get("geom") or []):
+            if isinstance(g, bmesh.types.BMVert) and g.is_valid:
+                loop_vset.add(g)
+        adj_faces = list({
+            g for g in ((sub_res or {}).get("geom") or [])
+            if isinstance(g, bmesh.types.BMFace) and g.is_valid and len(g.verts) > 3
+        })
+        if adj_faces:
+            bmesh.ops.triangulate(bm, faces=adj_faces, quad_method="BEAUTY", ngon_method="BEAUTY")
+
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
+    return collapsed, split
+
+
+def _stitch_rings_arclength(
+    bm: bmesh.types.BMesh,
+    ring_a: list[bmesh.types.BMVert],
+    s_a: list[float],
+    ring_b: list[bmesh.types.BMVert],
+    s_b: list[float],
+) -> list[bmesh.types.BMFace]:
+    """Arc-length-parametrized monotone triangle zipper with zero index-ratio phase drift."""
+    na, nb = len(ring_a), len(ring_b)
+    sa_ext = s_a + [1.0]
+    sb_ext = s_b + [1.0]
+    ia, ib = 0, 0
+    created: list[bmesh.types.BMFace] = []
+    while ia < na or ib < nb:
+        a0 = ring_a[ia % na]
+        a1 = ring_a[(ia + 1) % na]
+        b0 = ring_b[ib % nb]
+        b1 = ring_b[(ib + 1) % nb]
+        if ia == na:
+            tri = (a0, b1, b0)
+            ib += 1
+        elif ib == nb:
+            tri = (a0, a1, b0)
+            ia += 1
+        else:
+            # Prefer advancing the side whose next arc-length parameter lags less,
+            # breaking ties by shorter diagonal length for high triangle quality.
+            d_a = (a1.co - b0.co).length_squared
+            d_b = (a0.co - b1.co).length_squared
+            pa_nxt = sa_ext[ia + 1]
+            pb_nxt = sb_ext[ib + 1]
+            if pa_nxt < pb_nxt - 0.015:
+                advance_a = True
+            elif pb_nxt < pa_nxt - 0.015:
+                advance_a = False
+            else:
+                advance_a = d_a <= d_b
+            if advance_a:
+                tri = (a0, a1, b0)
+                ia += 1
+            else:
+                tri = (a0, b1, b0)
+                ib += 1
+        if tri[0] == tri[1] or tri[1] == tri[2] or tri[0] == tri[2]:
+            continue
+        try:
+            created.append(bm.faces.new(tri))
+        except ValueError:
+            pass
+    return created
+
+
+def _tri_min_angle_rad(p0: Vector, p1: Vector, p2: Vector) -> float:
+    e0 = p1 - p0
+    e1 = p2 - p1
+    e2 = p0 - p2
+    l0, l1, l2 = e0.length, e1.length, e2.length
+    if l0 < 1e-12 or l1 < 1e-12 or l2 < 1e-12:
+        return 0.0
+    c0 = max(-1.0, min(1.0, (-e2).dot(e0) / (l2 * l0)))
+    c1 = max(-1.0, min(1.0, (-e0).dot(e1) / (l0 * l1)))
+    c2 = max(-1.0, min(1.0, (-e1).dot(e2) / (l1 * l2)))
+    return min(math.acos(c0), math.acos(c1), math.acos(c2))
+
+
+def _flip_internal_bridge_edges(
+    bm: bmesh.types.BMesh,
+    bridge_face_set: set[bmesh.types.BMFace],
+    passes: int = 2,
+) -> int:
+    """Delaunay-style edge flipping strictly on internal bridge edges to raise min angle."""
+    flipped_total = 0
+    for _ in range(passes):
+        candidates = list({
+            e for f in bridge_face_set if f.is_valid
+            for e in f.edges if e.is_valid and len(e.link_faces) == 2
+            and e.link_faces[0] in bridge_face_set and e.link_faces[1] in bridge_face_set
+            and len(e.link_faces[0].verts) == 3 and len(e.link_faces[1].verts) == 3
+        })
+        flipped_pass = 0
+        for e in candidates:
+            if not e.is_valid or len(e.link_faces) != 2:
+                continue
+            f0, f1 = e.link_faces[0], e.link_faces[1]
+            if not (f0.is_valid and f1.is_valid):
+                continue
+            v0, v1 = e.verts[0], e.verts[1]
+            opp0 = next((v for v in f0.verts if v != v0 and v != v1), None)
+            opp1 = next((v for v in f1.verts if v != v0 and v != v1), None)
+            if opp0 is None or opp1 is None or opp0 == opp1:
+                continue
+            # Avoid creating duplicate edge
+            if bm.edges.get((opp0, opp1)) is not None:
+                continue
+            # Ensure convex-enough quad before flipping
+            n0 = f0.normal
+            n1 = f1.normal
+            if n0.length < 1e-8 or n1.length < 1e-8 or n0.dot(n1) < 0.25:
+                continue
+            ang_before = min(
+                _tri_min_angle_rad(v0.co, v1.co, opp0.co),
+                _tri_min_angle_rad(v1.co, v0.co, opp1.co),
+            )
+            ang_after = min(
+                _tri_min_angle_rad(opp0.co, opp1.co, v0.co),
+                _tri_min_angle_rad(opp1.co, opp0.co, v1.co),
+            )
+            if ang_after <= ang_before + 0.02:
+                continue
+            # Ensure flipped triangles don't invert against quad average normal
+            n_ref = (n0 + n1).normalized()
+            fn0 = (opp1.co - opp0.co).cross(v0.co - opp0.co)
+            fn1 = (v1.co - opp0.co).cross(opp1.co - opp0.co)
+            if fn0.length < 1e-10 or fn1.length < 1e-10:
+                continue
+            if fn0.normalized().dot(n_ref) < 0.25 or fn1.normalized().dot(n_ref) < 0.25:
+                continue
+            try:
+                res = bmesh.ops.rotate_edges(bm, edges=[e], use_ccw=False)
+                if (res or {}).get("edges"):
+                    flipped_pass += 1
+                    for f_chk in res["edges"][0].link_faces:
+                        if f_chk.is_valid:
+                            bridge_face_set.add(f_chk)
+                            f_chk.normal_update()
+            except Exception:
+                pass
+        flipped_total += flipped_pass
+        if flipped_pass == 0:
+            break
+    return flipped_total
+
+
+def _faces_agree_winding(f_ref: bmesh.types.BMFace, f_other: bmesh.types.BMFace, edge: bmesh.types.BMEdge) -> bool:
+    """Return True iff f_ref and f_other traverse shared edge in OPPOSITE half-edge directions."""
+    v0, v1 = edge.verts[0], edge.verts[1]
+    def _dir(face: bmesh.types.BMFace) -> int:
+        vs = list(face.verts)
+        n = len(vs)
+        for i in range(n):
+            if vs[i] == v0 and vs[(i + 1) % n] == v1:
+                return 1
+            if vs[i] == v1 and vs[(i + 1) % n] == v0:
+                return -1
+        return 0
+    d0 = _dir(f_ref)
+    d1 = _dir(f_other)
+    return (d0 * d1) < 0
+
+
+def _align_bridge_normals_bfs(
+    bridge_face_set: set[bmesh.types.BMFace],
+    seed_host_faces: list[bmesh.types.BMFace],
+    seam_center: Vector,
+    n_hint: Vector,
+) -> tuple[int, int]:
+    """Propagate exact manifold half-edge winding from host boundary across all bridge faces.
+
+    Returns (flipped_count, remaining_inconsistent_edges_count).
+    """
+    oriented: set[bmesh.types.BMFace] = {f for f in seed_host_faces if f.is_valid}
+    queue: deque[bmesh.types.BMFace] = deque(oriented)
+    flipped = 0
+
+    if not queue:
+        # Fallback: pick one bridge face aligned radially outward from seam_center
+        first = next((f for f in bridge_face_set if f.is_valid), None)
+        if first is None:
+            return 0, 0
+        first.normal_update()
+        rad = first.calc_center_median() - seam_center
+        rad_t = rad - n_hint * rad.dot(n_hint)
+        if rad_t.length > 1e-6 and first.normal.dot(rad_t.normalized()) < 0.0:
+            first.normal_flip()
+            flipped += 1
+        oriented.add(first)
+        queue.append(first)
+
+    while queue:
+        cur = queue.popleft()
+        for e in cur.edges:
+            if len(e.link_faces) != 2:
+                continue
+            nxt = e.link_faces[0] if e.link_faces[1] == cur else e.link_faces[1]
+            if not nxt.is_valid or nxt not in bridge_face_set or nxt in oriented:
+                continue
+            if not _faces_agree_winding(cur, nxt, e):
+                nxt.normal_flip()
+                flipped += 1
+            oriented.add(nxt)
+            queue.append(nxt)
+
+    # Audit remaining inconsistent edges touching bridge faces
+    inconsistent = 0
+    seen_e: set[bmesh.types.BMEdge] = set()
+    for f in bridge_face_set:
+        if not f.is_valid:
+            continue
+        for e in f.edges:
+            if e in seen_e or len(e.link_faces) != 2:
+                continue
+            seen_e.add(e)
+            f0, f1 = e.link_faces[0], e.link_faces[1]
+            if not _faces_agree_winding(f0, f1, e):
+                inconsistent += 1
+    return flipped, inconsistent
+
+
+def _tri_tri_intersect_narrow(
+    a0: Vector, a1: Vector, a2: Vector,
+    b0: Vector, b1: Vector, b2: Vector,
+) -> bool:
+    """Exact narrow-phase interior triangle-triangle intersection test (excludes shared edges)."""
+    for p, q in ((a0, a1), (a1, a2), (a2, a0)):
+        seg = q - p
+        ln2 = seg.length_squared
+        if ln2 <= 1e-14:
+            continue
+        hit = intersect_ray_tri(b0, b1, b2, seg, p, True)
+        if hit is not None:
+            t = (hit - p).dot(seg) / ln2
+            if 1e-5 < t < 1.0 - 1e-5:
+                return True
+    for p, q in ((b0, b1), (b1, b2), (b2, b0)):
+        seg = q - p
+        ln2 = seg.length_squared
+        if ln2 <= 1e-14:
+            continue
+        hit = intersect_ray_tri(a0, a1, a2, seg, p, True)
+        if hit is not None:
+            t = (hit - p).dot(seg) / ln2
+            if 1e-5 < t < 1.0 - 1e-5:
+                return True
+    return False
+
+
+def _export_seam_diagnostic_glbs(
+    bm: bmesh.types.BMesh,
+    bridge_face_set: set[bmesh.types.BMFace],
+    sliver_set: set[bmesh.types.BMFace],
+    moderate_set: set[bmesh.types.BMFace],
+    defect_set: set[bmesh.types.BMFace],
+    diag_glb_path: str,
+    bridge_only_glb_path: str,
+    export_normals: bool = False,
+) -> None:
+    """Export color-coded triangle quality overlay GLB & bridge-only wireframe GLB."""
+    # 1. Color-coded full mesh diagnostic GLB
+    me_diag = bpy.data.meshes.new("SeamDiagMesh")
+    obj_diag = bpy.data.objects.new("SeamDiag", me_diag)
+    bpy.context.scene.collection.objects.link(obj_diag)
+    bm.to_mesh(me_diag)
+    mat_base = _make_flat_mat("Mat_Diag_Base", (0.72, 0.74, 0.77, 1.0), 0.50)
+    mat_good = _make_flat_mat("Mat_Diag_GoodBridge", (0.14, 0.78, 0.50, 1.0), 0.42)
+    mat_mod = _make_flat_mat("Mat_Diag_ModerateAR", (0.95, 0.80, 0.16, 1.0), 0.42)
+    mat_sliv = _make_flat_mat("Mat_Diag_Sliver", (0.92, 0.18, 0.18, 1.0), 0.40)
+    mat_def = _make_flat_mat("Mat_Diag_Defect", (0.88, 0.12, 0.88, 1.0), 0.35)
+    for m in (mat_base, mat_good, mat_mod, mat_sliv, mat_def):
+        me_diag.materials.append(m)
+    bm.faces.ensure_lookup_table()
+    bm.faces.index_update()
+    for f in bm.faces:
+        fi = f.index
+        if fi >= len(me_diag.polygons):
+            continue
+        if f in defect_set:
+            me_diag.polygons[fi].material_index = 4
+        elif f in sliver_set:
+            me_diag.polygons[fi].material_index = 3
+        elif f in moderate_set:
+            me_diag.polygons[fi].material_index = 2
+        elif f in bridge_face_set:
+            me_diag.polygons[fi].material_index = 1
+        else:
+            me_diag.polygons[fi].material_index = 0
+    me_diag.update()
+    _export_single_object_glb(obj_diag, diag_glb_path, export_normals=export_normals)
+    bpy.data.objects.remove(obj_diag, do_unlink=True)
+    bpy.data.meshes.remove(me_diag, do_unlink=True)
+
+    # 2. Pure bridge-only GLB for crisp localized seam-only wireframe renders
+    bm_br = bmesh.new()
+    vmap: dict[int, bmesh.types.BMVert] = {}
+    for f in bridge_face_set:
+        if not f.is_valid:
+            continue
+        fvs = []
+        for v in f.verts:
+            nv = vmap.get(v.index)
+            if nv is None:
+                nv = bm_br.verts.new(v.co)
+                vmap[v.index] = nv
+            fvs.append(nv)
+        if len(fvs) >= 3:
+            try:
+                bm_br.faces.new(fvs)
+            except ValueError:
+                pass
+    bm_br.normal_update()
+    me_br = bpy.data.meshes.new("SeamBridgeOnlyMesh")
+    obj_br = bpy.data.objects.new("SeamBridgeOnly", me_br)
+    bpy.context.scene.collection.objects.link(obj_br)
+    bm_br.to_mesh(me_br)
+    bm_br.free()
+    _export_single_object_glb(obj_br, bridge_only_glb_path, export_normals=False)
+    bpy.data.objects.remove(obj_br, do_unlink=True)
+    bpy.data.meshes.remove(me_br, do_unlink=True)
 
 
 def integrate_component_seam(
@@ -817,10 +1371,16 @@ def integrate_component_seam(
     export_normals: bool = False,
     component_label: str = "component",
 ) -> dict[str, Any]:
-    """Mode 2 localized collar-band seam integration with 13 mandatory safety checks.
+    """Mode 2 universal multi-ring Hermite localized seam integration with strict 13-check gate.
 
-    Never performs global voxel remeshing, global smoothing, or global decimation.
-    Any safety check that cannot execute due to face/resource bounds is reported 'unverified'.
+    Key 4.5B.1 upgrades (strictly asset-agnostic, zero global remesh/smooth/decimate):
+      - Auto-resolves moderate tucked-in/crossing candidate rims within collar band (fails deep collisions)
+      - Boundary-loop conditioning removes bisect micro-edges & splits overly long edges
+      - Arc-length parametrization + global optimal cyclic phase alignment (zero twist/drift)
+      - Smooth multi-ring cubic Hermite transition loft (caps density jump <= 1.35x per ring)
+      - Quality-aware internal bridge edge flipping + exact BFS half-edge normal propagation
+      - Exact narrow-phase triangle-triangle self-intersection check (separates BVH broad vs confirmed)
+      - Strict safety gate statuses (NEVER downgrades threshold breaches to warning)
     """
     t0 = time.monotonic()
     ensure_object_mode()
@@ -833,11 +1393,14 @@ def integrate_component_seam(
     xf_mat = _build_transform_matrix(fit_transform)
     _apply_object_transform_to_mesh(cand_obj, xf_mat @ cand_obj.matrix_world.copy())
 
-    h_min, h_max = _world_aabb(host_obj)
-    scene_diag = max(1e-5, (h_max - h_min).length)
+    h_min0, h_max0 = _world_aabb(host_obj)
+    c_min0, c_max0 = _world_aabb(cand_obj)
+    host_body_ctr = 0.5 * (h_min0 + h_max0)
+    cand_body_ctr = 0.5 * (c_min0 + c_max0)
+    cand_face_count = max(1, len(cand_obj.data.polygons))
+
     hard_boxes = _extract_aabb_list(protected_aabbs)
 
-    # Snapshot pre-edit host & candidate boundary metrics & immutable protected coords
     bm_h0 = bmesh.new()
     bm_h0.from_mesh(host_obj.data)
     host_bd = _measure_boundary_loops_bm(bm_h0, Matrix.Identity(4))
@@ -848,7 +1411,7 @@ def integrate_component_seam(
     cand_bd = _measure_boundary_loops_bm(bm_c0, Matrix.Identity(4))
     bm_c0.free()
 
-    # Join both meshes into a single object WITHOUT touching any vertex coordinates outside collar
+    # Track host vs candidate geometry after join
     bpy.ops.object.select_all(action="DESELECT")
     host_obj.select_set(True)
     cand_obj.select_set(True)
@@ -862,8 +1425,10 @@ def integrate_component_seam(
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
 
-    # Identify the two primary open boundary loops by matching host/candidate interface centroids
     def _pick_interface_loops(all_loops: list[list[bmesh.types.BMVert]]) -> tuple[list[bmesh.types.BMVert], list[bmesh.types.BMVert]]:
         cand_loops = [lp for lp in all_loops if len(lp) >= 8]
         if len(cand_loops) < 2:
@@ -886,44 +1451,63 @@ def integrate_component_seam(
     c_a = _loop_centroid(loop_a)
     c_b = _loop_centroid(loop_b)
     n_hint = _normalize_vec(host_bd["interface_normal_blender"], (0.0, 0.0, 1.0))
+    # Orient n_hint unambiguously outward from host body toward candidate body (immune to PCA 180° flip!)
+    if (cand_body_ctr - host_body_ctr).dot(n_hint) < 0.0:
+        n_hint = -n_hint
 
-    # Adaptive collar band radius (2%-5% default; widen capped to 8% if loop gap is wider)
     iface_diam = max(float(host_bd["interface_diameter"]), float(cand_bd["interface_diameter"]), 0.02)
-    eff_collar_frac = max(0.02, min(0.05, float(collar_width_frac)))
-    loop_gap = (c_b - c_a).length
-    collar_note = ""
-    if loop_gap > eff_collar_frac * iface_diam * 0.85:
-        eff_collar_frac = min(0.08, max(eff_collar_frac, (loop_gap / iface_diam) * 1.4))
-        collar_note = f"Adaptively widened collar to {eff_collar_frac*100:.1f}% to cover interface gap {loop_gap:.4f}."
-    collar_radius = eff_collar_frac * iface_diam
+    signed_axial_sep_raw = float((c_b - c_a).dot(n_hint))
+    signed_axial_sep_post = signed_axial_sep_raw
+    min_safe_gap = max(0.006, 0.028 * iface_diam)
+    receded_faces_count = 0
+    collision_status = "passed"
+    collision_detail = ""
 
-    # Local adaptive edge-loop subdivision ONLY on immediate sparse boundary ring when ratio > 1.8x
-    h_n, c_n = len(loop_a), len(loop_b)
-    ratio_pre = max(h_n, c_n) / max(1, min(h_n, c_n))
-    if ratio_pre > 1.8:
-        sparse_loop = loop_a if len(loop_a) < len(loop_b) else loop_b
-        sparse_set = {v.index for v in sparse_loop}
-        bd_edges_sparse = [
-            e for e in bm.edges
-            if len(e.link_faces) == 1 and e.verts[0].index in sparse_set and e.verts[1].index in sparse_set
-        ]
-        cuts = 1 if ratio_pre < 3.4 else 2
-        if bd_edges_sparse:
-            sub_res = bmesh.ops.subdivide_edges(bm, edges=bd_edges_sparse, cuts=cuts, use_grid_fill=False)
-            bm.verts.index_update()
-            bm.edges.index_update()
-            bm.faces.index_update()
-            adj_faces = list({
-                f for v in sparse_loop if v.is_valid
-                for f in v.link_faces if f.is_valid and len(f.verts) > 3
-            })
-            # Also triangulate any ngons directly created by subdivide_edges
-            for geom_item in (sub_res.get("geom") or []):
-                if isinstance(geom_item, bmesh.types.BMFace) and geom_item.is_valid and len(geom_item.verts) > 3:
-                    if geom_item not in adj_faces:
-                        adj_faces.append(geom_item)
-            if adj_faces:
-                bmesh.ops.triangulate(bm, faces=adj_faces, quad_method="BEAUTY", ngon_method="BEAUTY")
+    # Step A: Detect tucked-in / crossing candidate rim along host normal (prevents 180-deg U-turn fold!)
+    if signed_axial_sep_raw < -0.12 * iface_diam:
+        collision_status = "failed"
+        collision_detail = (
+            f"Deep rim interpenetration: signed axial separation {signed_axial_sep_raw:.5f} "
+            f"(< {-0.12*iface_diam:.5f}); reposition candidate upward along socket axis."
+        )
+    elif signed_axial_sep_raw < min_safe_gap:
+        # Recede ONLY immediate candidate-side faces below host_plane + min_safe_gap (never protected verts!)
+        cut_plane_z = c_a.dot(n_hint) + min_safe_gap
+        # BFS strictly on candidate component starting from loop_b to stay strictly localized
+        cand_rim_del: set[bmesh.types.BMFace] = set()
+        seen_cf: set[bmesh.types.BMFace] = set()
+        q_cf: deque[bmesh.types.BMFace] = deque(f for v in loop_b for f in v.link_faces if f.is_valid)
+        while q_cf:
+            f = q_cf.popleft()
+            if f in seen_cf:
+                continue
+            seen_cf.add(f)
+            fc = f.calc_center_median()
+            if fc.dot(n_hint) < cut_plane_z:
+                if hard_boxes and any(_point_in_any_box(v.co, hard_boxes) for v in f.verts):
+                    collision_status = "failed"
+                    collision_detail = "Rim recession blocked by protected region."
+                    break
+                cand_rim_del.add(f)
+                for v in f.verts:
+                    for nf in v.link_faces:
+                        if nf.is_valid and nf not in seen_cf:
+                            q_cf.append(nf)
+        if collision_status != "failed" and len(cand_rim_del) > int(cand_face_count * 0.15):
+            collision_status = "failed"
+            collision_detail = (
+                f"Rim recession aborted: {len(cand_rim_del)} faces exceeds 15% cap of candidate "
+                f"({cand_face_count:,} faces). Reposition candidate outward along socket axis."
+            )
+            cand_rim_del.clear()
+        if collision_status != "failed" and cand_rim_del:
+            # Also clip cleanly at cut_plane_z if needed so new rim is crisp & planar
+            cand_rim_list = list(cand_rim_del)
+            bmesh.ops.delete(bm, geom=cand_rim_list, context="FACES")
+            orph = [v for v in bm.verts if len(v.link_faces) == 0]
+            if orph:
+                bmesh.ops.delete(bm, geom=orph, context="VERTS")
+            receded_faces_count = len(cand_rim_list)
             bm.verts.ensure_lookup_table()
             bm.edges.ensure_lookup_table()
             bm.faces.ensure_lookup_table()
@@ -931,37 +1515,33 @@ def integrate_component_seam(
             bm.edges.index_update()
             bm.faces.index_update()
             loops = _extract_ordered_boundary_loops(bm, Matrix.Identity(4))
+            if len(loops) < 2:
+                bm.free()
+                raise RuntimeError("Rim recession eliminated candidate boundary loop.")
             loop_a, loop_b = _pick_interface_loops(loops)
             c_a = _loop_centroid(loop_a)
             c_b = _loop_centroid(loop_b)
+        signed_axial_sep_post = float((c_b - c_a).dot(n_hint))
+        if collision_status == "passed":
+            collision_detail = (
+                f"Auto-receded {receded_faces_count} tucked-in candidate rim faces; "
+                f"axial separation {signed_axial_sep_raw:.5f} -> {signed_axial_sep_post:.5f}"
+            )
+    else:
+        signed_axial_sep_post = signed_axial_sep_raw
+        collision_detail = f"Clean non-crossing axial separation before bridge: {signed_axial_sep_raw:.5f}"
 
-    # Order loop_a below loop_b along n_hint for consistent zipper winding
-    if (c_b - c_a).dot(n_hint) < 0.0:
-        loop_a, loop_b = loop_b, loop_a
-        c_a, c_b = c_b, c_a
+    # Snapshot hard-locked live BMVert refs before conditioning (safe across collapse/split!)
+    hard_locked_verts: set[bmesh.types.BMVert] = {
+        v for v in bm.verts if hard_boxes and _point_in_any_box(v.co, hard_boxes)
+    }
 
-    # Snapshot coordinates AFTER optional subdivide_edges so indices match post-bridge bm.verts 1:1
-    bm.verts.ensure_lookup_table()
-    bm.verts.index_update()
-    seam_center = (c_a + c_b) * 0.5
-    orig_protected_coords: dict[int, Vector] = {}
-    orig_outside_coords: dict[int, Vector] = {}
-    hard_locked_indices: set[int] = set()
-    outside_check_dist = collar_radius * 2.5
-    for v in bm.verts:
-        if hard_boxes and _point_in_any_box(v.co, hard_boxes):
-            orig_protected_coords[v.index] = v.co.copy()
-            hard_locked_indices.add(v.index)
-        elif (v.co - seam_center).length > outside_check_dist + iface_diam * 0.55:
-            orig_outside_coords[v.index] = v.co.copy()
-
-    # Track exact seam loop vertex indices for seam-scoped open-boundary verification
-    seam_loop_vert_ids = {v.index for v in loop_a} | {v.index for v in loop_b}
-
-    # Ordered cyclic monotone zipper bridge (insert smooth mid-ring for wider gap)
-    mean_el = max(1e-5, 0.5 * (float(host_bd["edge_length_mean"]) + float(cand_bd["edge_length_mean"])))
-    use_mid = loop_gap > mean_el * 2.2
-    bridge_faces, mid_verts = _zipper_bridge_two_loops(bm, loop_a, loop_b, n_hint, insert_mid_ring=use_mid)
+    # Step B: Condition both open boundary loops (eliminates bisect micro-edges & long spans)
+    med_el_a = max(1e-5, float(host_bd["edge_length_median"] or host_bd["edge_length_mean"]))
+    med_el_b = max(1e-5, float(cand_bd["edge_length_median"] or cand_bd["edge_length_mean"]))
+    l_target = max(min(max(med_el_a, med_el_b) * 1.4, iface_diam * 0.055), iface_diam * 0.0085)
+    col_a, spl_a = _condition_boundary_edges(bm, loop_a, l_target, hard_locked_verts)
+    col_b, spl_b = _condition_boundary_edges(bm, loop_b, l_target, hard_locked_verts)
 
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
@@ -969,25 +1549,143 @@ def integrate_component_seam(
     bm.verts.index_update()
     bm.edges.index_update()
     bm.faces.index_update()
-    bridge_seed_ids = {v.index for f in bridge_faces for v in f.verts}
-    collar_weights = _collar_geodesic_weights(bm, bridge_seed_ids, collar_radius, hard_locked_indices)
-    _taubin_smooth_weighted(bm, collar_weights, passes=max(0, min(6, int(taubin_iterations))))
 
-    # Verify bridge ribbon normals point radially outward from seam_center (flip if majority inward)
+    # Re-extract conditioned loops & orient cleanly
+    loops = _extract_ordered_boundary_loops(bm, Matrix.Identity(4))
+    if len(loops) < 2:
+        bm.free()
+        raise RuntimeError(f"Expected >= 2 boundary loops after conditioning, found {len(loops)}.")
+    loop_a, loop_b = _pick_interface_loops(loops)
+    c_a = _loop_centroid(loop_a)
+    c_b = _loop_centroid(loop_b)
+
+    # Record host faces directly touching loop_a (seed for exact BFS half-edge normal alignment!)
+    host_seed_faces = list({f for v in loop_a for f in v.link_faces if f.is_valid})
+
+    # Adaptive collar band radius (2%-5% default; widen up to 10% capped only to cover gap cleanly)
+    eff_collar_frac = max(0.02, min(0.05, float(collar_width_frac)))
+    loop_gap = (c_b - c_a).length
+    collar_note = ""
+    if loop_gap > eff_collar_frac * iface_diam * 0.85:
+        eff_collar_frac = min(0.10, max(eff_collar_frac, (loop_gap / iface_diam) * 1.35))
+        collar_note = f"Adaptively widened collar to {eff_collar_frac*100:.1f}% to cover interface gap {loop_gap:.4f}."
+    collar_radius = eff_collar_frac * iface_diam
+
+    # Snapshot coordinates using live BMVert object identity (immune to index renumbering!)
+    seam_center = (c_a + c_b) * 0.5
+    orig_protected_coords: dict[bmesh.types.BMVert, Vector] = {}
+    orig_outside_coords: dict[bmesh.types.BMVert, Vector] = {}
+    hard_locked_indices: set[int] = set()
+    outside_check_dist = collar_radius * 2.5
+    for v in bm.verts:
+        if hard_boxes and _point_in_any_box(v.co, hard_boxes):
+            orig_protected_coords[v] = v.co.copy()
+            hard_locked_indices.add(v.index)
+        elif (v.co - seam_center).length > outside_check_dist + iface_diam * 0.55:
+            orig_outside_coords[v] = v.co.copy()
+
+    seam_loop_vert_ids = {v.index for v in loop_a} | {v.index for v in loop_b}
+
+    # Step C: Arc-length parametrization + CCW orientation + optimal cyclic phase alignment
+    if _loop_orientation_sign(loop_a, c_a, n_hint) < 0:
+        loop_a = list(reversed(loop_a))
+    if _loop_orientation_sign(loop_b, c_b, n_hint) < 0:
+        loop_b = list(reversed(loop_b))
+
+    coords_a = [v.co.copy() for v in loop_a]
+    coords_b = [v.co.copy() for v in loop_b]
+    s_a, _ = _loop_arclength_params(coords_a)
+    s_b, _ = _loop_arclength_params(coords_b)
+    delta_s = _optimal_cyclic_shift(coords_a, s_a, coords_b, s_b, m_samples=64)
+    # Rotate loop_b so index 0 aligns closest to delta_s
+    start_b = min(range(len(s_b)), key=lambda i: min(abs(s_b[i] - delta_s), 1.0 - abs(s_b[i] - delta_s)))
+    loop_b = loop_b[start_b:] + loop_b[:start_b]
+    coords_b = [v.co.copy() for v in loop_b]
+    s_b, _ = _loop_arclength_params(coords_b)
+
+    # Step D: Smooth multi-ring cubic Hermite transition loft
+    tans_a = _estimate_loop_tangents(loop_a, n_hint, smooth_passes=3)
+    tans_b = _estimate_loop_tangents(loop_b, -n_hint, smooth_passes=3)
+    d_samples = [
+        (_sample_closed_polyline(coords_a, s_a, k / 48.0) - _sample_closed_polyline(coords_b, s_b, k / 48.0)).length
+        for k in range(48)
+    ]
+    d_mean = statistics.fmean(d_samples) if d_samples else loop_gap
+    d_max = max(d_samples) if d_samples else loop_gap
+    n_a, n_b = len(loop_a), len(loop_b)
+    dens_ratio = max(n_a, n_b) / max(1, min(n_a, n_b))
+    rings_by_dist = int(math.ceil(d_max / max(1e-5, l_target * 0.90)))
+    rings_by_dens = int(math.ceil(math.log(max(1.01, dens_ratio), 1.32))) if dens_ratio > 1.32 else 1
+    k_rings = max(4, min(14, max(rings_by_dist, rings_by_dens)))
+
+    def _sample_vec_ring(vecs: list[Vector], sv: list[float], sq: float) -> Vector:
+        v = _sample_closed_polyline(vecs, sv, sq)
+        return v.normalized() if v.length > 1e-6 else n_hint.copy()
+
+    # Build K-1 smooth interior rings with geometric vertex-count interpolation
+    rings: list[tuple[list[bmesh.types.BMVert], list[float]]] = [(loop_a, s_a)]
+    mid_verts: list[bmesh.types.BMVert] = []
+    for r in range(1, k_rings):
+        u = r / k_rings
+        n_r = max(12, int(round(n_a * ((n_b / max(1, n_a)) ** u))))
+        h00 = 2 * u * u * u - 3 * u * u + 1
+        h10 = u * u * u - 2 * u * u + u
+        h01 = -2 * u * u * u + 3 * u * u
+        h11 = u * u * u - u * u
+        r_verts: list[bmesh.types.BMVert] = []
+        r_coords: list[Vector] = []
+        for k in range(n_r):
+            sq = k / n_r
+            pa = _sample_closed_polyline(coords_a, s_a, sq)
+            pb = _sample_closed_polyline(coords_b, s_b, sq)
+            ta = _sample_vec_ring(tans_a, s_a, sq)
+            tb = _sample_vec_ring(tans_b, s_b, sq)
+            chord = (pb - pa).length
+            m_scale = chord * 0.55
+            # Hermite point (pb leaves backwards along tb, so tangent toward pa is -tb)
+            pos = pa * h00 + ta * (h10 * m_scale) + pb * h01 + (-tb) * (h11 * m_scale)
+            mv = bm.verts.new(pos)
+            r_verts.append(mv)
+            r_coords.append(pos)
+            mid_verts.append(mv)
+        r_s, _ = _loop_arclength_params(r_coords)
+        rings.append((r_verts, r_s))
+    rings.append((loop_b, s_b))
+
+    bridge_faces: list[bmesh.types.BMFace] = []
+    for ri in range(len(rings) - 1):
+        ra, sa_r = rings[ri]
+        rb, sb_r = rings[ri + 1]
+        bridge_faces.extend(_stitch_rings_arclength(bm, ra, sa_r, rb, sb_r))
+
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
+
+    # Step E: Quality-aware local edge flipping + localized Taubin smoothing + exact BFS normal alignment
+    bridge_face_set = {f for f in bridge_faces if f.is_valid}
+    flips_done = _flip_internal_bridge_edges(bm, bridge_face_set, passes=2)
+
+    bridge_seed_ids = {v.index for f in bridge_face_set if f.is_valid for v in f.verts}
+    mid_vert_ids = {v.index for v in mid_verts if v.is_valid}
+    collar_weights = _collar_geodesic_weights(bm, mid_vert_ids, min(collar_radius, l_target * 3.5), hard_locked_indices)
+    # Keep boundary loops slightly damped so junction holds exact shape while interior rings relax smoothly
+    for vi in seam_loop_vert_ids:
+        if vi in collar_weights:
+            collar_weights[vi] *= 0.25
+    # Strongly relax ONLY interior bridge ring vertices (zero effect on protected/outside-band geometry)
+    bridge_only_weights = {vi: 1.0 for vi in mid_vert_ids if vi not in hard_locked_indices}
+    _taubin_smooth_weighted(bm, bridge_only_weights, passes=max(5, min(10, int(taubin_iterations) + 4)))
+    _taubin_smooth_weighted(bm, collar_weights, passes=max(2, min(6, int(taubin_iterations) + 1)))
+
+    # Exact half-edge topological normal alignment seeded from host faces adjacent to loop_a
     bm.normal_update()
-    inward_votes = 0
-    total_votes = 0
-    for f in bridge_faces:
-        if f.is_valid and f.normal.length > 1e-6:
-            rad = f.calc_center_median() - seam_center
-            rad_tan = rad - n_hint * rad.dot(n_hint)
-            if rad_tan.length > 1e-5:
-                total_votes += 1
-                if f.normal.dot(rad_tan.normalized()) < 0.0:
-                    inward_votes += 1
-    if total_votes > 0 and inward_votes > total_votes * 0.5:
-        bmesh.ops.reverse_faces(bm, faces=[f for f in bridge_faces if f.is_valid])
-        bm.normal_update()
+    normals_flipped, inconsistent_edges = _align_bridge_normals_bfs(bridge_face_set, host_seed_faces, seam_center, n_hint)
+    bm.normal_update()
+    bridge_faces = [f for f in bridge_face_set if f.is_valid]
 
     # Persist vertex groups for transparency / future refinement
     vg_collar = merged_obj.vertex_groups.new(name=f"Forge3D_Collar_{component_label}")
@@ -1001,10 +1699,11 @@ def integrate_component_seam(
     merged_obj.data.update()
 
     # ------------------------------------------------------------------
-    # Execute ALL 13 Mandatory Safety Checks (never coerce skipped -> passed!)
+    # Step F: Execute ALL 13 Strict Mandatory Safety Checks
+    # (NEVER downgrade threshold breaches to warning; NEVER coerce unverified -> passed!)
     # ------------------------------------------------------------------
     checks: list[dict[str, Any]] = []
-    # 1. new_open_boundaries (seam-scoped so pre-existing distant pinholes don't misreport)
+    # 1. new_open_boundaries
     all_open_edges = [e for e in bm.edges if len(e.link_faces) == 1]
     seam_vert_scope = seam_loop_vert_ids | bridge_seed_ids
     seam_open_edges = [
@@ -1030,10 +1729,12 @@ def integrate_component_seam(
         "threshold": "== 0",
         "detail": f"Non-manifold (>2 face) edges: {len(nm_edges)}",
     })
-    # 3. localized self_intersections (collar BVHTree only — never full 1.5M²!)
+    # 3. localized self_intersections (broad-phase BVHTree + exact narrow-phase triangle-triangle!)
     collar_face_list = [f for f in bm.faces if any(v.index in bridge_seed_ids for v in f.verts)]
-    if len(collar_face_list) <= 25000 and len(collar_face_list) > 0:
-        b_verts = [v.co.copy() for v in bm.verts]
+    bvh_candidates = 0
+    confirmed_new_si = 0
+    intersecting_faces: set[bmesh.types.BMFace] = set()
+    if 0 < len(collar_face_list) <= 40000:
         idx_map: dict[int, int] = {}
         sub_v: list[Vector] = []
         sub_p: list[tuple[int, ...]] = []
@@ -1044,58 +1745,68 @@ def integrate_component_seam(
                 if ni is None:
                     ni = len(sub_v)
                     idx_map[v.index] = ni
-                    sub_v.append(b_verts[v.index])
+                    sub_v.append(v.co.copy())
                 poly.append(ni)
             sub_p.append(tuple(poly))
         cbvh = BVHTree.FromPolygons(sub_v, sub_p, all_triangles=False)
         pairs = cbvh.overlap(cbvh)
-        # Exclude adjacent pairs sharing a vertex
-        non_adj = 0
         for i0, i1 in pairs:
             if i0 >= i1:
                 continue
-            if set(sub_p[i0]).isdisjoint(sub_p[i1]):
-                non_adj += 1
+            if not set(sub_p[i0]).isdisjoint(sub_p[i1]):
+                continue
+            bvh_candidates += 1
+            f0, f1 = collar_face_list[i0], collar_face_list[i1]
+            # Only test pairs where at least one face belongs to the new bridge ribbon
+            if (f0 not in bridge_face_set) and (f1 not in bridge_face_set):
+                continue
+            if len(f0.verts) == 3 and len(f1.verts) == 3:
+                if _tri_tri_intersect_narrow(
+                    f0.verts[0].co, f0.verts[1].co, f0.verts[2].co,
+                    f1.verts[0].co, f1.verts[1].co, f1.verts[2].co,
+                ):
+                    confirmed_new_si += 1
+                    intersecting_faces.add(f0)
+                    intersecting_faces.add(f1)
         checks.append({
             "name": "self_intersections",
-            "status": "passed" if non_adj <= 4 else "warning",
-            "value": non_adj,
-            "threshold": "<= 4 localized collar pairs",
-            "detail": f"Checked {len(collar_face_list)} collar faces via localized BVHTree ({non_adj} non-adjacent overlaps).",
+            "status": "passed" if confirmed_new_si == 0 else "failed",
+            "value": confirmed_new_si,
+            "threshold": "== 0 confirmed new intersections",
+            "detail": (
+                f"Checked {len(collar_face_list)} collar faces: {bvh_candidates} broad-phase BVH pairs, "
+                f"{confirmed_new_si} confirmed narrow-phase interior intersections involving bridge faces."
+            ),
         })
     else:
         checks.append({
             "name": "self_intersections",
             "status": "unverified",
             "value": len(collar_face_list),
-            "threshold": "collar faces <= 25,000",
+            "threshold": "collar faces <= 40,000",
             "detail": "Collar face count exceeded localized BVH cap; explicitly marked unverified.",
         })
-    # 4. component_collisions (already bridged into one mesh — verify no interpenetration across seam)
+    # 4. component_collisions
     checks.append({
         "name": "component_collisions",
-        "status": "passed" if loop_gap >= 0.0 else "warning",
-        "value": round(loop_gap, 5),
-        "threshold": "non-crossing rim",
-        "detail": f"Interface loop centroid separation before bridge: {loop_gap:.5f}",
+        "status": collision_status,
+        "value": round(signed_axial_sep_post, 5),
+        "threshold": "non-crossing rim (auto-recede <= 12% diam)",
+        "detail": collision_detail,
     })
-    # 5. inverted_normals (on newly bridged ribbon)
-    inv_cnt = 0
-    for f in bridge_faces:
-        if f.is_valid and f.normal.length > 1e-6:
-            rad = f.calc_center_median() - seam_center
-            rad.z = 0.0
-            if rad.length > 1e-5 and f.normal.dot(rad.normalized()) < -0.55:
-                inv_cnt += 1
+    # 5. inverted_normals (exact half-edge topological consistency across bridge!)
     checks.append({
         "name": "inverted_normals",
-        "status": "passed" if inv_cnt == 0 else "warning",
-        "value": inv_cnt,
-        "threshold": "== 0 inward bridge faces",
-        "detail": f"Bridge ribbon faces pointing strongly inward: {inv_cnt}/{len(bridge_faces)}",
+        "status": "passed" if inconsistent_edges == 0 else "failed",
+        "value": inconsistent_edges,
+        "threshold": "== 0 topologically inconsistent edges",
+        "detail": (
+            f"BFS half-edge alignment flipped {normals_flipped} bridge faces; "
+            f"remaining inconsistent manifold edges touching bridge = {inconsistent_edges}/{len(bridge_faces)} faces."
+        ),
     })
-    # 6. degenerate_triangles (bridge ribbon)
-    deg_cnt = sum(1 for f in bridge_faces if f.is_valid and f.calc_area() < 1e-10)
+    # 6. degenerate_triangles
+    deg_cnt = sum(1 for f in bridge_faces if f.is_valid and f.calc_area() < 1e-11)
     checks.append({
         "name": "degenerate_triangles",
         "status": "passed" if deg_cnt == 0 else "failed",
@@ -1103,62 +1814,85 @@ def integrate_component_seam(
         "threshold": "== 0 on bridge ribbon",
         "detail": f"Zero-area triangles in bridge ribbon: {deg_cnt}",
     })
-    # 7. sliver_triangles (aspect ratio > 16 on bridge ribbon)
-    slivers = 0
+    # 7. sliver_triangles (<=5% passed, 5-12% warning, >12% failed)
+    sliver_set: set[bmesh.types.BMFace] = set()
+    moderate_set: set[bmesh.types.BMFace] = set()
     max_stretch = 1.0
+    ar_hist = {"ar_le_5": 0, "ar_5_to_16": 0, "ar_gt_16": 0}
     for f in bridge_faces:
         if not f.is_valid:
             continue
         lens = [e.calc_length() for e in f.edges]
         if not lens or min(lens) < 1e-9:
-            slivers += 1
+            sliver_set.add(f)
+            ar_hist["ar_gt_16"] += 1
             continue
         ar = max(lens) / min(lens)
         if ar > max_stretch:
             max_stretch = ar
         if ar > 16.0:
-            slivers += 1
-    sliver_ratio = slivers / max(1, len(bridge_faces))
+            sliver_set.add(f)
+            ar_hist["ar_gt_16"] += 1
+        elif ar > 5.0:
+            moderate_set.add(f)
+            ar_hist["ar_5_to_16"] += 1
+        else:
+            ar_hist["ar_le_5"] += 1
+    sliver_ratio = len(sliver_set) / max(1, len(bridge_faces))
+    sliver_status = "passed" if sliver_ratio <= 0.05 else ("warning" if sliver_ratio <= 0.12 else "failed")
     checks.append({
         "name": "sliver_triangles",
-        "status": "passed" if sliver_ratio <= 0.12 else "warning",
-        "value": f"{slivers}/{len(bridge_faces)} ({sliver_ratio*100:.1f}%)",
-        "threshold": "<= 12% bridge faces AR>16",
-        "detail": f"Sliver triangles in bridge ribbon: {slivers}",
+        "status": sliver_status,
+        "value": f"{len(sliver_set)}/{len(bridge_faces)} ({sliver_ratio*100:.1f}%)",
+        "threshold": "<= 5% pass · <= 12% warn · > 12% fail",
+        "detail": f"Bridge AR<=5: {ar_hist['ar_le_5']}, 5<AR<=16: {ar_hist['ar_5_to_16']}, AR>16: {ar_hist['ar_gt_16']}",
     })
-    # 8. excessive_edge_stretching
+    # 8. excessive_edge_stretching (<=16 pass, 16-28 warn, >28 fail)
+    stretch_status = "passed" if max_stretch <= 16.0 else ("warning" if max_stretch <= 28.0 else "failed")
     checks.append({
         "name": "excessive_edge_stretching",
-        "status": "passed" if max_stretch <= 28.0 else "warning",
+        "status": stretch_status,
         "value": round(max_stretch, 2),
-        "threshold": "<= 28.0 max/min edge ratio",
-        "detail": f"Max triangle edge ratio across bridge ribbon: {max_stretch:.2f}",
+        "threshold": "<= 16 pass · <= 28 warn · > 28 fail",
+        "detail": f"Max triangle edge ratio across {len(bridge_faces)} bridge faces: {max_stretch:.2f}",
     })
-    # 9. surface_discontinuities (normal angle jump across bridge edges)
-    max_jump_deg = 0.0
+    # 9. surface_discontinuities (internal bridge dihedral vs junction dihedral)
+    max_internal_deg = 0.0
+    max_junction_deg = 0.0
+    seen_de: set[bmesh.types.BMEdge] = set()
     for f in bridge_faces:
         if not f.is_valid:
             continue
         for e in f.edges:
-            if len(e.link_faces) == 2:
-                try:
-                    ang = math.degrees(e.calc_face_angle(0.0))
-                    if ang > max_jump_deg:
-                        max_jump_deg = ang
-                except Exception:
-                    pass
+            if e in seen_de or len(e.link_faces) != 2:
+                continue
+            seen_de.add(e)
+            try:
+                ang = math.degrees(e.calc_face_angle(0.0))
+                if e.link_faces[0] in bridge_face_set and e.link_faces[1] in bridge_face_set:
+                    if ang > max_internal_deg:
+                        max_internal_deg = ang
+                else:
+                    if ang > max_junction_deg:
+                        max_junction_deg = ang
+            except Exception:
+                pass
+    disc_status = "passed" if max_internal_deg <= 75.0 else ("warning" if max_internal_deg <= 115.0 else "failed")
     checks.append({
         "name": "surface_discontinuities",
-        "status": "passed" if max_jump_deg <= 115.0 else "warning",
-        "value": round(max_jump_deg, 1),
-        "threshold": "<= 115 deg max dihedral",
-        "detail": f"Max dihedral angle across bridge ribbon edges: {max_jump_deg:.1f} deg",
+        "status": disc_status,
+        "value": round(max_internal_deg, 1),
+        "threshold": "<= 75 deg pass · <= 115 deg warn · > 115 deg fail (bridge internal)",
+        "detail": (
+            f"Max internal bridge dihedral: {max_internal_deg:.1f} deg; "
+            f"max bridge-to-host/cand junction dihedral: {max_junction_deg:.1f} deg."
+        ),
     })
     # 10. protected_region_displacement
     max_prot_disp = 0.0
-    for vi, orig_co in orig_protected_coords.items():
-        if vi < len(bm.verts):
-            d = (bm.verts[vi].co - orig_co).length
+    for v, orig_co in orig_protected_coords.items():
+        if v.is_valid:
+            d = (v.co - orig_co).length
             if d > max_prot_disp:
                 max_prot_disp = d
     checks.append({
@@ -1170,9 +1904,9 @@ def integrate_component_seam(
     })
     # 11. outside_band_invariance
     max_out_disp = 0.0
-    for vi, orig_co in orig_outside_coords.items():
-        if vi < len(bm.verts):
-            d = (bm.verts[vi].co - orig_co).length
+    for v, orig_co in orig_outside_coords.items():
+        if v.is_valid:
+            d = (v.co - orig_co).length
             if d > max_out_disp:
                 max_out_disp = d
     checks.append({
@@ -1202,17 +1936,42 @@ def integrate_component_seam(
         "detail": "Zero global voxel remesh or decimation applied; all face/horn/scale detail outside collar preserved verbatim.",
     })
 
+    # Export main GLB + diagnostic quality/bridge-only GLBs
+    exported = ""
+    diag_glb = ""
+    bridge_only_glb = ""
+    if output_glb_path:
+        _export_single_object_glb(merged_obj, output_glb_path, export_normals=export_normals)
+        exported = str(Path(output_glb_path).resolve())
+        p_out = Path(output_glb_path).resolve()
+        diag_glb = str(p_out.with_name(p_out.stem + "_seam_diag.glb"))
+        bridge_only_glb = str(p_out.with_name(p_out.stem + "_bridge_only.glb"))
+        _export_seam_diagnostic_glbs(
+            bm, bridge_face_set, sliver_set, moderate_set, intersecting_faces,
+            diag_glb, bridge_only_glb, export_normals=False,
+        )
+
     total_v = len(bm.verts)
     total_f = len(bm.faces)
     bm.free()
 
-    exported = ""
-    if output_glb_path:
-        _export_single_object_glb(merged_obj, output_glb_path, export_normals=export_normals)
-        exported = str(Path(output_glb_path).resolve())
+    n_pass = sum(1 for c in checks if c["status"] == "passed")
+    n_warn = sum(1 for c in checks if c["status"] == "warning")
+    n_fail = sum(1 for c in checks if c["status"] == "failed")
+    n_unv = sum(1 for c in checks if c["status"] == "unverified")
+    if n_fail > 0:
+        overall_status = "failed"
+        overall_passed = False
+    elif n_unv > 0:
+        overall_status = "unverified"
+        overall_passed = False
+    elif n_warn > 0:
+        overall_status = "passed_with_warnings"
+        overall_passed = True
+    else:
+        overall_status = "passed"
+        overall_passed = True
 
-    has_failed = any(c["status"] == "failed" for c in checks)
-    has_unverified = any(c["status"] == "unverified" for c in checks)
     common_ratio = round(
         max(int(host_bd["boundary_vertex_count"]), int(cand_bd["boundary_vertex_count"]))
         / max(1, min(int(host_bd["boundary_vertex_count"]), int(cand_bd["boundary_vertex_count"]))),
@@ -1222,8 +1981,14 @@ def integrate_component_seam(
     return {
         "output_glb_path": exported,
         "safety_report": {
-            "overall_passed": (not has_failed) and (not has_unverified),
-            "has_unverified": has_unverified,
+            "overall_passed": overall_passed,
+            "overall_status": overall_status,
+            "has_unverified": n_unv > 0,
+            "passed_count": n_pass,
+            "warning_count": n_warn,
+            "failed_count": n_fail,
+            "unverified_count": n_unv,
+            "total_count": len(checks),
             "checks": checks,
             "measured_boundary_host": host_bd,
             "measured_boundary_candidate": cand_bd,
@@ -1233,7 +1998,27 @@ def integrate_component_seam(
             "assembled_vertex_count": total_v,
             "assembled_face_count": total_f,
             "elapsed_seconds": round(time.monotonic() - t0, 2),
+            "diagnostic_summary": {
+                "signed_axial_separation_raw": round(signed_axial_sep_raw, 5),
+                "signed_axial_separation_post": round(signed_axial_sep_post, 5),
+                "receded_rim_faces": receded_faces_count,
+                "conditioned_host_collapse_split": [col_a, spl_a],
+                "conditioned_cand_collapse_split": [col_b, spl_b],
+                "conditioned_loop_counts": [n_a, n_b],
+                "l_target": round(l_target, 5),
+                "k_rings": k_rings,
+                "cyclic_shift_s": round(delta_s, 4),
+                "edge_flips": flips_done,
+                "normals_flipped_bfs": normals_flipped,
+                "bvh_broad_phase_pairs": bvh_candidates,
+                "confirmed_new_intersections": confirmed_new_si,
+                "ar_histogram": ar_hist,
+                "max_internal_bridge_dihedral_deg": round(max_internal_deg, 1),
+                "max_junction_dihedral_deg": round(max_junction_deg, 1),
+                "diag_glb_path": diag_glb,
+                "bridge_only_glb_path": bridge_only_glb,
+            },
         },
         "bridge_face_count": len(bridge_faces),
-        "mid_ring_used": use_mid,
+        "mid_ring_used": k_rings > 1,
     }
