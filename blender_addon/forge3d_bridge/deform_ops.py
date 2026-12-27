@@ -133,6 +133,13 @@ def _feature_boundary_keys(
     protected: set[tuple[int, int, int]] = set()
     sharp_rad = math.radians(max(5.0, min(175.0, float(sharp_angle_deg))))
     active_sk = active_smooth_keys or set()
+    # Dense uniform-flat AI/Marching Cubes GLBs (no NORMAL attr) set f.smooth=False on every face
+    # while leaving e.smooth=True everywhere. Do not misclassify every micro-facet as a CAD crease.
+    is_dense_uniform_flat = (
+        len(bm.faces) > 10_000
+        and not any(f.smooth for f in bm.faces)
+        and all(e.smooth for e in bm.edges)
+    )
     for e in bm.edges:
         hit = False
         if preserve_uv_seams and e.seam:
@@ -145,13 +152,17 @@ def _feature_boundary_keys(
                 try:
                     k0 = vert_keys[e.verts[0].index]
                     k1 = vert_keys[e.verts[1].index]
-                    both_smooth = bool(f0.smooth and f1.smooth and e.smooth)
-                    if not both_smooth:
-                        # Flat-shaded mechanical crease: ALWAYS protect!
-                        if not e.smooth or e.calc_face_angle(0.0) >= sharp_rad:
+                    if is_dense_uniform_flat:
+                        if not e.smooth:
                             hit = True
-                    elif (k0 not in active_sk or k1 not in active_sk) and e.calc_face_angle(0.0) >= sharp_rad:
-                        hit = True
+                    else:
+                        both_smooth = bool(f0.smooth and f1.smooth and e.smooth)
+                        if not both_smooth:
+                            # Flat-shaded mechanical crease: ALWAYS protect!
+                            if not e.smooth or e.calc_face_angle(0.0) >= sharp_rad:
+                                hit = True
+                        elif (k0 not in active_sk or k1 not in active_sk) and e.calc_face_angle(0.0) >= sharp_rad:
+                            hit = True
                 except Exception:
                     pass
         if hit:
@@ -665,16 +676,37 @@ def deform_localized_region(
             mw = obj.matrix_world
             mw_inv = mw.inverted()
             vert_keys, key_to_verts, key_world_pos, adj = _build_quantized_graph_bmesh(bm, mw)
+            is_dense_uniform_flat = (
+                len(bm.faces) > 10_000
+                and not any(f.smooth for f in bm.faces)
+                and all(e.smooth for e in bm.edges)
+            )
+
+            # Scope pre/post checks strictly to faces & edges touching weighted vertices
+            # (massive speedup on dense 500k-1.5M+ tri AI meshes with identical diagnostics).
+            touched_faces = [f for f in bm.faces if any(vert_keys[v.index] in weights for v in f.verts)]
+            touched_edges = [
+                e for e in bm.edges
+                if (vert_keys[e.verts[0].index] in weights or vert_keys[e.verts[1].index] in weights)
+            ]
 
             # Snapshot pre-edit normals, areas & edge lengths for safety diagnostics
-            pre_normals = [f.normal.copy() for f in bm.faces]
-            pre_areas = [f.calc_area() for f in bm.faces]
-            pre_edge_len = [e.calc_length() for e in bm.edges]
+            pre_normals = [f.normal.copy() for f in touched_faces]
+            pre_areas = [f.calc_area() for f in touched_faces]
+            pre_edge_len = [e.calc_length() for e in touched_edges]
+
+            # Estimate typical local edge length from touched edges (fallback 0.005 * diag)
+            if pre_edge_len:
+                sample_step = max(1, len(pre_edge_len) // 4096)
+                nz_lens = sorted(l for l in pre_edge_len[::sample_step] if l > 1e-8)
+                median_touched_edge = nz_lens[len(nz_lens) // 2] if nz_lens else (0.005 * scene_diag)
+            else:
+                median_touched_edge = 0.005 * scene_diag
 
             # Compute quantized area-weighted world normals (avoids seam tearing on split normals!)
             key_normals: dict[tuple[int, int, int], Vector] = {}
             rot3 = mw.to_3x3()
-            for f in bm.faces:
+            for f in touched_faces:
                 fn_w = rot3 @ (f.normal * f.calc_area())
                 for v in f.verts:
                     k = vert_keys[v.index]
@@ -851,14 +883,28 @@ def deform_localized_region(
             # Optional inverse-edge-length weighted Taubin smoothing with tangential projection
             passes = max(0, min(6, int(transition_smoothing_passes)))
             lam = max(0.0, min(0.5, float(smoothing_factor)))
+            if is_dense_uniform_flat and eff_mode == "contour_pull":
+                # Gaussian RBF contour_pull is already C-infinity smooth (0 edges > 1.5x stretch).
+                # Running Taubin over dense Marching Cubes micro-edges (1-5 um) stretches them 20-45x.
+                passes = 0
+            min_inv_dist = max(1e-5, median_touched_edge * 0.25)
+            max_smooth_step = (0.15 * median_touched_edge) if (is_dense_uniform_flat and eff_mode == "contour_pull") else float("inf")
             if passes > 0 and lam > 0.0 and deltas_world:
                 sharp_key_set: set[tuple[int, int, int]] = set()
                 if preserve_sharp:
-                    for e in bm.edges:
+                    for e in touched_edges:
+                        if e.seam or (len(e.link_faces) == 2 and e.link_faces[0].material_index != e.link_faces[1].material_index):
+                            sharp_key_set.add(vert_keys[e.verts[0].index])
+                            sharp_key_set.add(vert_keys[e.verts[1].index])
+                            continue
                         if len(e.link_faces) == 2:
                             f0, f1 = e.link_faces[0], e.link_faces[1]
                             try:
-                                if not (f0.smooth and f1.smooth and e.smooth):
+                                if is_dense_uniform_flat:
+                                    if not e.smooth:
+                                        sharp_key_set.add(vert_keys[e.verts[0].index])
+                                        sharp_key_set.add(vert_keys[e.verts[1].index])
+                                elif not (f0.smooth and f1.smooth and e.smooth):
                                     sharp_key_set.add(vert_keys[e.verts[0].index])
                                     sharp_key_set.add(vert_keys[e.verts[1].index])
                                 elif e.calc_face_angle(0.0) >= sharp_rad:
@@ -882,7 +928,7 @@ def deform_localized_region(
                             pk = new_world_pos[k]
                             for nb, _el in nbs:
                                 dlen = (new_world_pos[nb] - pk).length
-                                iw = 1.0 / max(1e-5, dlen)
+                                iw = 1.0 / max(min_inv_dist, dlen)
                                 acc += new_world_pos[nb] * iw
                                 w_sum += iw
                             if w_sum <= 1e-8:
@@ -894,6 +940,8 @@ def deform_localized_region(
                             if kn is not None and kn.length > 1e-6:
                                 step_tan = step - kn * step.dot(kn)
                                 step = step_tan * 0.60 + step * 0.40
+                            if step.length > max_smooth_step:
+                                step = step.normalized() * max_smooth_step
                             updates[k] = pk + step
                         for k, up_w in updates.items():
                             new_world_pos[k] = up_w
@@ -907,76 +955,175 @@ def deform_localized_region(
 
             # Local inversion/collapse damping guard (strictly bypassed when enforce_internal_safety=False
             # so deliberately unsafe rollback validation tests can still trigger real inversions!)
+            diag_sq = scene_diag * scene_diag
             if enforce_internal_safety and deltas_world:
-                for _damp_pass in range(3):
-                    bad_keys: set[tuple[int, int, int]] = set()
-                    for fi, f in enumerate(bm.faces):
-                        is_bad = f.calc_area() < 1e-9
-                        if not is_bad and pre_normals[fi].length > 1e-8 and f.normal.length > 1e-8:
-                            if pre_normals[fi].dot(f.normal) < 0.05:
-                                is_bad = True
-                        if is_bad:
-                            for v in f.verts:
-                                kv = vert_keys[v.index]
-                                if kv in deltas_world:
-                                    bad_keys.add(kv)
-                                    for nb, _el in adj.get(kv, ()):
-                                        if nb in deltas_world:
-                                            bad_keys.add(nb)
-                    if not bad_keys:
-                        break
-                    for bk in bad_keys:
-                        blended = (new_world_pos[bk] + key_world_pos[bk]) * 0.5
-                        new_world_pos[bk] = blended
-                        nl = mw_inv @ blended
-                        for vi in key_to_verts[bk]:
-                            bm.verts[vi].co = nl
-                    bm.normal_update()
-                    bm.faces.ensure_lookup_table()
+                is_dense_step = max_actual_disp > 2.0 * max(1e-6, median_touched_edge)
+                if not is_dense_step:
+                    for _damp_pass in range(3):
+                        bad_keys: set[tuple[int, int, int]] = set()
+                        for fi, f in enumerate(touched_faces):
+                            fa_cur = f.calc_area()
+                            is_bad = (
+                                (pre_areas[fi] >= 1e-6 * diag_sq and fa_cur < 1e-8 * diag_sq)
+                                or (pre_areas[fi] >= 1e-10 and fa_cur < 5e-10)
+                            )
+                            if not is_bad and pre_normals[fi].length > 1e-8 and f.normal.length > 1e-8:
+                                if pre_normals[fi].dot(f.normal) < 0.05:
+                                    is_bad = True
+                            if is_bad:
+                                for v in f.verts:
+                                    kv = vert_keys[v.index]
+                                    if kv in deltas_world:
+                                        bad_keys.add(kv)
+                                        for nb, _el in adj.get(kv, ()):
+                                            if nb in deltas_world:
+                                                bad_keys.add(nb)
+                        if not bad_keys:
+                            break
+                        for bk in bad_keys:
+                            blended = (new_world_pos[bk] + key_world_pos[bk]) * 0.5
+                            new_world_pos[bk] = blended
+                            nl = mw_inv @ blended
+                            for vi in key_to_verts[bk]:
+                                bm.verts[vi].co = nl
+                        bm.normal_update()
+                        bm.faces.ensure_lookup_table()
 
-                # Local edge-stretch/shrink damping guard (prevents dent bowl lifts / pulls from tripping stretch/shrink gates)
-                for _edamp_pass in range(3):
-                    bad_e_keys: set[tuple[int, int, int]] = set()
-                    for ei, e in enumerate(bm.edges):
-                        k0 = vert_keys[e.verts[0].index]
-                        k1 = vert_keys[e.verts[1].index]
-                        if k0 not in deltas_world and k1 not in deltas_world:
-                            continue
-                        l0 = pre_edge_len[ei]
-                        if l0 <= 1e-7:
-                            continue
-                        ratio = e.calc_length() / l0
-                        if ratio > 2.15 or ratio < 0.42:
-                            if k0 in deltas_world:
-                                bad_e_keys.add(k0)
-                            if k1 in deltas_world:
-                                bad_e_keys.add(k1)
-                    if not bad_e_keys:
-                        break
-                    for bk in bad_e_keys:
-                        blended = (new_world_pos[bk] + key_world_pos[bk]) * 0.5
-                        new_world_pos[bk] = blended
-                        nl = mw_inv @ blended
-                        for vi in key_to_verts[bk]:
-                            bm.verts[vi].co = nl
-                    bm.normal_update()
-                    bm.faces.ensure_lookup_table()
+                    # Local edge-stretch/shrink damping guard (prevents dent bowl lifts / pulls from tripping stretch/shrink gates)
+                    for _edamp_pass in range(3):
+                        bad_e_keys: set[tuple[int, int, int]] = set()
+                        for ei, e in enumerate(touched_edges):
+                            k0 = vert_keys[e.verts[0].index]
+                            k1 = vert_keys[e.verts[1].index]
+                            if k0 not in deltas_world and k1 not in deltas_world:
+                                continue
+                            l0 = pre_edge_len[ei]
+                            if l0 <= 1e-7:
+                                continue
+                            ratio = e.calc_length() / l0
+                            if ratio > 2.15 or ratio < 0.42:
+                                if k0 in deltas_world:
+                                    bad_e_keys.add(k0)
+                                if k1 in deltas_world:
+                                    bad_e_keys.add(k1)
+                        if not bad_e_keys:
+                            break
+                        for bk in bad_e_keys:
+                            blended = (new_world_pos[bk] + key_world_pos[bk]) * 0.5
+                            new_world_pos[bk] = blended
+                            nl = mw_inv @ blended
+                            for vi in key_to_verts[bk]:
+                                bm.verts[vi].co = nl
+                        bm.normal_update()
+                        bm.faces.ensure_lookup_table()
+                else:
+                    # Dense-mesh safe local neighbor relaxation: avoids yanking isolated vertices back
+                    # across multi-edge displacements (which would shatter micro-triangles).
+                    k_to_edges: dict[tuple[int, int, int], list[tuple[int, Any]]] = {}
+                    max_rel_step = 0.25 * max(1e-6, median_touched_edge)
+                    for _rp in range(4):
+                        bad_keys = set()
+                        for fi, f in enumerate(touched_faces):
+                            fa_cur = f.calc_area()
+                            is_bad = (
+                                (pre_areas[fi] >= 1e-6 * diag_sq and fa_cur < 1e-8 * diag_sq)
+                                or (pre_areas[fi] >= 1e-10 and fa_cur < 5e-10)
+                            )
+                            if not is_bad and pre_normals[fi].length > 1e-8 and f.normal.length > 1e-8:
+                                if pre_normals[fi].dot(f.normal) < 0.05:
+                                    is_bad = True
+                            if is_bad:
+                                for v in f.verts:
+                                    kv = vert_keys[v.index]
+                                    if kv in deltas_world:
+                                        bad_keys.add(kv)
+                        if not bad_keys:
+                            break
+                        if not k_to_edges:
+                            for ei, e in enumerate(touched_edges):
+                                k0 = vert_keys[e.verts[0].index]
+                                k1 = vert_keys[e.verts[1].index]
+                                if k0 in bad_keys or k1 in bad_keys:
+                                    k_to_edges.setdefault(k0, []).append((ei, e))
+                                    k_to_edges.setdefault(k1, []).append((ei, e))
+                        else:
+                            missing_keys = [bk for bk in bad_keys if bk not in k_to_edges]
+                            if missing_keys:
+                                ms_set = set(missing_keys)
+                                for ei, e in enumerate(touched_edges):
+                                    k0 = vert_keys[e.verts[0].index]
+                                    k1 = vert_keys[e.verts[1].index]
+                                    if k0 in ms_set:
+                                        k_to_edges.setdefault(k0, []).append((ei, e))
+                                    if k1 in ms_set:
+                                        k_to_edges.setdefault(k1, []).append((ei, e))
+                        updates_r: dict[tuple[int, int, int], Vector] = {}
+                        for bk in bad_keys:
+                            nbs = adj.get(bk)
+                            if not nbs:
+                                continue
+                            avg = sum((new_world_pos[nb] for nb, _el in nbs), Vector((0.0, 0.0, 0.0))) / float(len(nbs))
+                            cand = new_world_pos[bk].lerp(avg, 0.35)
+                            step_r = cand - new_world_pos[bk]
+                            if step_r.length > max_rel_step:
+                                cand = new_world_pos[bk] + step_r.normalized() * max_rel_step
+                            # Verify every incident edge stays strictly within safe stretch/shrink bounds
+                            safe_cand = True
+                            for ei, e in k_to_edges.get(bk, ()):
+                                l0 = pre_edge_len[ei]
+                                if l0 <= 1e-7:
+                                    continue
+                                k0 = vert_keys[e.verts[0].index]
+                                k1 = vert_keys[e.verts[1].index]
+                                other_k = k1 if k0 == bk else k0
+                                ratio = (new_world_pos[other_k] - cand).length / l0
+                                if ratio > 2.0 or ratio < 0.45:
+                                    safe_cand = False
+                                    break
+                            if safe_cand:
+                                updates_r[bk] = cand
+                        if not updates_r:
+                            break
+                        for bk, up_w in updates_r.items():
+                            new_world_pos[bk] = up_w
+                            nl = mw_inv @ up_w
+                            for vi in key_to_verts[bk]:
+                                bm.verts[vi].co = nl
+                        bm.normal_update()
+                        bm.faces.ensure_lookup_table()
+
+                    # Smooth global scale-down fallback if any inverted or newly-degenerate faces still persist
+                    for _gs in range(4):
+                        still_bad = any(
+                            (pre_areas[fi] >= 1e-10 and f.calc_area() < 2e-10)
+                            or (
+                                pre_normals[fi].length > 1e-8
+                                and f.normal.length > 1e-8
+                                and pre_normals[fi].dot(f.normal) < -0.1
+                            )
+                            for fi, f in enumerate(touched_faces)
+                        )
+                        if not still_bad:
+                            break
+                        for k in deltas_world:
+                            scaled = key_world_pos[k] + (new_world_pos[k] - key_world_pos[k]) * 0.75
+                            new_world_pos[k] = scaled
+                            nl = mw_inv @ scaled
+                            for vi in key_to_verts[k]:
+                                bm.verts[vi].co = nl
+                        max_actual_disp *= 0.75
+                        bm.normal_update()
+                        bm.faces.ensure_lookup_table()
 
             # Compute post-edit triangle inversion, collapse & edge distortion diagnostics (index-safe!)
-            diag_sq = scene_diag * scene_diag
-            for fi, f in enumerate(bm.faces):
-                touched = any(vert_keys[v.index] in deltas_world for v in f.verts)
-                if not touched:
-                    continue
+            for fi, f in enumerate(touched_faces):
                 fa_now = f.calc_area()
                 if pre_areas[fi] >= 1e-6 * diag_sq and fa_now < 1e-8 * diag_sq:
                     total_collapsed += 1
                 if pre_normals[fi].length > 1e-8 and f.normal.length > 1e-8:
                     if pre_normals[fi].dot(f.normal) < -0.1:
                         total_inverted += 1
-            for ei, e in enumerate(bm.edges):
-                if vert_keys[e.verts[0].index] not in deltas_world and vert_keys[e.verts[1].index] not in deltas_world:
-                    continue
+            for ei, e in enumerate(touched_edges):
                 l0 = pre_edge_len[ei]
                 if l0 > 1e-7:
                     ratio = e.calc_length() / l0
@@ -992,6 +1139,7 @@ def deform_localized_region(
             bm.free()
 
     agg_stats["affected_objects"] = affected_objs
+    agg_stats["eligible_vertex_count"] = agg_stats["target_vertex_count"] + agg_stats["transition_vertex_count"]
     return {
         "mode": eff_mode,
         "affected_objects": affected_objs,
@@ -1002,6 +1150,8 @@ def deform_localized_region(
         "max_actual_displacement_norm": round(max_actual_disp / scene_diag, 6),
         "max_edge_stretch_ratio": round(max_edge_stretch, 4),
         "min_edge_shrink_ratio": round(min_edge_shrink, 4),
+        "control_point_count": len(ctrl_pts),
+        "direction_blender": ([round(dir_vec.x, 5), round(dir_vec.y, 5), round(dir_vec.z, 5)] if dir_vec is not None else None),
         "mask_stats": agg_stats,
         "heatmap_samples": heatmap_all[:1500],
         "stats": inspect_scene_mesh_stats(),

@@ -212,6 +212,7 @@ class ProposalViewItem(BaseModel):
     overlay_image_path: str = ""
     ai_notes: list[str] = Field(default_factory=list)
     surface_diagnostics: dict[str, Any] = Field(default_factory=dict)
+    plan_diagnostics: dict[str, Any] = Field(default_factory=dict)
     cluster: DefectCluster | None = None
     proposal: RepairProposal | None = None
     decision: AuthorizationDecision | None = None
@@ -226,6 +227,9 @@ class RepairPreviewResult(BaseModel):
     defect_class: str
     operation_name: str
     risk_tier: str
+    proposal_title: str = ""
+    region_label: str = ""
+    operation_label: str = ""
     base_mesh_path: str
     base_mesh_sha256: str
     preview_glb_path: str = ""
@@ -238,6 +242,7 @@ class RepairPreviewResult(BaseModel):
     remaining_discrepancies: list[str] = Field(default_factory=list)
     category_checks: list[dict[str, Any]] = Field(default_factory=list)
     rejection_reasons: list[str] = Field(default_factory=list)
+    tool_diagnostics: dict[str, Any] = Field(default_factory=dict)
     operation_ms: float = 0.0
     render_ms: float = 0.0
     eval_ms: float = 0.0
@@ -803,7 +808,26 @@ class InteractiveRefinementSession:
             blocking: list[str] = []
             eligible = False
             authorized_now = False
+            plan_diag: dict[str, Any] = {}
             if prop is not None:
+                p_params = prop.params or {}
+                has_exec_plan = True
+                if prop.operation_name == "deform_localized_region":
+                    ms_p = p_params.get("mask_spec")
+                    d_rs = list(p_params.get("decline_reasons") or [])
+                    has_exec_plan = bool(ms_p) and not d_rs
+                    plan_diag = {
+                        "mode": str(p_params.get("mode") or ""),
+                        "control_point_count": len(p_params.get("control_points_blender") or []),
+                        "displacement_scale_norm": p_params.get("displacement_scale_norm"),
+                        "direction_blender": p_params.get("direction_blender"),
+                        "falloff_radius_norm": ms_p.get("falloff_radius_norm") if isinstance(ms_p, dict) else None,
+                        "decline_reasons": d_rs,
+                    }
+                elif prop.operation_name == "boolean_carve_region":
+                    has_exec_plan = prop.cutter_spec is not None and bool(prop.cutter_spec.safe)
+                    if prop.cutter_spec is not None and not prop.cutter_spec.safe:
+                        plan_diag = {"decline_reasons": list(prop.cutter_spec.decline_reasons)}
                 dec = authorize_repair(
                     cls,
                     prop,
@@ -814,8 +838,8 @@ class InteractiveRefinementSession:
                     is_isolated_validation_fixture=self.is_isolated_validation_fixture,
                 )
                 blocking = list(dec.blocking_reasons)
-                eligible = bool(dec.eligible_for_suggestion) and not is_ai
-                authorized_now = bool(dec.authorized)
+                eligible = bool(dec.eligible_for_suggestion) and not is_ai and has_exec_plan
+                authorized_now = bool(dec.authorized) and has_exec_plan
             else:
                 blocking = ["ai_observation_advisory_only" if is_ai else "no_automated_operation_for_class"]
 
@@ -896,6 +920,7 @@ class InteractiveRefinementSession:
                     clay_image_path=clay_p,
                     overlay_image_path=ov_p,
                     ai_notes=list(cls.ai_notes),
+                    plan_diagnostics=plan_diag,
                     cluster=cls,
                     proposal=prop,
                     decision=dec,
@@ -934,6 +959,9 @@ class InteractiveRefinementSession:
                 defect_class=item.defect_class,
                 operation_name=item.operation_name,
                 risk_tier=item.risk_tier,
+                proposal_title=item.title,
+                region_label=item.region_label,
+                operation_label=item.operation_label,
                 base_mesh_path=str(self.active_mesh_path),
                 base_mesh_sha256=self.active_mesh_sha256,
                 outcome=RepairOutcome.REJECTED,
@@ -947,6 +975,9 @@ class InteractiveRefinementSession:
                 defect_class=item.defect_class,
                 operation_name=item.operation_name,
                 risk_tier=item.risk_tier,
+                proposal_title=item.title,
+                region_label=item.region_label,
+                operation_label=item.operation_label,
                 base_mesh_path=str(self.active_mesh_path),
                 base_mesh_sha256=self.active_mesh_sha256,
                 outcome=RepairOutcome.REJECTED,
@@ -960,12 +991,36 @@ class InteractiveRefinementSession:
                 defect_class=item.defect_class,
                 operation_name=item.operation_name,
                 risk_tier=item.risk_tier,
+                proposal_title=item.title,
+                region_label=item.region_label,
+                operation_label=item.operation_label,
                 base_mesh_path=str(self.active_mesh_path),
                 base_mesh_sha256=self.active_mesh_sha256,
                 outcome=RepairOutcome.REJECTED,
                 can_accept=False,
                 rejection_reasons=["no_executable_proposal"],
             )
+
+        if item.proposal.operation_name == "deform_localized_region":
+            d_rs = list(item.proposal.params.get("decline_reasons") or [])
+            if not item.proposal.params.get("mask_spec") or d_rs:
+                reasons = d_rs or ["missing_mask_spec"]
+                return RepairPreviewResult(
+                    proposal_id=proposal_id,
+                    cluster_id=item.cluster_id,
+                    defect_class=item.defect_class,
+                    operation_name=item.operation_name,
+                    risk_tier=item.risk_tier,
+                    proposal_title=item.title,
+                    region_label=item.region_label,
+                    operation_label=item.operation_label,
+                    base_mesh_path=str(self.active_mesh_path),
+                    base_mesh_sha256=self.active_mesh_sha256,
+                    outcome=RepairOutcome.REQUIRES_HUMAN_REVIEW,
+                    can_accept=False,
+                    rejection_reasons=["deformation_plan_declined:" + ",".join(str(x) for x in reasons)],
+                    tool_diagnostics={"decline_reasons": reasons},
+                )
 
         risk_tier = OPERATION_RISK_TIERS.get(item.proposal.operation_name, OperationRiskTier.T4)
         if risk_tier in (OperationRiskTier.T3, OperationRiskTier.T4):
@@ -975,6 +1030,9 @@ class InteractiveRefinementSession:
                 defect_class=item.defect_class,
                 operation_name=item.operation_name,
                 risk_tier=risk_tier.value,
+                proposal_title=item.title,
+                region_label=item.region_label,
+                operation_label=item.operation_label,
                 base_mesh_path=str(self.active_mesh_path),
                 base_mesh_sha256=self.active_mesh_sha256,
                 outcome=RepairOutcome.REJECTED,
@@ -990,6 +1048,9 @@ class InteractiveRefinementSession:
                 defect_class=item.defect_class,
                 operation_name=item.operation_name,
                 risk_tier=risk_tier.value,
+                proposal_title=item.title,
+                region_label=item.region_label,
+                operation_label=item.operation_label,
                 base_mesh_path=str(self.active_mesh_path),
                 base_mesh_sha256=self.active_mesh_sha256,
                 outcome=RepairOutcome.REQUIRES_HUMAN_REVIEW,
@@ -1003,6 +1064,9 @@ class InteractiveRefinementSession:
                 defect_class=item.defect_class,
                 operation_name=item.operation_name,
                 risk_tier=risk_tier.value,
+                proposal_title=item.title,
+                region_label=item.region_label,
+                operation_label=item.operation_label,
                 base_mesh_path=str(self.active_mesh_path),
                 base_mesh_sha256=self.active_mesh_sha256,
                 outcome=RepairOutcome.REQUIRES_HUMAN_REVIEW,
@@ -1089,12 +1153,38 @@ class InteractiveRefinementSession:
             if (self.is_isolated_validation_fixture and explicit_human_approval)
             else ("human_approved" if explicit_human_approval else f"auto_{self.approval_mode.value}")
         )
+        tr = tx.tool_result if isinstance(tx.tool_result, dict) else {}
+        ms = tx.step.mask_stats if isinstance(tx.step.mask_stats, dict) else (tr.get("mask_stats") if isinstance(tr.get("mask_stats"), dict) else {})
+        tool_diag: dict[str, Any] = {}
+        if item.operation_name == "deform_localized_region" or ms:
+            t_cnt = int(ms.get("target_vertex_count", 0))
+            tr_cnt = int(ms.get("transition_vertex_count", 0))
+            tool_diag = {
+                "mode": str(tr.get("mode") or item.proposal.params.get("mode") or ""),
+                "target_vertex_count": t_cnt,
+                "transition_vertex_count": tr_cnt,
+                "eligible_vertex_count": int(ms.get("eligible_vertex_count", t_cnt + tr_cnt)),
+                "locked_vertex_count": int(ms.get("locked_vertex_count", 0)),
+                "feature_protected_vertex_count": int(ms.get("feature_protected_vertex_count", 0)),
+                "isolated_component_vertex_count": int(ms.get("isolated_component_vertex_count", 0)),
+                "moved_vertex_count": int(tr.get("moved_vertex_count", 0)),
+                "max_actual_displacement_norm": float(tr.get("max_actual_displacement_norm", 0.0)),
+                "inverted_faces_count": int(tr.get("inverted_faces_count", 0)),
+                "collapsed_faces_count": int(tr.get("collapsed_faces_count", 0)),
+                "max_edge_stretch_ratio": float(tr.get("max_edge_stretch_ratio", 1.0)),
+                "min_edge_shrink_ratio": float(tr.get("min_edge_shrink_ratio", 1.0)),
+                "control_point_count": int(tr.get("control_point_count", len(item.proposal.params.get("control_points_blender") or []))),
+                "direction_blender": tr.get("direction_blender") or item.proposal.params.get("direction_blender"),
+            }
         preview = RepairPreviewResult(
             proposal_id=proposal_id,
             cluster_id=item.cluster_id,
             defect_class=item.defect_class,
             operation_name=item.operation_name,
             risk_tier=risk_tier.value,
+            proposal_title=item.title,
+            region_label=item.region_label,
+            operation_label=item.operation_label,
             base_mesh_path=str(self.active_mesh_path),
             base_mesh_sha256=self.active_mesh_sha256,
             preview_glb_path=str(tx.saved_candidate_glb_path) if tx.saved_candidate_glb_path else "",
@@ -1107,6 +1197,7 @@ class InteractiveRefinementSession:
             remaining_discrepancies=rem_disc,
             category_checks=cats,
             rejection_reasons=rej_reasons,
+            tool_diagnostics=tool_diag,
             operation_ms=step.operation_ms,
             render_ms=step.render_ms,
             eval_ms=step.eval_ms,

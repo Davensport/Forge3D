@@ -269,6 +269,7 @@ def _extract_visible_anchor_vertices(
     comb_dir_world: np.ndarray,
     max_displacement_world: float,
     max_anchors: int = 64,
+    include_concave_bowl: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, list[list[float]] | None]:
     """Select visible surface vertices & per-anchor local displacement vectors (pure NumPy, zero SciPy).
 
@@ -385,7 +386,7 @@ def _extract_visible_anchor_vertices(
             disps_list.append(dvec)
 
     # Concave dent bowl recovery (mode_sign > 0): include depressed interior cavity floor vertices
-    if mode_sign > 0 and anchors_list and len(faces) > 0:
+    if include_concave_bowl and mode_sign > 0 and anchors_list and len(faces) > 0:
         rim_arr = np.asarray(anchors_list, dtype=np.float64)
         rim_ctr = rim_arr.mean(axis=0)
         rim_span = max(0.06 * diag_world, float(np.linalg.norm(rim_arr.max(axis=0) - rim_arr.min(axis=0))))
@@ -492,6 +493,238 @@ def build_silhouette_correction_plan(
     n_scale = float(norm.get("scale", 1.0))
     n_offset = np.asarray(norm.get("offset", [0.0, 0.0, 0.0]), dtype=np.float64)
     cams = cam_data.get("cameras") or {}
+
+    if dcls == "contour_deviation":
+        bboxes = dict(cluster.bboxes_by_view)
+        if pview not in bboxes and cluster.bbox_2d_norm is not None:
+            bboxes[pview] = list(cluster.bbox_2d_norm)
+        opp_map = {"front": "back", "back": "front", "left": "right", "right": "left"}
+        if pview in bboxes and pview in opp_map:
+            ov = opp_map[pview]
+            if ov not in bboxes:
+                x0, y0, x1, y1 = bboxes[pview]
+                bboxes[ov] = [max(0.0, 1.0 - x1), y0, min(1.0, 1.0 - x0), y1]
+
+        paired_by_view: dict[str, dict[str, dict[str, Any] | None]] = {}
+        for vw, bbox in bboxes.items():
+            vr = next((v for v in comparison.views if v.view == vw), None)
+            cam = cams.get(vw)
+            if vr is None or cam is None:
+                continue
+            if str(cam.get("camera_type", "ORTHO")).upper() != "ORTHO":
+                return SilhouetteCorrectionPlan(
+                    safe=False, defect_class=dcls, primary_view=pview,
+                    decline_reasons=["non_orthographic_camera"],
+                )
+            res_px = int(cam.get("resolution", render_result.resolution))
+            est_ex = _extract_view_displacement_estimate(
+                vr, cam, n_scale, n_offset, bbox, -1, res_px, known_aligned_camera=known_aligned_camera,
+            )
+            est_mi = _extract_view_displacement_estimate(
+                vr, cam, n_scale, n_offset, bbox, +1, res_px, known_aligned_camera=known_aligned_camera,
+            )
+            paired_by_view[vw] = {"excess": est_ex, "missing": est_mi}
+
+        verts_gltf, faces, _oc, _mats = load_combined_raw_mesh(Path(mesh_path))
+        if len(verts_gltf) == 0 or len(faces) == 0:
+            return SilhouetteCorrectionPlan(
+                safe=False, defect_class=dcls, primary_view=pview,
+                decline_reasons=["empty_candidate_mesh"],
+            )
+        verts_bl = gltf_to_blender(verts_gltf)
+        diag_world = max(1e-5, float(np.linalg.norm(verts_bl.max(axis=0) - verts_bl.min(axis=0))))
+
+        p_pair = paired_by_view.get(pview) or {}
+        p_ex = p_pair.get("excess")
+        p_mi = p_pair.get("missing")
+        if p_ex is None or p_mi is None:
+            return SilhouetteCorrectionPlan(
+                safe=False, defect_class=dcls, primary_view=pview,
+                decline_reasons=["no_measurable_paired_contour_shift"],
+            )
+
+        dir_dot = float(np.dot(p_ex["dir_world"], p_mi["dir_world"]))
+        if dir_dot < 0.25:
+            return SilhouetteCorrectionPlan(
+                safe=False, defect_class=dcls, primary_view=pview,
+                conflict_detected=True,
+                decline_reasons=[f"conflicting_paired_shift_directions(dot={dir_dot:.2f})"],
+            )
+
+        w_ex = float(p_ex["pixel_count"])
+        w_mi = float(p_mi["pixel_count"])
+        tot_w = max(1.0, w_ex + w_mi)
+        comb_dir = (p_ex["dir_world"] * w_ex + p_mi["dir_world"] * w_mi) / tot_w
+        dn = float(np.linalg.norm(comb_dir))
+        if dn < 1e-6:
+            return SilhouetteCorrectionPlan(
+                safe=False, defect_class=dcls, primary_view=pview,
+                decline_reasons=["degenerate_combined_direction"],
+            )
+        comb_dir = comb_dir / dn
+        weighted_shift_sum = float(p_ex["shift_world"]) * w_ex + float(p_mi["shift_world"]) * w_mi
+        weighted_shift_den = tot_w
+
+        corrob_views: list[str] = [pview]
+        opp_v = opp_map.get(pview, "")
+        if opp_v and opp_v in paired_by_view:
+            opp_pair = paired_by_view[opp_v]
+            opp_ests = [e for e in (opp_pair.get("excess"), opp_pair.get("missing")) if e is not None]
+            coherent_opp = [
+                e for e in opp_ests
+                if float(e.get("radial_coherence", 0.0)) >= 0.50
+                and float(e.get("shift_world", 0.0)) >= 0.005 * diag_world
+            ]
+            agree_opp = [e for e in coherent_opp if float(np.dot(e["dir_world"], comb_dir)) >= 0.25]
+            if agree_opp:
+                corrob_views.append(opp_v)
+                for ae in agree_opp:
+                    aw = float(ae["pixel_count"]) * 0.5
+                    weighted_shift_sum += float(ae["shift_world"]) * aw
+                    weighted_shift_den += aw
+            else:
+                opposing = [
+                    e for e in coherent_opp
+                    if float(np.dot(e["dir_world"], comb_dir)) < -0.25
+                    and float(e.get("shift_world", 0.0)) >= 0.008 * diag_world
+                ]
+                if opposing:
+                    worst_dot = min(float(np.dot(e["dir_world"], comb_dir)) for e in opposing)
+                    return SilhouetteCorrectionPlan(
+                        safe=False, defect_class=dcls, primary_view=pview,
+                        corroborating_views=corrob_views,
+                        conflict_detected=True,
+                        decline_reasons=[f"conflicting_multiview_evidence:{pview}_vs_{opp_v}(dot={worst_dot:.2f})"],
+                    )
+
+        if require_multiview and len(corrob_views) < 2:
+            return SilhouetteCorrectionPlan(
+                safe=False, defect_class=dcls, primary_view=pview,
+                corroborating_views=corrob_views,
+                decline_reasons=["single_view_unconstrained_depth"],
+            )
+
+        mean_shift_world = weighted_shift_sum / max(1.0, weighted_shift_den)
+        shift_norm = min(float(max_displacement_norm), mean_shift_world / diag_world)
+        max_disp_world = float(max_displacement_norm) * diag_world
+
+        p_vr = next(v for v in comparison.views if v.view == pview)
+        p_cam = cams[pview]
+        anc_ex, disp_ex, _ = _extract_visible_anchor_vertices(
+            verts_bl, faces, p_ex, p_vr, p_cam, n_scale, n_offset, -1,
+            diag_world, comb_dir, max_displacement_world=max_disp_world,
+            max_anchors=32, include_concave_bowl=False,
+        )
+        anc_mi, disp_mi, _ = _extract_visible_anchor_vertices(
+            verts_bl, faces, p_mi, p_vr, p_cam, n_scale, n_offset, +1,
+            diag_world, comb_dir, max_displacement_world=max_disp_world,
+            max_anchors=32, include_concave_bowl=False,
+        )
+        anc_parts = [a for a in (anc_ex, anc_mi) if len(a) > 0]
+        disp_parts = [d for d in (disp_ex, disp_mi) if len(d) > 0]
+        if not anc_parts:
+            return SilhouetteCorrectionPlan(
+                safe=False, defect_class=dcls, primary_view=pview,
+                corroborating_views=corrob_views,
+                decline_reasons=["no_visible_surface_anchors"],
+            )
+        anchors = np.vstack(anc_parts)
+        local_disps = np.vstack(disp_parts)
+
+        prot_boxes = [p.bounds_3d_blender for p in (protected_regions or []) if len(p.bounds_3d_blender) == 2]
+        editable_anchors: list[np.ndarray] = []
+        editable_disps: list[np.ndarray] = []
+        for ap, dv in zip(anchors, local_disps):
+            in_prot = False
+            for pb in prot_boxes:
+                b0 = np.minimum(np.asarray(pb[0]), np.asarray(pb[1]))
+                b1 = np.maximum(np.asarray(pb[0]), np.asarray(pb[1]))
+                if bool(np.all(ap >= b0 - 1e-4) and np.all(ap <= b1 + 1e-4)):
+                    in_prot = True
+                    break
+            if not in_prot:
+                editable_anchors.append(ap)
+                editable_disps.append(dv)
+        if not editable_anchors:
+            return SilhouetteCorrectionPlan(
+                safe=False, defect_class=dcls, primary_view=pview,
+                corroborating_views=corrob_views,
+                decline_reasons=["target_fully_protected"],
+            )
+
+        ed_arr = np.asarray(editable_anchors, dtype=np.float64)
+        dv_arr = np.asarray(editable_disps, dtype=np.float64)
+        moved_pts = ed_arr + dv_arr
+        perp_views = ("left", "right") if pview in ("front", "back") else ("front", "back")
+        for vw in perp_views:
+            if vw not in cams:
+                continue
+            vr_c = next((v for v in comparison.views if v.view == vw), None)
+            if vr_c is None or not Path(vr_c.reference_path).exists():
+                continue
+            ref_c = extract_foreground_mask(Path(vr_c.reference_path))
+            rc_h, rc_w = ref_c.shape
+            rx_m, ry_m, _ = _project_blender_to_view_px(moved_pts, cams[vw], n_scale, n_offset, vr_c, rc_h, rc_w)
+            ix_m = np.clip(np.round(rx_m).astype(np.int64), 0, rc_w - 1)
+            iy_m = np.clip(np.round(ry_m).astype(np.int64), 0, rc_h - 1)
+            ref_dil = cv2.dilate(ref_c.astype(np.uint8) * 255, np.ones((7, 7), np.uint8)) > 127
+            outside_frac = float(np.mean(~ref_dil[iy_m, ix_m]))
+            if outside_frac > 0.35 and vw not in corrob_views:
+                return SilhouetteCorrectionPlan(
+                    safe=False, defect_class=dcls, primary_view=pview,
+                    corroborating_views=corrob_views,
+                    conflict_detected=True,
+                    decline_reasons=[f"conflicting_multiview_evidence:projection_exits_ref_{vw}({outside_frac:.2f})"],
+                )
+
+        t_min = ed_arr.min(axis=0)
+        t_max = ed_arr.max(axis=0)
+        target_box_bl = [
+            [round(float(x), 5) for x in t_min - 0.008 * diag_world],
+            [round(float(x), 5) for x in t_max + 0.008 * diag_world],
+        ]
+        falloff_norm = float(np.clip(max(0.09, shift_norm * 3.0), 0.08, 0.14))
+        ctrl_pts = [
+            DeformationControlPoint(
+                position_blender=[round(float(x), 5) for x in ap],
+                displacement_blender=[round(float(x), 5) for x in dv],
+                radius_norm=round(max(0.05, falloff_norm * 0.85), 4),
+            )
+            for ap, dv in zip(ed_arr, dv_arr)
+        ]
+        mask_spec = DeformationMaskSpec(
+            target_bounds_blender=target_box_bl,
+            target_seed_points_blender=[[round(float(x), 5) for x in ap] for ap in ed_arr],
+            falloff_radius_norm=round(falloff_norm, 4),
+            falloff_profile=FalloffProfile.SMOOTHSTEP,
+            protected_bounds_blender=prot_boxes,
+            respect_component_boundaries=True,
+            preserve_sharp_edges=True,
+            preserve_material_boundaries=True,
+            preserve_uv_seams=True,
+            preserve_thin_features=True,
+        )
+        is_sym, _sym_iou = check_reference_lr_symmetry(comparison)
+        return SilhouetteCorrectionPlan(
+            safe=True,
+            defect_class=dcls,
+            primary_view=pview,
+            corroborating_views=corrob_views,
+            mode="contour_pull",
+            mask_spec=mask_spec,
+            control_points=ctrl_pts,
+            direction_blender=[round(float(x), 5) for x in comb_dir],
+            displacement_scale_norm=round(shift_norm, 5),
+            target_bounds_blender=target_box_bl,
+            symmetry_paired=is_sym,
+            adaptive_subdivide=False,
+            notes=[
+                f"mode=contour_pull(paired_shift, ex_anc={len(anc_ex)}, mi_anc={len(anc_mi)})",
+                f"views={','.join(corrob_views)}",
+                f"shift_norm={shift_norm:.4f}",
+                f"falloff_norm={falloff_norm:.4f}",
+            ],
+        )
 
     if dcls in ("missing_silhouette", "silhouette_dent"):
         mode_sign = +1

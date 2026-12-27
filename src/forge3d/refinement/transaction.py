@@ -449,10 +449,12 @@ class RepairTransaction:
                     outcome=RepairOutcome.REJECTED,
                     rejection_reasons=early_reasons,
                     deformation_metrics={
+                        "moved_vertex_count": int(tr.get("moved_vertex_count", 0)),
                         "inverted_face_count": int(tr.get("inverted_faces_count", 0)),
                         "collapsed_face_count": int(tr.get("collapsed_faces_count", 0)),
                         "max_edge_stretch": float(tr.get("max_edge_stretch_ratio", 1.0)),
                         "min_edge_shrink": float(tr.get("min_edge_shrink_ratio", 1.0)),
+                        "mask_stats": dict(tr.get("mask_stats") or self.step.mask_stats or {}),
                     },
                 )
                 if self.candidate_dir is not None:

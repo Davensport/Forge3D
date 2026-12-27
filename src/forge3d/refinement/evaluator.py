@@ -675,6 +675,7 @@ def evaluate_repair_candidate(
             si_detail,
         )
     else:
+        si_ok = True
         _add(
             "no_self_intersection_regression",
             "Self-Intersections",

@@ -512,9 +512,9 @@ class RefineWorkspacePanel(QWidget):
             self.mode_combo.blockSignals(False)
         self.mode_desc_lbl.setText(APPROVAL_MODE_DESCRIPTIONS.get(mode, ""))
 
-    def set_proposals(self, items: list[ProposalViewItem]) -> None:
+    def set_proposals(self, items: list[ProposalViewItem], *, select_proposal_id: str | None = None) -> None:
         self._all_items = list(items)
-        self._apply_filters()
+        self._apply_filters(preferred_proposal_id=select_proposal_id)
 
     def set_preview(self, preview: RepairPreviewResult | None) -> None:
         self._active_preview = preview
@@ -523,16 +523,53 @@ class RefineWorkspacePanel(QWidget):
             return
         self.preview_grp.setVisible(True)
         mb, ma = preview.metrics_before, preview.metrics_after
-        parts = [f"Outcome: {preview.outcome.value}"]
-        if "degenerate_triangles" in mb and "degenerate_triangles" in ma:
-            parts.append(f"Degenerate: {mb['degenerate_triangles']} → {ma['degenerate_triangles']}")
-        if "duplicate_vertices" in mb and "duplicate_vertices" in ma:
-            parts.append(f"Duplicates: {mb['duplicate_vertices']} → {ma['duplicate_vertices']}")
-        if "mean_iou" in mb and "mean_iou" in ma:
-            parts.append(f"Mean IoU: {mb['mean_iou']:.3f} → {ma['mean_iou']:.3f}")
-        parts.append(f"Time: op {preview.operation_ms:.0f}ms · eval {preview.eval_ms:.0f}ms")
+        td = preview.tool_diagnostics or {}
+        is_shape_op = preview.operation_name in (
+            "deform_localized_region",
+            "boolean_carve_region",
+            "blend_seam_and_cleanup_residual",
+        )
+        parts = [f"Attempted: {preview.operation_label or preview.operation_name} [{preview.risk_tier}]"]
+        if preview.proposal_title or preview.region_label:
+            parts.append(f"Finding: {preview.proposal_title or preview.defect_class} — {preview.region_label}")
+        parts.append(f"Outcome: {preview.outcome.value}")
+
+        if is_shape_op:
+            if "mean_iou" in mb and "mean_iou" in ma:
+                d_iou = float(ma["mean_iou"]) - float(mb["mean_iou"])
+                parts.append(f"Mean IoU: {mb['mean_iou']:.3f} → {ma['mean_iou']:.3f} ({d_iou:+.3f})")
+            if td and ("target_vertex_count" in td or "moved_vertex_count" in td):
+                parts.append(
+                    f"Mask: target {int(td.get('target_vertex_count', 0)):,} · "
+                    f"trans {int(td.get('transition_vertex_count', 0)):,} · "
+                    f"locked {int(td.get('locked_vertex_count', 0)):,} · "
+                    f"moved {int(td.get('moved_vertex_count', 0)):,}"
+                )
+            if td and "max_actual_displacement_norm" in td:
+                parts.append(
+                    f"Deform: disp {float(td.get('max_actual_displacement_norm', 0.0)):.4f}×diag · "
+                    f"stretch {float(td.get('max_edge_stretch_ratio', 1.0)):.2f} · "
+                    f"shrink {float(td.get('min_edge_shrink_ratio', 1.0)):.2f} · "
+                    f"inv {int(td.get('inverted_faces_count', 0))}"
+                )
+            if "degenerate_triangles" in mb and "degenerate_triangles" in ma and mb["degenerate_triangles"] != ma["degenerate_triangles"]:
+                parts.append(f"Degenerate: {mb['degenerate_triangles']} → {ma['degenerate_triangles']}")
+            if "duplicate_vertices" in mb and "duplicate_vertices" in ma and mb["duplicate_vertices"] != ma["duplicate_vertices"]:
+                parts.append(f"Duplicates: {mb['duplicate_vertices']} → {ma['duplicate_vertices']}")
+        else:
+            if "degenerate_triangles" in mb and "degenerate_triangles" in ma:
+                parts.append(f"Degenerate: {mb['degenerate_triangles']} → {ma['degenerate_triangles']}")
+            if "duplicate_vertices" in mb and "duplicate_vertices" in ma:
+                parts.append(f"Duplicates: {mb['duplicate_vertices']} → {ma['duplicate_vertices']}")
+            if "mean_iou" in mb and "mean_iou" in ma:
+                parts.append(f"Mean IoU: {mb['mean_iou']:.3f} → {ma['mean_iou']:.3f}")
+
+        if preview.render_ms > 0.0:
+            parts.append(f"Time: op {preview.operation_ms:.0f}ms · render {preview.render_ms:.0f}ms · eval {preview.eval_ms:.0f}ms")
+        else:
+            parts.append(f"Time: op {preview.operation_ms:.0f}ms · eval {preview.eval_ms:.0f}ms")
         if preview.rejection_reasons:
-            parts.append("Blocked: " + "; ".join(preview.rejection_reasons[:3]))
+            parts.append("Blocked: " + "; ".join(preview.rejection_reasons[:4]))
         if preview.remaining_discrepancies:
             parts.append("Remaining: " + "; ".join(preview.remaining_discrepancies[:2]))
         self.prev_summary_lbl.setText("\n".join(parts))
@@ -601,11 +638,15 @@ class RefineWorkspacePanel(QWidget):
             self.mode_desc_lbl.setText(APPROVAL_MODE_DESCRIPTIONS.get(mode, ""))
             self.approval_mode_changed.emit(mode)
 
-    def _apply_filters(self) -> None:
+    def _apply_filters(self, *, preferred_proposal_id: str | None = None) -> None:
         sev_f = str(self.sev_filter.currentData() or "")
         elig_f = str(self.elig_filter.currentData() or "")
         src_f = str(self.src_filter.currentData() or "")
         st_f = str(self.status_filter.currentData() or "")
+
+        old_pid = self._selected_item.proposal_id if self._selected_item is not None else ""
+        pref_pid = preferred_proposal_id or old_pid
+        pref_ckey = self._selected_item.cluster_key if self._selected_item is not None else ""
 
         items = []
         for it in self._all_items:
@@ -622,8 +663,11 @@ class RefineWorkspacePanel(QWidget):
             items.append(it)
 
         self._filtered_items = items
+        self.queue_list.blockSignals(True)
         self.queue_list.clear()
-        for it in items:
+        target_row = -1
+        ckey_row = -1
+        for row_i, it in enumerate(items):
             tag = "AI" if it.is_ai_only else (it.risk_tier or "INFO")
             st = "" if it.user_status == "open" else f" [{it.user_status}]"
             prefix = "◇" if it.is_ai_only else "●"
@@ -631,10 +675,20 @@ class RefineWorkspacePanel(QWidget):
             li = QListWidgetItem(row_txt)
             li.setForeground(QColor("#9BA6B4" if it.is_ai_only else _SEV_DOT_COLOR.get(it.severity, "#DCE3EB")))
             self.queue_list.addItem(li)
+            if pref_pid and it.proposal_id == pref_pid:
+                target_row = row_i
+            if ckey_row < 0 and pref_ckey and it.cluster_key == pref_ckey:
+                ckey_row = row_i
 
         if items:
-            self.queue_list.setCurrentRow(0)
+            if target_row < 0:
+                target_row = ckey_row if ckey_row >= 0 else 0
+            self.queue_list.setCurrentRow(target_row)
+            self.queue_list.blockSignals(False)
+            chosen = items[target_row]
+            self._display_selected_item(chosen, emit_signal=(chosen.proposal_id != old_pid))
         else:
+            self.queue_list.blockSignals(False)
             self._selected_item = None
             self.prop_title_lbl.setText("No findings match the current filter.")
             self.prop_badges_lbl.setText("")
@@ -655,7 +709,9 @@ class RefineWorkspacePanel(QWidget):
     def _on_queue_row_changed(self, row: int) -> None:
         if row < 0 or row >= len(self._filtered_items):
             return
-        it = self._filtered_items[row]
+        self._display_selected_item(self._filtered_items[row], emit_signal=True)
+
+    def _display_selected_item(self, it: ProposalViewItem, *, emit_signal: bool = True) -> None:
         self._selected_item = it
         self.prop_title_lbl.setText(it.title)
         badge_parts = [it.source_label, it.region_label]
@@ -683,6 +739,17 @@ class RefineWorkspacePanel(QWidget):
             f"Protected: {it.protected_summary}",
             f"Blocking Reasons: {', '.join(it.blocking_reasons) if it.blocking_reasons else 'none'}",
         ]
+        pd = it.plan_diagnostics or {}
+        if pd:
+            if pd.get("mode"):
+                adv_lines.append(
+                    f"Plan: mode={pd.get('mode')} · anchors={pd.get('control_point_count', 0)} · "
+                    f"shift={pd.get('displacement_scale_norm')} · falloff={pd.get('falloff_radius_norm')}"
+                )
+            if pd.get("direction_blender"):
+                adv_lines.append(f"Direction (Blender): {pd.get('direction_blender')}")
+            if pd.get("decline_reasons"):
+                adv_lines.append("Plan Declined: " + ", ".join(str(x) for x in pd.get("decline_reasons")))
         if it.ai_notes:
             adv_lines.append("AI Advisory Notes: " + " | ".join(it.ai_notes))
         self.adv_lbl.setText("\n".join(adv_lines))
@@ -690,7 +757,8 @@ class RefineWorkspacePanel(QWidget):
         self.preview_btn.setEnabled(self._can_preview_selected())
         self.dismiss_btn.setEnabled(not it.stale)
         self.intentional_btn.setEnabled(not it.stale)
-        self.proposal_selected.emit(it)
+        if emit_signal:
+            self.proposal_selected.emit(it)
 
     def _on_preview_clicked(self) -> None:
         if self._selected_item is not None and self._can_preview_selected():

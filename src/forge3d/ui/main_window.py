@@ -686,10 +686,10 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             logger.warning("Could not initialize refine session for %s: %s", mesh_path, exc)
 
-    def _refresh_refine_ui(self) -> None:
+    def _refresh_refine_ui(self, *, select_proposal_id: str | None = None) -> None:
         rf = self.right_panel.refine_panel
         rf.set_approval_mode(self.refine_session.approval_mode)
-        rf.set_proposals(self.refine_session.proposals)
+        rf.set_proposals(self.refine_session.proposals, select_proposal_id=select_proposal_id)
         rf.set_preview(self.refine_session.active_preview)
         rf.update_worker_telemetry(self.render_worker.telemetry())
         is_orig = bool(
@@ -862,7 +862,7 @@ class MainWindow(QMainWindow):
         self._refine_worker.start()
 
     def _on_refine_preview_ready(self, preview: RepairPreviewResult) -> None:
-        self._refresh_refine_ui()
+        self._refresh_refine_ui(select_proposal_id=preview.proposal_id)
         if preview.preview_glb_path and Path(preview.preview_glb_path).exists():
             vp = self.viewport_panel.viewport
             vp.set_compare_labels("BEFORE (Accepted)", "PREVIEW (Uncommitted)")

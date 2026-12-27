@@ -181,6 +181,10 @@ def authorize_repair(
             if proposal.cutter_spec is None or not proposal.cutter_spec.safe:
                 c_rs = proposal.cutter_spec.decline_reasons if proposal.cutter_spec else ["missing_cutter_spec"]
                 blocking.append("unsafe_or_missing_cutter:" + ",".join(c_rs))
+        if op_name == "deform_localized_region":
+            if not proposal.params.get("mask_spec") or proposal.params.get("decline_reasons"):
+                d_rs = list(proposal.params.get("decline_reasons") or ["missing_deformation_mask_spec"])
+                blocking.append("unsafe_or_missing_deformation_plan:" + ",".join(str(x) for x in d_rs))
 
     # Gate 5: Attempt stall & resource budgets
     target_key = f"{cluster.cluster_id}:{op_name}"

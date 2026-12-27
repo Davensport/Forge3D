@@ -399,3 +399,299 @@ def test_refine_workspace_ui_interactions_offscreen(qtbot, tmp_path: Path, monke
     # Check Wipe compare combo exists at index 3
     assert win.viewport_panel.compare_mode_combo.itemData(3) == "wipe"
     win.close()
+
+
+def test_declined_maskless_deform_proposal_blocked_by_authority_and_session(tmp_path: Path) -> None:
+    """Declined/maskless deform_localized_region proposals must never pass authority or run Blender."""
+    from forge3d.inspection.agent_interface import CorrectionAttemptTracker
+    from forge3d.refinement.authority import authorize_repair
+    from forge3d.refinement.schemas import (
+        DefectCluster,
+        EvidenceQuality,
+        OperationRiskTier,
+        RefinementBudget,
+        RepairProposal,
+    )
+    from forge3d.refinement.schemas import AlignmentCompatibilityResult
+
+    cls = DefectCluster(
+        cluster_id="cls_decl",
+        defect_class="contour_deviation",
+        region_label="Left View (lower anatomical left)",
+        primary_view="left",
+        corroborating_views=["left", "right"],
+        evidence_tier=EvidenceTier.TIER_1_VERIFIED,
+        evidence_quality=EvidenceQuality.CV_CORROBORATED,
+        localization_class=LocalizationAccuracyClass.PROJECTED_DEPTH_VERIFIED,
+    )
+    hollow_prop = RepairProposal(
+        cluster_id="cls_decl",
+        defect_class="contour_deviation",
+        operation_name="deform_localized_region",
+        risk_tier=OperationRiskTier.T2,
+        params={"decline_reasons": ["defect_class_not_deform_eligible:contour_deviation"], "conflict_detected": False},
+        requires_reference_alignment=True,
+    )
+    dec = authorize_repair(
+        cls,
+        hollow_prop,
+        ApprovalMode.APPROVE_EACH,
+        CorrectionAttemptTracker(),
+        RefinementBudget(),
+        alignment_result=AlignmentCompatibilityResult(compatible=True),
+        human_approved_proposal=True,
+    )
+    assert dec.authorized is False
+    assert any("unsafe_or_missing_deformation_plan" in r for r in dec.blocking_reasons)
+
+    # Also verify session.generate_preview refuses to launch Blender for a declined/maskless proposal
+    proj = ProjectManager.create(tmp_path / "Projects", "DeclDeformTest")
+    try:
+        mesh = _make_sample_glb(proj.source_meshes_dir / "asset.glb")
+        sess = InteractiveRefinementSession(blender_executable="", approval_mode=ApprovalMode.SUGGEST_ONLY)
+        sess.initialize_for_mesh(proj, mesh)
+        sess.proposals = [
+            ProposalViewItem(
+                proposal_id=hollow_prop.proposal_id,
+                cluster_key="contour_deviation:left:lower_left",
+                cluster_id=cls.cluster_id,
+                title="Positional / Curvature Shift",
+                description="Declined test proposal",
+                defect_class="contour_deviation",
+                region_label=cls.region_label,
+                operation_name="deform_localized_region",
+                operation_label="Localized contour deformation / shift",
+                risk_tier="T2",
+                evidence_tier=cls.evidence_tier.value,
+                evidence_quality=cls.evidence_quality.value,
+                localization_class=cls.localization_class.value,
+                base_mesh_sha256=sess.active_mesh_sha256,
+                cluster=cls,
+                proposal=hollow_prop,
+            )
+        ]
+        prev = sess.generate_preview(hollow_prop.proposal_id, explicit_human_approval=True)
+        assert prev.can_accept is False
+        assert prev.outcome == RepairOutcome.REQUIRES_HUMAN_REVIEW
+        assert any("deformation_plan_declined" in r for r in prev.rejection_reasons)
+        assert prev.operation_label == "Localized contour deformation / shift"
+        assert prev.proposal_title == "Positional / Curvature Shift"
+    finally:
+        proj.close()
+
+
+@pytest.mark.ui
+def test_refine_panel_preserves_selection_and_shows_shape_diagnostics(qtbot) -> None:
+    """Refreshing proposals after preview must keep the selected T2 row and display real diagnostics."""
+    from forge3d.ui.widgets.refine_panel import RefineWorkspacePanel
+
+    panel = RefineWorkspacePanel()
+    qtbot.addWidget(panel)
+
+    p0 = ProposalViewItem(
+        proposal_id="pid_t0",
+        cluster_key="degenerate_triangles::",
+        cluster_id="cls_001",
+        title="Collapsed / Zero-Area Triangles",
+        description="5 zero-area triangles",
+        defect_class="degenerate_triangles",
+        region_label="Global",
+        source_label="Measured Geometry",
+        risk_tier="T0",
+        operation_name="clean_degenerate_geometry",
+        operation_label="Collapse degenerate triangles (safe)",
+        evidence_tier=EvidenceTier.TIER_1_VERIFIED.value,
+        evidence_quality="measured_exact",
+        localization_class="exact_indices",
+        eligible=True,
+    )
+    p1 = ProposalViewItem(
+        proposal_id="pid_t2",
+        cluster_key="contour_deviation:left:lower_left",
+        cluster_id="cls_005",
+        title="Positional / Curvature Shift",
+        description="Paired tail shift",
+        defect_class="contour_deviation",
+        region_label="Left View (lower anatomical left)",
+        source_label="Reference CV",
+        risk_tier="T2",
+        operation_name="deform_localized_region",
+        operation_label="Localized contour deformation / shift",
+        evidence_tier=EvidenceTier.TIER_2_SUSPECTED.value,
+        evidence_quality="cv_single_view",
+        localization_class="projected_depth_verified",
+        eligible=True,
+        plan_diagnostics={
+            "mode": "contour_pull",
+            "control_point_count": 33,
+            "displacement_scale_norm": 0.015,
+            "falloff_radius_norm": 0.09,
+            "direction_blender": [0.0, -0.38, 0.92],
+        },
+    )
+
+    panel.set_proposals([p0, p1])
+    panel.queue_list.setCurrentRow(1)
+    assert panel._selected_item is not None and panel._selected_item.proposal_id == "pid_t2"
+
+    # Refresh with explicit select_proposal_id (and verify camera-focus signal is NOT re-emitted needlessly)
+    emitted: list[str] = []
+    panel.proposal_selected.connect(lambda it: emitted.append(it.proposal_id))
+    panel.set_proposals([p0, p1], select_proposal_id="pid_t2")
+    assert panel.queue_list.currentRow() == 1
+    assert panel._selected_item is not None and panel._selected_item.proposal_id == "pid_t2"
+    assert emitted == []
+    assert "mode=contour_pull" in panel.adv_lbl.text()
+
+    prev = RepairPreviewResult(
+        proposal_id="pid_t2",
+        cluster_id="cls_005",
+        defect_class="contour_deviation",
+        operation_name="deform_localized_region",
+        risk_tier="T2",
+        proposal_title="Positional / Curvature Shift",
+        region_label="Left View (lower anatomical left)",
+        operation_label="Localized contour deformation / shift",
+        base_mesh_path="base.glb",
+        base_mesh_sha256="abc",
+        outcome=RepairOutcome.REJECTED,
+        can_accept=False,
+        metrics_before={"degenerate_triangles": 5, "duplicate_vertices": 0, "mean_iou": 0.8856},
+        metrics_after={"degenerate_triangles": 5, "duplicate_vertices": 0, "mean_iou": 0.8937},
+        rejection_reasons=["early_reject:no_vertices_moved"],
+        tool_diagnostics={
+            "target_vertex_count": 0,
+            "transition_vertex_count": 0,
+            "locked_vertex_count": 770501,
+            "moved_vertex_count": 0,
+            "max_actual_displacement_norm": 0.0,
+            "max_edge_stretch_ratio": 1.0,
+            "min_edge_shrink_ratio": 1.0,
+            "inverted_faces_count": 0,
+        },
+        operation_ms=1200.0,
+        eval_ms=50.0,
+    )
+    panel.set_preview(prev)
+    txt = panel.prev_summary_lbl.text()
+    assert "Localized contour deformation / shift" in txt
+    assert "Positional / Curvature Shift" in txt
+    assert "moved 0" in txt
+    assert "early_reject:no_vertices_moved" in txt
+    # Unchanged hygiene counts should not clutter a rejected shape-op summary
+    assert "Degenerate:" not in txt
+
+
+def test_paired_contour_deviation_plan_builds_anchors_and_rejects_opposite_conflict(tmp_path: Path) -> None:
+    """contour_deviation must build a safe dual-flank contour_pull plan when views agree, and decline on conflict."""
+    import json
+    from PIL import Image
+    from forge3d.inspection.renderer import CORE_ORTHO_VIEWS, InspectionRenderResult
+    from forge3d.inspection.schemas import ReferenceComparisonSummary, RegistrationTransform, ViewComparisonResult
+    from forge3d.refinement.schemas import DefectCluster, EvidenceQuality
+    from forge3d.refinement.silhouette_solver import build_silhouette_correction_plan
+
+    # Simple subdivided bar extending along +Y in Blender coords, slightly drooped in -Z
+    m = trimesh.creation.box(extents=[0.16, 0.80, 0.16]).subdivide().subdivide()
+    # Export with glTF Y-up convention matching Forge3D (Blender X,Y,Z -> glTF X,Z,-Y)
+    v_bl = np.asarray(m.vertices, dtype=np.float64)
+    v_gl = np.column_stack([v_bl[:, 0], v_bl[:, 2], -v_bl[:, 1]])
+    m_gl = trimesh.Trimesh(vertices=v_gl, faces=m.faces, process=False)
+    glb = tmp_path / "bar.glb"
+    m_gl.export(str(glb))
+
+    res = 256
+    ortho = 1.6
+    # Minimal orthographic camera matrices matching Blender's left (+X -> -X) & right (-X -> +X) views
+    # Blender left view looks along -X: cam_right = (0, 1, 0), cam_up = (0, 0, 1), cam_fwd = (-1, 0, 0)
+    mw_left = np.array([[0, 0, 1, 2], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
+    mw_right = np.array([[0, 0, -1, -2], [-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
+    pm = np.diag([2.0 / ortho, 2.0 / ortho, -0.1, 1.0])
+    cam_data = {
+        "resolution": res,
+        "normalization": {"scale": 1.0, "offset": [0.0, 0.0, 0.0]},
+        "cameras": {
+            "left": {"camera_type": "ORTHO", "resolution": res, "ortho_scale": ortho, "matrix_world": mw_left.tolist(), "view_matrix": np.linalg.inv(mw_left).tolist(), "projection_matrix": pm.tolist()},
+            "right": {"camera_type": "ORTHO", "resolution": res, "ortho_scale": ortho, "matrix_world": mw_right.tolist(), "view_matrix": np.linalg.inv(mw_right).tolist(), "projection_matrix": pm.tolist()},
+        },
+    }
+    cam_path = tmp_path / "cameras.json"
+    cam_path.write_text(json.dumps(cam_data), encoding="utf-8")
+
+    def _save_mask(path: Path, y0: int, y1: int, x0: int, x1: int) -> None:
+        arr = np.zeros((res, res, 4), dtype=np.uint8)
+        arr[y0:y1, x0:x1, :] = 255
+        Image.fromarray(arr, mode="RGBA").save(path)
+
+    # Rendered box spans y=[-0.08..0.08] -> py=[115..141], x=[-0.40..0.40] -> px=[64..192]
+    sil_l = tmp_path / "left_sil.png"
+    ref_l = tmp_path / "left_ref.png"
+    sil_r = tmp_path / "right_sil.png"
+    ref_r_agree = tmp_path / "right_ref_agree.png"
+    ref_r_conflict = tmp_path / "right_ref_conflict.png"
+    _save_mask(sil_l, 114, 142, 63, 193)
+    _save_mask(ref_l, 98, 126, 63, 193)          # shifted UP (+Z) by 16 px
+    _save_mask(sil_r, 114, 142, 63, 193)
+    _save_mask(ref_r_agree, 98, 126, 63, 193)    # agrees: shifted UP (+Z)
+    _save_mask(ref_r_conflict, 130, 158, 63, 193)  # conflicts: shifted DOWN (-Z)
+
+    ren = InspectionRenderResult(
+        cache_key="syn",
+        output_dir=tmp_path,
+        cameras_json_path=cam_path,
+        views=list(CORE_ORTHO_VIEWS),
+        passes=["silhouette"],
+        files={"left": {"silhouette": sil_l}, "right": {"silhouette": sil_r}},
+        cameras=cam_data["cameras"],
+        normalization=cam_data["normalization"],
+        resolution=res,
+        cache_hit=True,
+        duration_seconds=0.0,
+    )
+    cls = DefectCluster(
+        cluster_id="cls_cd",
+        defect_class="contour_deviation",
+        region_label="Left View (tail)",
+        primary_view="left",
+        corroborating_views=["left"],
+        bbox_2d_norm=[0.20, 0.35, 0.80, 0.62],
+        bboxes_by_view={"left": [0.20, 0.35, 0.80, 0.62]},
+        evidence_tier=EvidenceTier.TIER_2_SUSPECTED,
+        evidence_quality=EvidenceQuality.CV_SINGLE_VIEW,
+        localization_class=LocalizationAccuracyClass.CV_MASK_ANCHORED,
+    )
+
+    def _make_comp(right_ref: Path) -> ReferenceComparisonSummary:
+        return ReferenceComparisonSummary(
+            views=[
+                ViewComparisonResult(
+                    view="left", reference_path=str(ref_l), render_path=str(sil_l), silhouette_path=str(sil_l),
+                    silhouette_iou=0.45, alignment_confidence=0.90,
+                    registration=RegistrationTransform(scale=1.0, tx=0.0, ty=0.0, confidence=0.90),
+                ),
+                ViewComparisonResult(
+                    view="right", reference_path=str(right_ref), render_path=str(sil_r), silhouette_path=str(sil_r),
+                    silhouette_iou=0.45, alignment_confidence=0.90,
+                    registration=RegistrationTransform(scale=1.0, tx=0.0, ty=0.0, confidence=0.90),
+                ),
+            ],
+            mean_silhouette_iou=0.45,
+        )
+
+    plan_ok = build_silhouette_correction_plan(
+        cluster=cls, mesh_path=glb, render_result=ren, comparison=_make_comp(ref_r_agree),
+    )
+    assert plan_ok.safe is True
+    assert plan_ok.mode == "contour_pull"
+    assert plan_ok.mask_spec is not None
+    assert len(plan_ok.control_points) >= 4
+    assert any("ex_anc=" in n and "mi_anc=" in n and "ex_anc=0" not in n and "mi_anc=0" not in n for n in plan_ok.notes)
+    assert plan_ok.direction_blender[2] > 0.7  # shifted UP (+Z in Blender)
+    assert set(plan_ok.corroborating_views) == {"left", "right"}
+
+    plan_bad = build_silhouette_correction_plan(
+        cluster=cls, mesh_path=glb, render_result=ren, comparison=_make_comp(ref_r_conflict),
+    )
+    assert plan_bad.safe is False
+    assert plan_bad.conflict_detected is True
+    assert any("conflicting_multiview_evidence" in r for r in plan_bad.decline_reasons)
