@@ -48,6 +48,8 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_r2b_godot_showcase_integration.py` | `blender` | 1 real integration test: clean-project Godot 4.7.2 R2-B showcase import verifying V1/V3/V5 `.scn`, all 5 PBR channels, auto-import launchers, and `0` errors |
 | `tests/test_r3a_regional_geometry_unit.py` | unit | 5 tests: Windows commit/RSS telemetry, MV-Adapter Stage 7 per-view decode guard, universal regional schemas/strategy separation, `O(F log F)` untextured detail metrics, and selective cache invalidation (`rigid_socket` vs `seam_merge`) |
 | `tests/test_r3a_cross_asset_and_showcase_integration.py` | `blender` | 2 real integration tests: Scout Human + Treasure Chest cross-asset extraction/selective cache invalidation (zero AI gen) and clean-project Godot 4.7.2 R3-A neutral-clay showcase import (`0` errors) |
+| `tests/test_r3b_facial_anatomy_unit.py` | unit | 5 tests: strategy routing & non-biological bypass, `LocalHeadFrame` round-trip, reptilian dark-sclera vs human round-pupil eye textures, 3D orbital painted-eye erasure preserving distant gold accents, and R3-B `ToolRegistry` schemas |
+| `tests/test_r3b_blender_and_godot_integration.py` | `blender` | 3 real integration tests: conservative boundary repair closing accidental hole while preserving intentional opening, synthetic head `reconstruct_facial_anatomy` (`FacialRig` + blink + roar checks), and `GodotShowcase_R3B` `Skeleton3D` + 11 `AnimationPlayer` clips import (`0` errors) |
 
 ### Unified Visual Evaluation Harness (`scripts/forge3d_eval.py`)
 ```powershell
@@ -59,6 +61,8 @@ Run the entire suite from `d:\Forge3D`:
 .\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r2b_drake --tag r2b_v01
 # R3-A untextured regional geometry sheets + interactive neutral-clay GodotShowcase_R3A
 .\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r3a_geometry --tag r3a_v01
+# R3-B functional facial anatomy, rig, V5 transfer, 6 sheets, GIF & GodotShowcase_R3B
+.\.venv\Scripts\python.exe scripts\forge3d_eval.py --mode r3b_anatomy
 ```
 
 ## 2. Permanent 4-Tier Testing Efficiency Workflow

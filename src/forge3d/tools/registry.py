@@ -491,6 +491,55 @@ class ExportTexturedPbrGlbParams(BaseModel):
     articulation_overrides: dict[str, Any] | None = None
 
 
+class RepairSmallUnintendedBoundariesParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    intentional_opening_boxes_bl: list[Any] | None = None
+    protected_aabbs_bl: list[Any] | None = None
+    max_hole_span_ratio: float = Field(default=0.045, gt=0.001, le=0.5)
+    max_loop_verts: int = Field(default=260, ge=3, le=4096)
+    remove_micro_specks: bool = True
+    micro_speck_face_ratio: float = Field(default=0.0005, ge=0.0, le=0.05)
+    export_normals: bool = False
+
+
+class ReconstructFacialAnatomyParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    plan_dict: dict[str, Any]
+    eye_texture_paths: dict[str, str]
+    output_blend_path: str = Field(min_length=1)
+    output_rigged_glb_path: str = Field(min_length=1)
+    base_skin_rgb: list[int] | None = None
+
+
+class BakeV5TexturesOntoR3BSkinParams(BaseModel):
+    blend_path: str = Field(min_length=1)
+    v5_source_glb: str = Field(min_length=1)
+    highres_repaired_glb: str = Field(min_length=1)
+    output_dir: str = Field(min_length=1)
+    uv_skin_glb_path: str = ""
+    resolution: int = Field(default=2048, ge=512, le=4096)
+    padding_px: int = Field(default=8, ge=2, le=32)
+
+
+class ApplyTransferredTexturesToBlendParams(BaseModel):
+    blend_path: str = Field(min_length=1)
+    skin_albedo_path: str = Field(min_length=1)
+    skin_orm_path: str = Field(min_length=1)
+    skin_normal_path: str = Field(min_length=1)
+    output_blend_path: str = Field(min_length=1)
+    output_textured_glb_path: str = Field(min_length=1)
+    eyelid_rgb_override: list[int] | None = None
+
+
+class RenderFacialAnatomyPosesParams(BaseModel):
+    blend_path: str = Field(min_length=1)
+    output_dir: str = Field(min_length=1)
+    shots: list[dict[str, Any]] = Field(min_length=1)
+    resolution: int = Field(default=768, ge=256, le=2048)
+    clay_mode_override_rgb: list[int] | None = None
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default Forge3D tool registry with Phase 1 active tools and future schemas."""
     reg = ToolRegistry()
@@ -840,6 +889,41 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Export glTF 2.0 PBR GLB/glTF with shared packed ORM (R=AO, G=Roughness, B=Metallic), normals, tangents, and sockets.",
             phase_target="Phase 5A.2",
             params_model=ExportTexturedPbrGlbParams,
+        ),
+        ToolDefinition(
+            name="repair_small_unintended_boundaries",
+            category=ToolCategory.GEOMETRY,
+            description="Conservatively cap small accidental boundary holes while preserving intentional openings and protected regions.",
+            phase_target="R3-B",
+            params_model=RepairSmallUnintendedBoundariesParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_facial_anatomy",
+            category=ToolCategory.GEOMETRY,
+            description="Construct orbital cavities, movable eyeballs, thick concentric eyelids, curved mouth/oral cavity, inferred internal anatomy, FacialRig armature, and animation clips.",
+            phase_target="R3-B",
+            params_model=ReconstructFacialAnatomyParams,
+        ),
+        ToolDefinition(
+            name="bake_v5_textures_onto_r3b_skin",
+            category=ToolCategory.MATERIALS,
+            description="Transfer V5 albedo/ORM and bake fresh R2 tangent normals onto R3-B reconstructed base skin UV atlas.",
+            phase_target="R3-B",
+            params_model=BakeV5TexturesOntoR3BSkinParams,
+        ),
+        ToolDefinition(
+            name="apply_transferred_textures_to_blend",
+            category=ToolCategory.MATERIALS,
+            description="Bind transferred PBR skin textures (post painted-eye erasure) onto editable R3-B blend and re-export rigged GLB.",
+            phase_target="R3-B",
+            params_model=ApplyTransferredTexturesToBlendParams,
+        ),
+        ToolDefinition(
+            name="render_facial_anatomy_poses",
+            category=ToolCategory.INSPECTION,
+            description="Render consistent multi-angle neutral-clay, material-preview, and wireframe facial anatomy poses.",
+            phase_target="R3-B",
+            params_model=RenderFacialAnatomyPosesParams,
         ),
     ]
     for t in active_tools:

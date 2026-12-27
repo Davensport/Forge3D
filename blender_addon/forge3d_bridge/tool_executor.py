@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops, texture_ops
+from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops, texture_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -386,6 +386,50 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         per_object_textures=p["per_object_textures"],
         export_format=str(p.get("export_format", "GLB")),
         articulation_overrides=p.get("articulation_overrides"),
+    ),
+    "repair_small_unintended_boundaries": lambda p: anatomy_ops.repair_small_unintended_boundaries(
+        p["input_glb_path"],
+        p["output_glb_path"],
+        intentional_opening_boxes_bl=p.get("intentional_opening_boxes_bl"),
+        protected_aabbs_bl=p.get("protected_aabbs_bl"),
+        max_hole_span_ratio=float(p.get("max_hole_span_ratio", 0.045)),
+        max_loop_verts=int(p.get("max_loop_verts", 260)),
+        remove_micro_specks=bool(p.get("remove_micro_specks", True)),
+        micro_speck_face_ratio=float(p.get("micro_speck_face_ratio", 0.0005)),
+        export_normals=bool(p.get("export_normals", False)),
+    ),
+    "reconstruct_facial_anatomy": lambda p: anatomy_ops.reconstruct_facial_anatomy(
+        p["input_glb_path"],
+        p["plan_dict"],
+        p["eye_texture_paths"],
+        p["output_blend_path"],
+        p["output_rigged_glb_path"],
+        base_skin_rgb=p.get("base_skin_rgb"),
+    ),
+    "bake_v5_textures_onto_r3b_skin": lambda p: anatomy_ops.bake_v5_textures_onto_r3b_skin(
+        p["blend_path"],
+        p["v5_source_glb"],
+        p["highres_repaired_glb"],
+        p["output_dir"],
+        uv_skin_glb_path=str(p.get("uv_skin_glb_path", "")),
+        resolution=int(p.get("resolution", 2048)),
+        padding_px=int(p.get("padding_px", 8)),
+    ),
+    "apply_transferred_textures_to_blend": lambda p: anatomy_ops.apply_transferred_textures_to_blend(
+        p["blend_path"],
+        p["skin_albedo_path"],
+        p["skin_orm_path"],
+        p["skin_normal_path"],
+        p["output_blend_path"],
+        p["output_textured_glb_path"],
+        eyelid_rgb_override=p.get("eyelid_rgb_override"),
+    ),
+    "render_facial_anatomy_poses": lambda p: anatomy_ops.render_facial_anatomy_poses(
+        p["blend_path"],
+        p["output_dir"],
+        p["shots"],
+        resolution=int(p.get("resolution", 768)),
+        clay_mode_override_rgb=p.get("clay_mode_override_rgb"),
     ),
     "shutdown": _handle_shutdown,
 }

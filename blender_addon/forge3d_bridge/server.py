@@ -123,6 +123,11 @@ def _handle_client(conn: socket.socket) -> None:
                 "export_textured_pbr_glb",
                 "export_exr_to_raw_f32",
                 "unwrap_proxy_smart_uv",
+                "repair_small_unintended_boundaries",
+                "reconstruct_facial_anatomy",
+                "bake_v5_textures_onto_r3b_skin",
+                "apply_transferred_textures_to_blend",
+                "render_facial_anatomy_poses",
             }
             wait_s = 900.0 if req.get("tool") in long_tools else 115.0
             completed = pending.done.wait(timeout=wait_s)
