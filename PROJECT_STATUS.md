@@ -1,6 +1,6 @@
 # Forge3D Project Status
 
-**Current Phase**: Phase 1–4D Complete (`2015bba`) + Phase 4.5A (`82d8132`) + Phase 4.5B (`85061a7`) + Phase 4.5B.1 (`63bfc3f`) + **Phase 4.5B.2 Complete & Verified** — **Phase 5A Pending User Approval** ([PHASE4_5_ARCHITECTURE.md](PHASE4_5_ARCHITECTURE.md))  
+**Current Phase**: Phase 1–4D Complete (`2015bba`) + Phase 4.5A (`82d8132`) + Phase 4.5B (`85061a7`) + Phase 4.5B.1 (`63bfc3f`) + **Phase 4.5B.2 Complete & Verified (`80a5831`)** — **Phase 5A Plan Delivered, Pending User Approval** ([PHASE5_ARCHITECTURE.md](PHASE5_ARCHITECTURE.md))  
 **Last Updated**: 2026-12-26  
 **Target Host**: Windows 11 Home 10.0.26300 / RTX 4070 Ti SUPER (16 GB, CUDA Driver 13.2, Driver 595.79) / Ryzen 9 7900X / 32 GB RAM / Blender 5.2.3 LTS
 
@@ -243,6 +243,10 @@
   - **Tests**: Tier 1 + Tier 2 **`19 passed`** (`test_phase45b2_boundary_prep.py` `2/2` in `3.66s` + `4.5B/4.5B.1` `17/17`); Tier 4 full offscreen pytest **`154 passed, 1 skipped in 157.36s`**; Real-GPU OpenGL 3.3 Core **`3 passed in 7.37s`**.
   - **Honest Remaining Notes**: Godot native import remains untested (`godot_engine_import_tested=False`, not installed); right dock `Parts` panel has minor right-edge checkbox clipping at default `1480px` window width (UI layout polish item); high-poly masters (`2.37M` tris Drake C2, `669k` tris Scout) are ready for Phase 5A proxy decimation, UV unwrapping, baking, and texturing.
 
+### Phase 5 — Planning & Feasibility Review *(Delivered — Pending User Approval — Not Implemented)*
+- [ ] **Architectural Plan ([PHASE5_ARCHITECTURE.md](PHASE5_ARCHITECTURE.md))**: Completed independent texturing technology & license evaluation, critique of prior `PHASE4_5_ARCHITECTURE.md` notes (`MV-Adapter` SDXL RAIL++-M + `nvdiffrast` exclusion, `Hunyuan3D-Paint` `21 GB` + Win CUDA + EU/UK/KR clauses, two-tier delighting for painted reference glare/shadows), universal proxy/UV/baking/PBR/Texture Studio/Godot design, and staged milestone plan (`5A.1 → 5A.2 [earliest textured Drake/Scout/Chest] → 5A.3 → opt. 5A.4`).
+- [ ] **Read-Only Asset & Environment Audit**: Verified all 3 assembled masters (`Drake C2` `2.37M` tris, `Scout` `669k` tris, `Treasure Chest` `621k` tris modular 3-node) and all 20 original/dedicated references (`has_uv=False` on all masters). Flagged that assembled masters currently reside **only** in prior-conversation scratch dirs (`...\brain\a92b6613-...`) and `%APPDATA%\Forge3D\settings.json` `default_projects_dir` points to `milestone45a_proof\scratch_projects` — recommended Pre-5A archival copy to `H:\Forge3D\Projects\`. Verified Blender 5.2.3 LTS **Cycles `OPTIX`/`CUDA`** active and located existing portable **Godot 4.7.2** (`C:\Users\Dylan\Desktop\Godot_v4.7.2-stable_win64_console.exe`) & `4.6.2`. Zero code modified, zero installs, zero downloads, zero original asset edits.
+
 ## Next Gate
 
-**Phase 4 (Milestones 4A–4D + `2015bba`) and Phase 4.5 (Milestones 4.5A `82d8132`, 4.5B `85061a7`, 4.5B.1 `63bfc3f`, and 4.5B.2) are complete and verified.** Phase 5A (Early Texturing & Baking), Phase 4.5C, Phase 5B, and Phases 6–9 remain **pending explicit user approval**. Do **NOT** begin Phase 5A, download models/dependencies, install Godot, or modify original user projects until approved.
+**Phase 4 (Milestones 4A–4D + `2015bba`) and Phase 4.5 (Milestones 4.5A `82d8132`, 4.5B `85061a7`, 4.5B.1 `63bfc3f`, and 4.5B.2 `80a5831`) are complete and verified. Phase 5A architectural planning (`PHASE5_ARCHITECTURE.md`) is delivered and awaiting explicit user approval of Decisions D1–D6.** Phase 5A implementation (`5A.1–5A.4`), Phase 4.5C, Phase 5B, and Phases 6–9 remain **pending explicit user approval**. Do **NOT** begin implementation, download models/dependencies, install software, or modify original user projects until approved.
