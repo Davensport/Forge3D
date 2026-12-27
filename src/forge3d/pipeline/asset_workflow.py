@@ -198,11 +198,16 @@ def create_project_godot_preview(
     shutil.copy2(glb_p, dst_glb)
 
     (pdir / "project.godot").write_text(
-        f'config_version=5\n\n[application]\nconfig/name="{title}"\nrun/main_scene="res://inspector.tscn"\nconfig/features=PackedStringArray("4.7")\n\n[display]\nwindow/size/viewport_width=1280\nwindow/size/viewport_height=800\n',
+        f'config_version=5\n\n[application]\nconfig/name="{title}"\nrun/main_scene="res://showcase.tscn"\nconfig/features=PackedStringArray("4.7")\n\n[display]\nwindow/size/viewport_width=1280\nwindow/size/viewport_height=800\n',
         encoding="utf-8",
     )
-    (pdir / "inspector.tscn").write_text(
-        '[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://inspector.gd" id="1"]\n[node name="Inspector" type="Node3D"]\nscript = ExtResource("1")\n',
+    (pdir / "showcase.tscn").write_text(
+        '[gd_scene load_steps=3 format=3]\n'
+        '[ext_resource type="Script" path="res://inspector.gd" id="1"]\n'
+        '[ext_resource type="PackedScene" path="res://assets/asset.glb" id="2"]\n'
+        '[node name="Inspector" type="Node3D"]\n'
+        'script = ExtResource("1")\n'
+        '[node name="InspectedAsset" parent="." instance=ExtResource("2")]\n',
         encoding="utf-8",
     )
     (pdir / "inspector.gd").write_text(
@@ -252,10 +257,13 @@ func _ready():
 	rim.rotation_degrees = Vector3(-28, 154, 0)
 	add_child(rim)
 
-	var packed = ResourceLoader.load("res://assets/asset.glb")
-	if packed != null:
-		var inst = packed.instantiate()
-		add_child(inst)
+	var inst = get_node_or_null("InspectedAsset")
+	if inst == null:
+		var packed = ResourceLoader.load("res://assets/asset.glb")
+		if packed != null:
+			inst = packed.instantiate()
+			add_child(inst)
+	if inst != null:
 		var first := true
 		var aabb := AABB()
 		var stk = [inst]
@@ -347,6 +355,7 @@ class AssetWorkflowRunner:
         ai_worker_python: Path | None = None,
         models_dir: Path | None = None,
         texture_worker_python: Path | None = None,
+        ai_backend: Any = None,
     ) -> None:
         self.blender_exe = blender_exe
         self.gpu_manager = gpu_manager or GpuResourceManager()
@@ -354,6 +363,7 @@ class AssetWorkflowRunner:
         self.ai_worker_python = ai_worker_python
         self.models_dir = models_dir
         self.texture_worker_python = texture_worker_python
+        self.ai_backend = ai_backend
 
     def run(
         self,
@@ -467,13 +477,14 @@ class AssetWorkflowRunner:
                             "No static neutral reference images present (and no existing mesh selected). "
                             "Add at least a Front reference in References tab first."
                         )
-                    if self.ai_worker_python is None or not Path(self.ai_worker_python).exists():
+                    if self.ai_backend is None and (self.ai_worker_python is None or not Path(self.ai_worker_python).exists()):
                         raise RuntimeError(
                             "Isolated AI worker (.venv-ai) not found. Configure it or supply an existing mesh."
                         )
                     if self.models_dir is None:
                         raise RuntimeError("Models directory not configured.")
 
+                    from forge3d.generation.backends.base import GenerationCancelledError
                     from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
                     from forge3d.generation.preprocessor import prepare_references_for_generation
                     from forge3d.generation.schemas import GenerationParams, QUALITY_PRESETS
@@ -484,43 +495,91 @@ class AssetWorkflowRunner:
                     if not installed:
                         raise RuntimeError("No local geometry AI model installed. Install Hunyuan3D-2mv in Model Manager.")
                     entry = installed[0]
-                    q_steps, q_octree = QUALITY_PRESETS.get(config.quality_preset, (30, 256))
+                    preset_cfg = QUALITY_PRESETS.get(config.quality_preset) or {}
                     gen_params = GenerationParams(
                         model_id=entry.model_id,
                         asset_category=config.asset_category,
                         quality_preset=config.quality_preset,
-                        num_inference_steps=q_steps,
-                        octree_resolution=q_octree,
+                        num_inference_steps=int(preset_cfg.get("num_inference_steps", 30)),
+                        guidance_scale=float(preset_cfg.get("guidance_scale", 5.0)),
+                        octree_resolution=int(preset_cfg.get("octree_resolution", 256)),
+                        num_chunks=int(preset_cfg.get("num_chunks", 10000)),
                         seed=config.seed,
                         input_mode="multiview" if len(safe_static) > 1 else "single",
                     )
                     prep_dir = run_dir / "prepared_refs"
                     bundle = prepare_references_for_generation(
-                        project,
-                        safe_static,
-                        entry,
-                        gen_params.input_mode,
-                        gen_params.background_mode,
-                        gen_params.border_ratio,
-                        prep_dir,
+                        project=project,
+                        model_entry=entry,
+                        input_mode=gen_params.input_mode,
+                        bg_mode=gen_params.background_mode,
+                        border_ratio=gen_params.border_ratio,
+                        output_dir=prep_dir,
                     )
+                    ok_vram, msg_vram, _unl = self.gpu_manager.ensure_capacity_for(
+                        "generation",
+                        float(entry.estimated_vram_gb) * 1024.0,
+                    )
+                    if not ok_vram:
+                        raise RuntimeError(msg_vram)
+
                     _emit("base_geometry", 0.16, f"Loading {entry.display_name} (sequential VRAM)…")
-                    backend = Hunyuan3DLocalBackend(Path(self.ai_worker_python))
+                    owns_backend = self.ai_backend is None
+                    backend = self.ai_backend if not owns_backend else Hunyuan3DLocalBackend(Path(self.ai_worker_python))
+
+                    def _on_gen_event(ev: dict[str, Any]) -> None:
+                        if cancel_event is not None and cancel_event.is_set():
+                            try:
+                                backend.request_cancel()
+                            except Exception:
+                                pass
+                        step = int(ev.get("step") or 0)
+                        total = max(1, int(ev.get("total") or gen_params.num_inference_steps))
+                        stage_txt = str(ev.get("stage") or "inference")
+                        if stage_txt == "inference" and step > 0:
+                            frac = 0.22 + 0.11 * min(1.0, step / float(total))
+                            _emit("base_geometry", frac, f"Generating geometry… step {step}/{total}")
+
                     try:
-                        backend.load_model(entry, Path(self.models_dir), low_vram_offload=True)
+                        load_res = backend.load_model(entry, Path(self.models_dir), low_vram_offload=True)
+                        self.gpu_manager.mark_loaded(
+                            "generation",
+                            entry.model_id,
+                            backend_id=getattr(backend, "backend_id", "hy3dgen_local"),
+                            estimated_vram_mb=float(entry.estimated_vram_gb) * 1024.0,
+                            measured_vram_mb=float((load_res or {}).get("vram_allocated_mb", 0.0)),
+                        )
+                        _check_cancel()
                         raw_out = project.root_dir / "meshes" / "generated_raw" / f"{run_id}_raw.glb"
                         raw_out.parent.mkdir(parents=True, exist_ok=True)
                         _emit("base_geometry", 0.22, "Running local offline 3D geometry generation…")
-                        backend.generate_candidate(entry, bundle, gen_params, config.seed, raw_out)
+                        backend.generate_candidate(
+                            entry,
+                            bundle,
+                            gen_params,
+                            config.seed,
+                            raw_out,
+                            event_cb=_on_gen_event,
+                        )
                         manifest.highres_source_glb = str(raw_out)
                         manifest.active_working_glb = str(raw_out)
                         st.output_path = str(raw_out)
                         st.status = "done"
                         st.elapsed_seconds = round(time.perf_counter() - t0, 2)
                         st.message = f"Generated raw mesh locally: {raw_out.name}"
+                    except GenerationCancelledError as exc:
+                        raise InterruptedError("Workflow cancelled by user.") from exc
                     finally:
                         # Always unload AI worker before starting Blender Cycles / texturing!
-                        backend.shutdown()
+                        try:
+                            backend.unload_model()
+                        except Exception:
+                            pass
+                        if owns_backend:
+                            try:
+                                backend.shutdown()
+                            except Exception:
+                                pass
                         self.gpu_manager.mark_unloaded("generation")
                 _snap("after_base_geometry")
                 save_workflow_manifest(run_dir, manifest)

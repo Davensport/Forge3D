@@ -242,6 +242,11 @@ class WorkflowPanel(QWidget):
         self.mem_lbl.setWordWrap(True)
         v.addWidget(self.mem_lbl)
 
+        self.workers_lbl = QLabel("Workers: checking…")
+        self.workers_lbl.setObjectName("muted")
+        self.workers_lbl.setWordWrap(True)
+        v.addWidget(self.workers_lbl)
+
         self.stage_list = QListWidget()
         self.stage_list.setMaximumHeight(168)
         for _sid, lbl in WORKFLOW_STAGE_ORDER:
@@ -284,6 +289,7 @@ class WorkflowPanel(QWidget):
 
         self._update_bio_controls()
         self.refresh_memory_label()
+        self.refresh_worker_readiness()
         self._update_output_buttons()
 
     def set_project(self, project: ProjectManager | None) -> None:
@@ -314,6 +320,7 @@ class WorkflowPanel(QWidget):
             self._last_output_glb = ""
             self._last_output_blend = ""
         self._update_bio_controls()
+        self.refresh_worker_readiness()
         self._update_output_buttons()
 
     def set_running(self, running: bool) -> None:
@@ -328,6 +335,34 @@ class WorkflowPanel(QWidget):
         v_txt = f"{snap.gpu_vram_free_mb:.0f}/{snap.gpu_vram_total_mb:.0f} MiB free" if snap.gpu_vram_total_mb > 0 else "N/A"
         c_txt = f"{snap.commit_free_mb:.0f}/{snap.commit_limit_mb:.0f} MiB free" if snap.commit_limit_mb > 0 else "N/A"
         self.mem_lbl.setText(f"VRAM: {v_txt}  |  Commit: {c_txt}")
+
+    def refresh_worker_readiness(self) -> None:
+        from forge3d.blender.detector import detect_blender_installations
+        from forge3d.models.manager import ModelManagerService
+
+        bl_ok = bool(self.settings.blender_executable and Path(self.settings.blender_executable).exists())
+        if not bl_ok:
+            bl_ok = bool(detect_blender_installations())
+        ai_py = self.settings.resolve_ai_worker_python()
+        ai_ok = ai_py.exists()
+        model_ok = False
+        model_name = "Hunyuan3D-2mv"
+        if self.settings.models_dir and Path(self.settings.models_dir).exists():
+            try:
+                inst = [m for m in ModelManagerService(Path(self.settings.models_dir)).list_models() if m.installable_in_phase2 and m.installed]
+                if inst:
+                    model_ok = True
+                    model_name = inst[0].display_name
+            except Exception:
+                pass
+        bl_txt = "Blender 5.2 ✓" if bl_ok else "Blender missing (configure in Settings)"
+        if ai_ok and model_ok:
+            ai_txt = f".venv-ai + {model_name} ✓"
+        elif not ai_ok:
+            ai_txt = ".venv-ai missing (run setup_ai_venv.ps1)"
+        else:
+            ai_txt = f"{model_name} not installed (install in Model Manager)"
+        self.workers_lbl.setText(f"Workers (auto-started): {bl_txt} | {ai_txt}")
 
     def apply_manifest(self, manifest: AssetWorkflowManifest, progress_frac: float | None = None) -> None:
         self._latest_manifest = manifest

@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import threading
 import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QByteArray, QObject, Signal
+from PySide6.QtCore import Qt, QByteArray, QObject, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -200,8 +201,13 @@ class NewProjectDialog(QDialog):
 class MainWindow(QMainWindow):
     """Forge3D Studio main desktop window."""
 
+    _workflow_progress_signal = Signal(object, str, float)
+
     def __init__(self, settings: AppSettings | None = None, start_monitor: bool = True) -> None:
         super().__init__()
+        self._workflow_progress_signal.connect(self._on_workflow_progress)
+        self._workflow_cancel_event: threading.Event | None = None
+        self._workflow_worker: BackgroundTaskWorker | None = None
         self.settings = settings or AppSettings.load()
         self.bridge = BlenderBridge()
         self.ai_backend = Hunyuan3DLocalBackend(self.settings.resolve_ai_worker_python())
@@ -1945,6 +1951,7 @@ class MainWindow(QMainWindow):
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
         killed_bl = self.bridge.emergency_stop() + self.render_worker.emergency_stop()
+        self.cancel_asset_workflow()
         killed_ai = self.ai_backend.emergency_stop()
         killed_vis = self.vision_backend.emergency_stop()
         self.gpu_manager.mark_unloaded("generation")
@@ -2855,7 +2862,10 @@ class MainWindow(QMainWindow):
             from forge3d.evaluation.godot_showcase import GODOT_DEFAULT_EXE
 
             godot_exe = GODOT_DEFAULT_EXE if GODOT_DEFAULT_EXE.exists() else None
-        ai_py = root_dir / ".venv-ai" / "Scripts" / "python.exe"
+        ai_py = self.settings.resolve_ai_worker_python()
+        if not ai_py.exists():
+            alt_ai = root_dir / ".venv-ai" / "Scripts" / "python.exe"
+            ai_py = alt_ai if alt_ai.exists() else ai_py
         tex_py = root_dir / ".venv-tex" / "Scripts" / "python.exe"
         return AssetWorkflowRunner(
             blender_exe=bl_exe,
@@ -2864,7 +2874,13 @@ class MainWindow(QMainWindow):
             ai_worker_python=ai_py if ai_py.exists() else None,
             models_dir=Path(self.settings.models_dir) if self.settings.models_dir else None,
             texture_worker_python=tex_py if tex_py.exists() else None,
+            ai_backend=self.ai_backend,
         )
+
+    def _on_workflow_progress(self, manifest, msg: str, frac: float) -> None:
+        wp = self.right_panel.workflow_panel
+        wp.apply_manifest(manifest, frac)
+        wp.set_status_message(msg, frac)
 
     def start_asset_workflow(self, cfg) -> None:
         self._launch_asset_workflow(cfg, resume_manifest=None)
@@ -2875,6 +2891,9 @@ class MainWindow(QMainWindow):
     def _launch_asset_workflow(self, cfg, resume_manifest=None) -> None:
         if self.project is None:
             QMessageBox.information(self, "No Project Open", "Create or open a project before running the workflow.")
+            return
+        if self._workflow_worker is not None and self._workflow_worker.isRunning():
+            QMessageBox.information(self, "Workflow Running", "A workflow is already running. Wait or click Cancel first.")
             return
         wp = self.right_panel.workflow_panel
         proj = self.project
@@ -2890,12 +2909,11 @@ class MainWindow(QMainWindow):
                 cfg,
                 resume_manifest=resume_manifest,
                 cancel_event=cancel_ev,
-                progress_cb=lambda m, msg, frac: QTimer.singleShot(
-                    0, lambda m=m, msg=msg, frac=frac: (wp.apply_manifest(m, frac), wp.set_status_message(msg, frac))
-                ),
+                progress_cb=lambda m, msg, frac: self._workflow_progress_signal.emit(m, msg, float(frac)),
             )
 
         def _ok(manifest) -> None:
+            self._workflow_worker = None
             wp.set_running(False)
             wp.apply_manifest(manifest, 1.0)
             self.left_panel.refresh_assets()
@@ -2904,16 +2922,20 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Workflow completed: {Path(manifest.final_exported_glb).name}", 6000)
 
         def _err(err_msg: str, tb: str) -> None:
+            self._workflow_worker = None
             wp.set_running(False)
             from forge3d.pipeline.asset_workflow import find_latest_workflow_manifest
 
             lm = find_latest_workflow_manifest(proj)
             if lm is not None:
                 wp.apply_manifest(lm)
-            if "cancelled" not in err_msg.lower():
+            if "cancelled" in err_msg.lower():
+                wp.set_status_message("Workflow cancelled by user.", 0.0)
+                self.statusBar().showMessage("Workflow cancelled.", 4000)
+            else:
                 self._show_error("Workflow Stopped", RuntimeError(err_msg), tb)
 
-        self._run_bg_task("End-to-End Asset Workflow", _work, _ok, _err)
+        self._workflow_worker = self._run_bg_task("End-to-End Asset Workflow", _work, _ok, _err)
 
     def cancel_asset_workflow(self) -> None:
         ev = getattr(self, "_workflow_cancel_event", None)
@@ -2999,6 +3021,10 @@ class MainWindow(QMainWindow):
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(1500)
+
+        if self._workflow_worker and self._workflow_worker.isRunning():
+            self.cancel_asset_workflow()
+            self._workflow_worker.wait(1500)
 
         for task in list(self._bg_tasks):
             if task.isRunning():

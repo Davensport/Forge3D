@@ -105,3 +105,164 @@ def test_e2e_asset_workflow_runner_on_disposable_prop(tmp_path: Path) -> None:
     manifest2 = runner.run(proj, cfg, resume_manifest=manifest)
     assert manifest2.completed is True
     assert manifest2.final_exported_glb == manifest.final_exported_glb
+
+
+@pytest.mark.ui
+def test_run_workflow_button_executes_through_mainwindow_ui(qtbot, tmp_path: Path, monkeypatch) -> None:
+    """Clicking the real Run End-to-End Workflow button must launch off-thread with zero NameError."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from forge3d.ui.main_window import MainWindow
+
+    # Create a tiny valid disposable GLB without needing Blender or GPU
+    import trimesh
+
+    src_glb = tmp_path / "dummy_prop.glb"
+    trimesh.creation.icosphere(subdivisions=1, radius=0.5).export(str(src_glb))
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    proj = ProjectManager.create(tmp_path / "ui_click_proj", name="UiClickProj", asset_category=AssetCategory.PROP)
+    win.project = proj
+    win.left_panel.set_project(proj)
+    win.right_panel.set_project(proj)
+
+    wp = win.right_panel.workflow_panel
+    wp.name_edit.setText("ClickTestProp")
+    wp.mesh_path_edit.setText(str(src_glb))
+    wp.chk_repair.setChecked(False)
+    wp.chk_optimize.setChecked(False)
+    wp.chk_facial.setChecked(False)
+    wp.chk_extremities.setChecked(False)
+    wp.chk_bake.setChecked(False)
+    wp.chk_godot.setChecked(False)
+
+    # Switch to Pipeline tab and click the actual button
+    win.right_panel.tabs.setCurrentWidget(wp)
+    qtbot.mouseClick(wp.run_btn, Qt.MouseButton.LeftButton)
+
+    qtbot.waitUntil(lambda: wp.run_btn.isEnabled() and wp._latest_manifest is not None and wp._latest_manifest.completed, timeout=15000)
+    manifest = wp._latest_manifest
+    assert manifest is not None and manifest.completed is True
+    assert manifest.final_exported_glb and Path(manifest.final_exported_glb).exists()
+    assert wp.progress.value() == 100
+    assert wp.stage_list.count() >= 8
+    win.close()
+
+
+def test_stage2_reference_generation_presets_and_preprocessor_wiring(tmp_path: Path, monkeypatch) -> None:
+    """Guard Stage 2 QUALITY_PRESETS dict unpacking, preprocessor signature, VRAM & event_cb wiring."""
+    import trimesh
+    from forge3d.core.models import ReferenceSlotType
+    from forge3d.hardware.gpu_manager import GpuResourceManager
+    from forge3d.models.catalog import get_model_entry
+    from forge3d.references.processor import import_reference_file
+
+    proj = ProjectManager.create(tmp_path / "stage2_ref_proj", name="Stage2RefProj", asset_category=AssetCategory.PROP)
+    ref_png = tmp_path / "front_ref.png"
+    img = Image.new("RGBA", (128, 128), (255, 255, 255, 255))
+    for y in range(28, 100):
+        for x in range(28, 100):
+            img.putpixel((x, y), (90, 95, 110, 255))
+    img.save(str(ref_png))
+    import_reference_file(proj, ReferenceSlotType.FRONT, ref_png)
+
+    real_entry = get_model_entry("hunyuan3d-2mv")
+    assert real_entry is not None
+    fake_entry = real_entry.model_copy(update={"installed": True})
+
+    from forge3d.models import manager as mgr_mod
+
+    monkeypatch.setattr(mgr_mod.ModelManagerService, "list_models", lambda self, gpu_vram_gb=16.0: [fake_entry])
+
+    events: list[str] = []
+
+    class _StubBackend:
+        backend_id = "stub_hy3d"
+
+        def __init__(self) -> None:
+            self.loaded = False
+            self.unloaded = False
+            self.params_seen = None
+            self.bundle_seen = None
+
+        def load_model(self, entry, models_dir, low_vram_offload=False):
+            self.loaded = True
+            return {"vram_allocated_mb": 1024.0}
+
+        def generate_candidate(self, entry, references, params, seed, output_glb_path, event_cb=None):
+            self.bundle_seen = references
+            self.params_seen = params
+            if event_cb:
+                event_cb({"stage": "inference", "step": 1, "total": 2})
+                event_cb({"stage": "inference", "step": 2, "total": 2})
+            trimesh.creation.box().export(str(output_glb_path))
+            return {"ok": True}
+
+        def unload_model(self):
+            self.unloaded = True
+            return {"unloaded": True}
+
+        def request_cancel(self):
+            pass
+
+    stub = _StubBackend()
+    gm = GpuResourceManager(reserve_mb=512.0, budget_mb=16384.0)
+    runner = AssetWorkflowRunner(
+        gpu_manager=gm,
+        models_dir=tmp_path / "models",
+        ai_backend=stub,
+    )
+    cfg = AssetWorkflowConfig(
+        asset_name="StubProp",
+        asset_category=AssetCategory.PROP,
+        enable_safe_repair=False,
+        enable_optimize_and_uv=False,
+        enable_bake_and_texture=False,
+        enable_godot_verify=False,
+    )
+    manifest = runner.run(proj, cfg, progress_cb=lambda _m, msg, _f: events.append(msg))
+    assert manifest.completed is True
+    assert stub.loaded is True
+    assert stub.unloaded is True
+    assert stub.params_seen is not None
+    assert stub.params_seen.num_inference_steps == 30
+    assert stub.params_seen.octree_resolution == 256
+    assert stub.bundle_seen is not None and "front" in stub.bundle_seen.used_views
+    assert any("step 1/2" in e for e in events)
+    assert manifest.stage_map()["base_geometry"].status == "done"
+    assert Path(manifest.final_exported_glb).exists()
+
+
+def test_create_project_godot_preview_imports_cleanly(tmp_path: Path) -> None:
+    import trimesh
+    from forge3d.evaluation.godot_showcase import GODOT_DEFAULT_EXE
+    from forge3d.pipeline.asset_workflow import create_project_godot_preview
+
+    if not GODOT_DEFAULT_EXE.exists():
+        pytest.skip("Godot 4.7.2 not available")
+
+    glb_p = tmp_path / "preview_box.glb"
+    trimesh.creation.box().export(str(glb_p))
+    res = create_project_godot_preview(glb_p, tmp_path / "gd_prev", GODOT_DEFAULT_EXE, launch=False)
+    assert res["imported"] is True
+    assert res["import_report"]["ok"] is True
+    assert res["import_report"]["verify"]["meshes"] >= 1
+    assert res["import_report"]["errors"] == []
+
+
+def test_windows_bat_launcher_check_only() -> None:
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bat = repo_root / "launch_forge3d.bat"
+    assert bat.exists()
+    proc = subprocess.run(
+        ["cmd.exe", "/c", str(bat), "-CheckOnly"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "Forge3D launcher OK" in proc.stdout
