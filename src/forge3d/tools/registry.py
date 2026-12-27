@@ -56,6 +56,29 @@ class ExportCollectionGlbParams(BaseModel):
     export_normals: bool = True
 
 
+class PreviewRegionSelectionParams(BaseModel):
+    object_name: str = ""
+    cut_spec: dict[str, Any] = Field(default_factory=dict)
+    preview_glb_path: str = ""
+    export_normals: bool = False
+
+
+class ExtractComponentRegionParams(BaseModel):
+    object_name: str = ""
+    cut_spec: dict[str, Any] = Field(default_factory=dict)
+    extracted_glb_path: str = Field(min_length=1)
+    trimmed_base_glb_path: str = Field(min_length=1)
+    export_normals: bool = False
+
+
+class AnalyzeComponentInterfaceParams(BaseModel):
+    object_name: str = ""
+    interface_plane_origin: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    interface_plane_normal: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    num_z_bins: int = Field(default=20, ge=8, le=40)
+    max_components: int = Field(default=40, ge=1, le=200)
+
+
 class RenderOrthoRefsParams(BaseModel):
     output_dir: str = Field(min_length=1)
     resolution: int = Field(default=1024, ge=256, le=2048)
@@ -547,6 +570,27 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Export only meshes inside the specified Blender collection (e.g., Forge3D_Refined) to GLB.",
             phase_target="Phase 4D",
             params_model=ExportCollectionGlbParams,
+        ),
+        ToolDefinition(
+            name="preview_region_selection",
+            category=ToolCategory.INSPECTION,
+            description="Non-destructively preview a region selection (plane, OBB, geodesic, component) and optionally export a color-coded preview GLB.",
+            phase_target="Phase 4.5A",
+            params_model=PreviewRegionSelectionParams,
+        ),
+        ToolDefinition(
+            name="extract_component_region",
+            category=ToolCategory.GEOMETRY,
+            description="Non-destructively split a working mesh into extracted component and trimmed base GLBs while preserving normal contract.",
+            phase_target="Phase 4.5A",
+            params_model=ExtractComponentRegionParams,
+        ),
+        ToolDefinition(
+            name="analyze_component_interface",
+            category=ToolCategory.INSPECTION,
+            description="Analyze a component mesh Z-profile (pedestal vs neck), connected islands, and exact boundary loop edge density.",
+            phase_target="Phase 4.5A",
+            params_model=AnalyzeComponentInterfaceParams,
         ),
         ToolDefinition(
             name="shutdown",

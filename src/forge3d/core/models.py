@@ -21,9 +21,18 @@ def new_id(prefix: str = "") -> str:
 
 class AssetCategory(str, Enum):
     CHARACTER = "character"
+    CREATURE = "creature"
     ORGANIC = "organic"
+    APPAREL_ARMOR = "apparel_armor"
+    WEAPON_EQUIPMENT = "weapon_equipment"
+    ARCHITECTURE = "architecture"
+    FURNITURE_PROP = "furniture_prop"
+    VEGETATION = "vegetation"
+    VEHICLE_MECHANICAL = "vehicle_mechanical"
+    ENVIRONMENT = "environment"
     PRECISION = "precision"
     PROP = "prop"
+    CUSTOM = "custom"
 
 
 class ProcessingMode(str, Enum):
@@ -110,6 +119,7 @@ class ProjectMetadata(BaseModel):
     name: str
     description: str = ""
     asset_category: AssetCategory = AssetCategory.PROP
+    asset_tags: list[str] = Field(default_factory=list)
     processing_mode: ProcessingMode = ProcessingMode.QUICK
     max_budget_minutes: int = Field(default=5, ge=1, le=2880)
     max_refinement_iterations: int = Field(default=12, ge=1, le=500)

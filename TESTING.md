@@ -410,3 +410,23 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 | `zero_orphan_processes` | PASS | `orphans=[]` |
 
 - **Standalone Embedded Report**: `milestone4d_proof/milestone4d_report.html` (`4.53 MB`, 14 real application screenshots base64-embedded).
+
+## 11. Milestone 4.5A Universal Component System, Region Selection & Regional Generation Verification (2026-12-26)
+
+- **Tier 1 (`tests/test_phase45a_unit.py` + `test_tool_registry.py` + `test_ui_smoke.py`)**: **`10 passed in 3.09s`** (offscreen).
+- **Tier 2 (`tests/test_phase45a_blender_integration.py`)**: **`1 passed in 3.59s`** (real Blender 5.2 across all 4 selection modes, `export_normals=False` non-inflation, pedestal detection, conservative micro-speck vs `inspect_detail`, boundary loop density).
+- **Tier 4 Offscreen Full Regression Suite**: **`135 passed, 1 skipped in 138.17s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.19s`**.
+- **Tier 3 Real-World PoC Validation & Live `Hunyuan3D-2mv` (`scripts/run_phase45a_validation.py`, `379.05s`, peak RSS `516.3 MiB`, `all_originals_sha256_intact=True`, `orphaned_processes=[]`)**:
+
+| PoC / Check | Status | Measured Detail |
+| --- | :---: | --- |
+| `Scout Human + Scout Head` | PASS | `9,317f` (`4,812v`) head / `150,830f` (`75,568v`) body, `0` breaches, `59.65×` total vertex ratio vs **`4.84×` measured boundary vertex ratio** (`203` vs `982` boundary verts, mean edge `0.003005` vs `0.003036`), pedestal detected (`z_max=-0.7993`, `neck_z=-0.7496`, `est_scale=0.2056×`), `22` islands (`20` micro-speck, `1` `inspect_detail`) |
+| `Drake Creature` tilted neck + `4/4` dedicated refs | PASS | `20.35s` on `1.54M` tris (`197,192f` head / `1,347,172f` body, `0` breaches); precedence `'Auto-Crop Only (4/4)' → 'Dedicated High-Res (4/4)'` |
+| `Drake Head C1` (`seed=42`, `380³`, `50` steps) | PASS | **`618,520v / 1,236,960t`**, `infer=54.2s`, `mc=39.3s`, `peakVRAM=5,708 MiB`, `22` islands (`21` micro-specks); T0 working copy cleanup `ok` |
+| `Drake Head C2` (`seed=108`, `380³`, `40` steps) | PASS | **`581,033v / 1,162,032t`**, `infer=39.0s`, `mc=38.5s`, `peakVRAM=5,708 MiB`, `9` islands (`8` micro-specks) |
+| `Treasure Chest` front lock + variant | PASS | `9,136f` lock / `485,538f` body (`0` breaches), `rigid_socket` `front_lock_mount`, auto-cropped preliminary lock variant **`74,762v / 149,504t`** (`23.9s`, `5,708 MiB`) |
+| Persistence & reopen | PASS | SQLite + atomic JSON round-trip verified (`2` components, `1` version, `3` Drake candidates) |
+| Originals SHA-256 intact | PASS | `Scout Human` (20), `Scout Head` (20), `Drake` (118), `Chest` (21), `Drake Head Refs` (4) |
+
+- **Standalone Embedded Report**: `milestone45a_proof/milestone45a_report.html` (`3.42 MB`, all screenshots & multi-view grids base64-embedded).

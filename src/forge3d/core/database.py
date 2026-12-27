@@ -188,6 +188,80 @@ CREATE TABLE IF NOT EXISTS refinement_rejections (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS assemblies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    asset_category TEXT NOT NULL DEFAULT 'prop',
+    root_component_id TEXT NOT NULL DEFAULT '',
+    active_variants_json TEXT NOT NULL DEFAULT '{}',
+    merged_cache_path TEXT NOT NULL DEFAULT '',
+    merged_cache_sha256 TEXT NOT NULL DEFAULT '',
+    graph_json_path TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS components (
+    id TEXT PRIMARY KEY,
+    assembly_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    role_tag TEXT NOT NULL DEFAULT '',
+    parent_component_id TEXT NOT NULL DEFAULT '',
+    attached_socket_id TEXT NOT NULL DEFAULT '',
+    assembly_mode TEXT NOT NULL DEFAULT 'root',
+    source_type TEXT NOT NULL DEFAULT 'extracted',
+    raw_mesh_path TEXT NOT NULL DEFAULT '',
+    raw_sha256 TEXT NOT NULL DEFAULT '',
+    active_mesh_path TEXT NOT NULL DEFAULT '',
+    active_sha256 TEXT NOT NULL DEFAULT '',
+    variant_group TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft',
+    locked INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS component_sockets (
+    id TEXT PRIMARY KEY,
+    owner_component_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    transform_json TEXT NOT NULL DEFAULT '{}',
+    interface_radius REAL NOT NULL DEFAULT 0.0,
+    interface_normal_json TEXT NOT NULL DEFAULT '[0.0, 0.0, 1.0]',
+    compatibility_tags_json TEXT NOT NULL DEFAULT '[]',
+    attachment_mode TEXT NOT NULL DEFAULT 'rigid_socket',
+    rig_bone_hint TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS component_history (
+    id TEXT PRIMARY KEY,
+    component_id TEXT NOT NULL,
+    assembly_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    before_sha256 TEXT NOT NULL DEFAULT '',
+    after_sha256 TEXT NOT NULL DEFAULT '',
+    checkpoint_path TEXT NOT NULL DEFAULT '',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    approval_source TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS texture_sets (
+    id TEXT PRIMARY KEY,
+    target_id TEXT NOT NULL,
+    uv_method TEXT NOT NULL DEFAULT 'existing_uv',
+    proxy_mesh_path TEXT NOT NULL DEFAULT '',
+    high_poly_sha256 TEXT NOT NULL DEFAULT '',
+    resolution INTEGER NOT NULL DEFAULT 2048,
+    maps_json TEXT NOT NULL DEFAULT '{}',
+    generation_source TEXT NOT NULL DEFAULT 'ref_projection',
+    material_zones_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ops_created ON operations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chk_created ON checkpoints(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
@@ -198,6 +272,10 @@ CREATE INDEX IF NOT EXISTS idx_refstep_run ON refinement_steps(run_id, step_inde
 CREATE INDEX IF NOT EXISTS idx_refstep_created ON refinement_steps(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reftl_created ON refinement_timeline(created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_refrej_created ON refinement_rejections(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_comp_assembly ON components(assembly_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_sock_owner ON component_sockets(owner_component_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_comphist_comp ON component_history(component_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_texset_target ON texture_sets(target_id, created_at DESC);
 """
 
 
@@ -718,5 +796,263 @@ class ProjectDatabase:
                 rows = self._conn.execute(
                     "SELECT * FROM refinement_rejections ORDER BY created_at DESC LIMIT ?",
                     (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Phase 4.5A Universal Components, Sockets, Assemblies, History & Future Texture Sets ---
+    def upsert_assembly(self, record: dict) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO assemblies (
+                    id, name, asset_category, root_component_id, active_variants_json,
+                    merged_cache_path, merged_cache_sha256, graph_json_path, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    asset_category=excluded.asset_category,
+                    root_component_id=excluded.root_component_id,
+                    active_variants_json=excluded.active_variants_json,
+                    merged_cache_path=excluded.merged_cache_path,
+                    merged_cache_sha256=excluded.merged_cache_sha256,
+                    graph_json_path=excluded.graph_json_path,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("name", "")),
+                    str(record.get("asset_category", "prop")),
+                    str(record.get("root_component_id", "")),
+                    str(record.get("active_variants_json", "{}")),
+                    str(record.get("merged_cache_path", "")),
+                    str(record.get("merged_cache_sha256", "")),
+                    str(record.get("graph_json_path", "")),
+                    str(record.get("created_at") or now),
+                    str(record.get("updated_at") or now),
+                ),
+            )
+            self._conn.commit()
+
+    def get_assembly(self, assembly_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM assemblies WHERE id = ?", (assembly_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_assemblies(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM assemblies ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_component(self, record: dict) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO components (
+                    id, assembly_id, name, role_tag, parent_component_id, attached_socket_id,
+                    assembly_mode, source_type, raw_mesh_path, raw_sha256, active_mesh_path,
+                    active_sha256, variant_group, status, locked, metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    assembly_id=excluded.assembly_id,
+                    name=excluded.name,
+                    role_tag=excluded.role_tag,
+                    parent_component_id=excluded.parent_component_id,
+                    attached_socket_id=excluded.attached_socket_id,
+                    assembly_mode=excluded.assembly_mode,
+                    source_type=excluded.source_type,
+                    raw_mesh_path=excluded.raw_mesh_path,
+                    raw_sha256=excluded.raw_sha256,
+                    active_mesh_path=excluded.active_mesh_path,
+                    active_sha256=excluded.active_sha256,
+                    variant_group=excluded.variant_group,
+                    status=excluded.status,
+                    locked=excluded.locked,
+                    metadata_json=excluded.metadata_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("assembly_id", "")),
+                    str(record.get("name", "")),
+                    str(record.get("role_tag", "")),
+                    str(record.get("parent_component_id", "")),
+                    str(record.get("attached_socket_id", "")),
+                    str(record.get("assembly_mode", "root")),
+                    str(record.get("source_type", "extracted")),
+                    str(record.get("raw_mesh_path", "")),
+                    str(record.get("raw_sha256", "")),
+                    str(record.get("active_mesh_path", "")),
+                    str(record.get("active_sha256", "")),
+                    str(record.get("variant_group", "")),
+                    str(record.get("status", "draft")),
+                    int(bool(record.get("locked", False))),
+                    str(record.get("metadata_json", "{}")),
+                    str(record.get("created_at") or now),
+                    str(record.get("updated_at") or now),
+                ),
+            )
+            self._conn.commit()
+
+    def get_component(self, component_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM components WHERE id = ?", (component_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_components(self, assembly_id: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if assembly_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM components WHERE assembly_id = ? ORDER BY created_at ASC LIMIT ?",
+                    (assembly_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM components ORDER BY created_at ASC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_component_socket(self, record: dict) -> None:
+        created = str(record.get("created_at") or utc_now_iso())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO component_sockets (
+                    id, owner_component_id, name, transform_json, interface_radius,
+                    interface_normal_json, compatibility_tags_json, attachment_mode,
+                    rig_bone_hint, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    owner_component_id=excluded.owner_component_id,
+                    name=excluded.name,
+                    transform_json=excluded.transform_json,
+                    interface_radius=excluded.interface_radius,
+                    interface_normal_json=excluded.interface_normal_json,
+                    compatibility_tags_json=excluded.compatibility_tags_json,
+                    attachment_mode=excluded.attachment_mode,
+                    rig_bone_hint=excluded.rig_bone_hint
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("owner_component_id", "")),
+                    str(record.get("name", "")),
+                    str(record.get("transform_json", "{}")),
+                    float(record.get("interface_radius", 0.0)),
+                    str(record.get("interface_normal_json", "[0.0, 0.0, 1.0]")),
+                    str(record.get("compatibility_tags_json", "[]")),
+                    str(record.get("attachment_mode", "rigid_socket")),
+                    str(record.get("rig_bone_hint", "")),
+                    created,
+                ),
+            )
+            self._conn.commit()
+
+    def list_component_sockets(self, owner_component_id: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if owner_component_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM component_sockets WHERE owner_component_id = ? ORDER BY created_at ASC LIMIT ?",
+                    (owner_component_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM component_sockets ORDER BY created_at ASC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_component_history(self, record: dict) -> None:
+        created = str(record.get("created_at") or utc_now_iso())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO component_history (
+                    id, component_id, assembly_id, action, before_sha256, after_sha256,
+                    checkpoint_path, metrics_json, approval_source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("component_id", "")),
+                    str(record.get("assembly_id", "")),
+                    str(record.get("action", "")),
+                    str(record.get("before_sha256", "")),
+                    str(record.get("after_sha256", "")),
+                    str(record.get("checkpoint_path", "")),
+                    str(record.get("metrics_json", "{}")),
+                    str(record.get("approval_source", "user")),
+                    created,
+                ),
+            )
+            self._conn.commit()
+
+    def list_component_history(
+        self, component_id: str | None = None, assembly_id: str | None = None, limit: int = 200
+    ) -> list[dict]:
+        with self._lock:
+            if component_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM component_history WHERE component_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (component_id, limit),
+                ).fetchall()
+            elif assembly_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM component_history WHERE assembly_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (assembly_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM component_history ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_texture_set(self, record: dict) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO texture_sets (
+                    id, target_id, uv_method, proxy_mesh_path, high_poly_sha256, resolution,
+                    maps_json, generation_source, material_zones_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    target_id=excluded.target_id,
+                    uv_method=excluded.uv_method,
+                    proxy_mesh_path=excluded.proxy_mesh_path,
+                    high_poly_sha256=excluded.high_poly_sha256,
+                    resolution=excluded.resolution,
+                    maps_json=excluded.maps_json,
+                    generation_source=excluded.generation_source,
+                    material_zones_json=excluded.material_zones_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("target_id", "")),
+                    str(record.get("uv_method", "existing_uv")),
+                    str(record.get("proxy_mesh_path", "")),
+                    str(record.get("high_poly_sha256", "")),
+                    int(record.get("resolution", 2048)),
+                    str(record.get("maps_json", "{}")),
+                    str(record.get("generation_source", "ref_projection")),
+                    str(record.get("material_zones_json", "{}")),
+                    str(record.get("created_at") or now),
+                    str(record.get("updated_at") or now),
+                ),
+            )
+            self._conn.commit()
+
+    def list_texture_sets(self, target_id: str | None = None, limit: int = 100) -> list[dict]:
+        with self._lock:
+            if target_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM texture_sets WHERE target_id = ? ORDER BY updated_at DESC LIMIT ?",
+                    (target_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM texture_sets ORDER BY updated_at DESC LIMIT ?", (limit,)
                 ).fetchall()
         return [dict(r) for r in rows]

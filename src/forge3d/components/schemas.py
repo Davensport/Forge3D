@@ -1,0 +1,269 @@
+"""Universal asset-agnostic Pydantic v2 schemas for Milestone 4.5A components and assemblies.
+
+Zero character-specific fields appear in the universal core: semantic meaning (e.g. 'head',
+'front_lock', 'door_leaf', 'blade', 'wheel_fl', 'branch_a') lives solely in freeform
+`role_tag` and `compatibility_tags`.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from forge3d.core.models import AssetCategory, new_id, utc_now_iso
+from forge3d.inspection.schemas import ReferenceProvenance
+
+SelectionMode = Literal[
+    "oriented_plane",
+    "oriented_box",
+    "geodesic_seed_radius",
+    "connected_component",
+]
+AssemblyMode = Literal["root", "rigid_socket", "seam_merge"]
+AttachmentMode = Literal["rigid_socket", "seam_merge"]
+ComponentSourceType = Literal["extracted", "generated_regional", "imported", "procedural"]
+CandidateSourceType = Literal["generated_regional", "imported_external", "extracted_original"]
+ComponentStatus = Literal["draft", "cleaned", "fitted", "integrated", "textured", "archived"]
+FloatingAction = Literal["keep_primary", "inspect_detail", "candidate_micro_speck"]
+
+
+class Transform3D(BaseModel):
+    """Rigid/isotropic transform stored canonically in Blender Z-up coordinates."""
+
+    position: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    rotation_xyzw: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 1.0], min_length=4, max_length=4)
+    scale: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0], min_length=3, max_length=3)
+    coord_frame: Literal["blender_z_up"] = "blender_z_up"
+
+
+class RegionCutSpec(BaseModel):
+    """Asset-independent region selection & non-destructive extraction specification."""
+
+    selection_mode: SelectionMode = "oriented_plane"
+    plane_origin: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    plane_normal: list[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0], min_length=3, max_length=3)
+    plane_preview_size: float = Field(default=0.8, gt=0.02, le=20.0)
+    box_center: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    box_extents: list[float] = Field(default_factory=lambda: [0.5, 0.5, 0.5], min_length=3, max_length=3)
+    box_rotation_euler_deg: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    bisect_box_faces: bool = True
+    bounds_local_min: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    bounds_local_max: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    seed_points: list[list[float]] = Field(default_factory=list)
+    geodesic_radius_ratio: float = Field(default=0.14, gt=0.005, le=1.0)
+    component_indices: list[int] = Field(default_factory=list)
+    flip_side: bool = False
+    keep_primary_island_only: bool = True
+    collar_width_frac: float = Field(default=0.04, ge=0.01, le=0.20)
+    protected_aabbs: list[dict[str, Any]] = Field(default_factory=list)
+    exclusion_aabbs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class BoundaryMetrics(BaseModel):
+    """Measured boundary loop and local edge density at a cut/socket interface."""
+
+    boundary_loop_count: int = 0
+    boundary_edge_count: int = 0
+    boundary_vertex_count: int = 0
+    edge_length_mean: float = 0.0
+    edge_length_median: float = 0.0
+    edge_length_min: float = 0.0
+    edge_length_max: float = 0.0
+    interface_centroid_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    interface_normal_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0])
+    interface_radius: float = 0.0
+    interface_diameter: float = 0.0
+    total_vertex_count: int = 0
+    total_face_count: int = 0
+
+
+class FloatingComponentAudit(BaseModel):
+    """Per-island inspection entry preventing blind deletion of intentional small details."""
+
+    component_index: int
+    vertex_count: int = 0
+    face_count: int = 0
+    area_ratio: float = 0.0
+    span_ratio: float = 0.0
+    bbox_blender: list[list[float]] = Field(default_factory=list)
+    centroid_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    location_hint: str = ""
+    recommended_action: FloatingAction = "inspect_detail"
+
+
+class AttachmentSocket(BaseModel):
+    """Named transform socket supporting rigid attachment or future seam integration."""
+
+    socket_id: str = Field(default_factory=lambda: new_id("sock"))
+    owner_component_id: str
+    name: str
+    local_transform: Transform3D = Field(default_factory=Transform3D)
+    interface_radius: float = 0.0
+    interface_normal: list[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0], min_length=3, max_length=3)
+    compatibility_tags: list[str] = Field(default_factory=list)
+    attachment_mode: AttachmentMode = "rigid_socket"
+    collision_clearance_ratio: float = Field(default=0.02, ge=0.0, le=0.5)
+    rig_bone_hint: str | None = None
+    boundary_metrics: BoundaryMetrics | None = None
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ComponentReferenceItem(BaseModel):
+    """Reference image bound to a specific component with explicit provenance."""
+
+    ref_id: str = Field(default_factory=lambda: new_id("cref"))
+    view_slot: str  # front, back, left, right, detail, three_quarter_front, etc.
+    image_rel_path: str
+    source_filename: str
+    source_sha256: str = ""
+    provenance: ReferenceProvenance
+    native_width: int = 0
+    native_height: int = 0
+    crop_bbox_norm: list[float] | None = None
+    upscaled_warning: bool = False
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ComponentCandidateRecord(BaseModel):
+    """A candidate mesh for a component (generated regionally, imported, or original extract)."""
+
+    candidate_id: str = Field(default_factory=lambda: new_id("ccand"))
+    component_id: str
+    label: str
+    source_type: CandidateSourceType = "generated_regional"
+    raw_mesh_rel_path: str
+    raw_sha256: str
+    working_mesh_rel_path: str = ""
+    working_sha256: str = ""
+    cleaned_working_rel_path: str = ""
+    model_id: str = ""
+    seed: int | None = None
+    octree_resolution: int | None = None
+    num_inference_steps: int | None = None
+    guidance_scale: float | None = None
+    reference_provenance_summary: str = ""
+    views_used: list[str] = Field(default_factory=list)
+    duration_seconds: float = 0.0
+    inference_seconds: float = 0.0
+    mesh_extraction_seconds: float = 0.0
+    peak_vram_mb: float = 0.0
+    vertex_count: int = 0
+    triangle_count: int = 0
+    validation_json: str = "{}"
+    boundary_metrics: BoundaryMetrics | None = None
+    interface_transform: Transform3D | None = None
+    floating_audit: list[FloatingComponentAudit] = Field(default_factory=list)
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ComponentVersionRecord(BaseModel):
+    """Saved restorable version snapshot of a component's active mesh."""
+
+    version_id: str = Field(default_factory=lambda: new_id("cver"))
+    component_id: str
+    label: str
+    mesh_rel_path: str
+    mesh_sha256: str
+    active_candidate_id: str | None = None
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ComponentNode(BaseModel):
+    """Universal modular component node with independent future UV/texture identity."""
+
+    component_id: str = Field(default_factory=lambda: new_id("comp"))
+    name: str
+    role_tag: str = "custom"
+    parent_component_id: str | None = None
+    attached_socket_id: str | None = None
+    assembly_mode: AssemblyMode = "rigid_socket"
+    source_type: ComponentSourceType = "extracted"
+    raw_mesh_rel_path: str = ""
+    raw_sha256: str = ""
+    active_mesh_rel_path: str = ""
+    active_sha256: str = ""
+    regional_ref_ids: list[str] = Field(default_factory=list)
+    references: list[ComponentReferenceItem] = Field(default_factory=list)
+    candidates: list[ComponentCandidateRecord] = Field(default_factory=list)
+    active_candidate_id: str | None = None
+    versions: list[ComponentVersionRecord] = Field(default_factory=list)
+    cut_spec: RegionCutSpec | None = None
+    boundary_metrics: BoundaryMetrics | None = None
+    local_transform: Transform3D = Field(default_factory=Transform3D)
+    # Future Phase 5A texturing independence (zero texturing implemented in 4.5A)
+    uv_space_id: str = Field(default_factory=lambda: new_id("uvs"))
+    independent_uv_space: bool = True
+    material_slot_ids: list[str] = Field(default_factory=list)
+    texture_set_ids: list[str] = Field(default_factory=list)
+    bake_source_sha256: str = ""
+    variant_group: str | None = None
+    active_variant_id: str | None = None
+    visible: bool = True
+    isolated: bool = False
+    status: ComponentStatus = "draft"
+    locked: bool = False
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SeamIntegrationSpec(BaseModel):
+    """Schema reserved for Milestone 4.5B Mode 2 collar-band seam integration."""
+
+    collar_width_frac: float = Field(default=0.04, ge=0.01, le=0.10)
+    density_match_mode: Literal["local_collar_subdivide_decimate", "masked_collar_remesh"] = (
+        "local_collar_subdivide_decimate"
+    )
+    shrinkwrap_strength: float = Field(default=0.35, ge=0.0, le=0.6)
+    taubin_iterations: int = Field(default=3, ge=0, le=10)
+    preserve_sharp_deg: float = Field(default=35.0, ge=5.0, le=120.0)
+    protected_regions: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TextureSetRecord(BaseModel):
+    """Schema reserved for Phase 5A per-component UV/PBR texture independence."""
+
+    texture_set_id: str = Field(default_factory=lambda: new_id("tex"))
+    target_id: str
+    uv_method: Literal["xatlas", "blender_smart_uv", "blender_angle_based", "existing_uv"] = "existing_uv"
+    proxy_mesh_rel_path: str = ""
+    high_poly_source_sha256: str = ""
+    resolution: int = Field(default=2048, ge=256, le=8192)
+    texel_density: float | None = None
+    albedo_path: str | None = None
+    normal_path: str | None = None
+    roughness_path: str | None = None
+    metallic_path: str | None = None
+    ao_path: str | None = None
+    height_path: str | None = None
+    emissive_path: str | None = None
+    packed_orm_path: str | None = None
+    generation_source: Literal["ref_projection", "mv_adapter", "hunyuan_paint", "procedural"] = "ref_projection"
+    material_zones_json: str = "{}"
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class AssemblyGraph(BaseModel):
+    """Root asset assembly graph persisted atomically to assemblies/<id>.json + SQLite."""
+
+    schema_version: int = 1
+    assembly_id: str = Field(default_factory=lambda: new_id("asm"))
+    name: str
+    asset_category: str = AssetCategory.PROP.value
+    asset_tags: list[str] = Field(default_factory=list)
+    root_component_id: str = ""
+    original_source_rel_path: str = ""
+    original_source_sha256: str = ""
+    nodes: dict[str, ComponentNode] = Field(default_factory=dict)
+    sockets: dict[str, AttachmentSocket] = Field(default_factory=dict)
+    active_variants: dict[str, str] = Field(default_factory=dict)
+    merged_cache_rel_path: str | None = None
+    merged_cache_sha256: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

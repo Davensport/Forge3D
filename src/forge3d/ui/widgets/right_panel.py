@@ -24,6 +24,7 @@ from forge3d.blender.bridge import POTION_STEP_NAMES
 from forge3d.config.settings import AppSettings
 from forge3d.core.models import MeshStats
 from forge3d.project.manager import ProjectManager
+from forge3d.ui.widgets.components_panel import ComponentsPanel
 from forge3d.ui.widgets.generation_panel import GenerationPanel
 from forge3d.ui.widgets.inspection_panel import InspectionPanel
 from forge3d.ui.widgets.refine_panel import RefineWorkspacePanel
@@ -54,11 +55,13 @@ class RightPanel(QFrame):
         self.generation_panel = GenerationPanel(self.settings)
         self.inspection_panel = InspectionPanel()
         self.refine_panel = RefineWorkspacePanel(self.settings)
+        self.components_panel = ComponentsPanel(self.settings)
         self.inspection_panel.inspect_blender_clicked.connect(self.inspect_blender_clicked.emit)
         self.tabs.addTab(self.generation_panel, "Generate")
         self.tabs.addTab(self._build_workflow_tab(), "Blender")
         self.tabs.addTab(self.inspection_panel, "Inspect")
         self.tabs.addTab(self.refine_panel, "Refine")
+        self.tabs.addTab(self.components_panel, "Parts")
         self.tabs.addTab(self._build_assistant_tab(), "Agent")
         # Legacy attribute aliases for backwards compatibility
         self._stat_labels = self.inspection_panel._stat_labels
@@ -225,6 +228,7 @@ class RightPanel(QFrame):
         self._project = project
         self.generation_panel.set_project(project)
         self.inspection_panel.set_project(project)
+        self.components_panel.set_project(project)
         if project is not None:
             self.instructions_edit.setPlainText(project.metadata.agent_instructions)
         else:

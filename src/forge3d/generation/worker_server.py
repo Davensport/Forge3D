@@ -421,7 +421,7 @@ class AIWorkerState:
                         }
                     )
 
-            gen_device = "cuda" if torch.cuda.is_available() else "cpu"
+            gen_device = "cuda" if (torch.cuda.is_available() and not self.low_vram_offload) else "cpu"
             generator = torch.Generator(device=gen_device).manual_seed(seed)
 
             call_kwargs: dict[str, Any] = {

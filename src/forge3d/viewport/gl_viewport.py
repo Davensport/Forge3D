@@ -439,6 +439,7 @@ class GLViewportWidget(QOpenGLWidget):
     """Interactive OpenGL 3.3 Core studio viewport with shading, compare, and reference overlays."""
 
     model_loaded = Signal(object)  # MeshStats
+    surface_point_picked = Signal(list)  # [x, y, z] in glTF Y-up
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -470,6 +471,9 @@ class GLViewportWidget(QOpenGLWidget):
         self._target_boxes: list[tuple[list[float], list[float]]] = []
         self._protected_boxes: list[tuple[list[float], list[float]]] = []
         self._defect_boxes: list[tuple[list[float], list[float]]] = []
+        self._component_gizmo_lines: np.ndarray | None = None
+        self.pick_mode: bool = False
+        self._press_pos = QPoint()
         self._highlight_dirty = False
         self._highlight_vao: int = 0
         self._highlight_vbo: int = 0
@@ -669,6 +673,107 @@ class GLViewportWidget(QOpenGLWidget):
             self.show_defect_overlays = bool(show_defects)
         self._highlight_dirty = True
         self.update()
+
+    def set_component_gizmo_overlays(self, lines_rgba: np.ndarray | None) -> None:
+        """Set arbitrary GL_LINES gizmo geometry (N, 7) float32 [x,y,z,r,g,b,a] in glTF Y-up."""
+        if lines_rgba is None or len(lines_rgba) == 0:
+            self._component_gizmo_lines = None
+        else:
+            arr = np.asarray(lines_rgba, dtype=np.float32)
+            if arr.ndim == 2 and arr.shape[1] == 7:
+                self._component_gizmo_lines = np.ascontiguousarray(arr, dtype=np.float32)
+            else:
+                self._component_gizmo_lines = None
+        self._highlight_dirty = True
+        self.update()
+
+    def set_pick_mode(self, enabled: bool) -> None:
+        """Toggle click-to-pick 3D surface points on the active mesh."""
+        self.pick_mode = bool(enabled)
+        if self.pick_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.unsetCursor()
+        self.update()
+
+    def _pick_surface_point_at(self, pos: QPoint) -> list[float] | None:
+        """Fast vectorized NumPy Möller–Trumbore ray-triangle intersection against active mesh."""
+        if self._model is None or self._model.is_empty:
+            return None
+        w = max(1, self.width())
+        h = max(1, self.height())
+        ndc_x = (2.0 * float(pos.x()) / float(w)) - 1.0
+        ndc_y = 1.0 - (2.0 * float(pos.y()) / float(h))
+
+        aspect = float(w) / float(h)
+        vp_mat = self.camera.projection_matrix(aspect) @ self.camera.view_matrix()
+        try:
+            inv_vp = np.linalg.inv(vp_mat.astype(np.float64))
+        except np.linalg.LinAlgError:
+            return None
+
+        p_near = inv_vp @ np.array([ndc_x, ndc_y, -1.0, 1.0], dtype=np.float64)
+        p_far = inv_vp @ np.array([ndc_x, ndc_y, 1.0, 1.0], dtype=np.float64)
+        if abs(p_near[3]) < 1e-9 or abs(p_far[3]) < 1e-9:
+            return None
+        orig = p_near[:3] / p_near[3]
+        far_pt = p_far[:3] / p_far[3]
+        rd = far_pt - orig
+        rd_len = float(np.linalg.norm(rd))
+        if rd_len < 1e-9:
+            return None
+        rd = rd / rd_len
+
+        best_t = float("inf")
+        best_hit: np.ndarray | None = None
+        eps = 1e-7
+        for sm in self._model.submeshes:
+            pts = sm.positions
+            if pts.size < 9:
+                continue
+            tris = pts.reshape(-1, 3, 3)
+            # Quick AABB slab reject
+            smin = pts.min(axis=0).astype(np.float64)
+            smax = pts.max(axis=0).astype(np.float64)
+            inv_d = np.where(np.abs(rd) > 1e-12, 1.0 / np.where(np.abs(rd) > 1e-12, rd, 1.0), 1e18)
+            t1 = (smin - orig) * inv_d
+            t2 = (smax - orig) * inv_d
+            tmin = float(np.max(np.minimum(t1, t2)))
+            tmax = float(np.min(np.maximum(t1, t2)))
+            if tmax < 0.0 or tmin > tmax or tmin > best_t:
+                continue
+
+            v0 = tris[:, 0, :].astype(np.float64)
+            e1 = tris[:, 1, :].astype(np.float64) - v0
+            e2 = tris[:, 2, :].astype(np.float64) - v0
+            pvec = np.cross(rd, e2)
+            det = np.einsum("ij,ij->i", e1, pvec)
+            valid = np.abs(det) > eps
+            if not np.any(valid):
+                continue
+            inv_det = np.zeros_like(det)
+            inv_det[valid] = 1.0 / det[valid]
+            tvec = orig - v0
+            u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
+            valid &= (u >= 0.0) & (u <= 1.0)
+            if not np.any(valid):
+                continue
+            qvec = np.cross(tvec, e1)
+            v = np.einsum("ij,ij->i", rd[None, :], qvec) * inv_det
+            valid &= (v >= 0.0) & (u + v <= 1.0)
+            if not np.any(valid):
+                continue
+            t = np.einsum("ij,ij->i", e2, qvec) * inv_det
+            valid &= (t > eps) & (t < best_t)
+            if np.any(valid):
+                cand_t = float(np.min(t[valid]))
+                if cand_t < best_t:
+                    best_t = cand_t
+                    best_hit = orig + rd * best_t
+
+        if best_hit is None:
+            return None
+        return [round(float(best_hit[0]), 5), round(float(best_hit[1]), 5), round(float(best_hit[2]), 5)]
 
     def set_shading_mode(self, mode: ShadingMode) -> None:
         self.shading_mode = mode
@@ -1083,6 +1188,8 @@ class GLViewportWidget(QOpenGLWidget):
             if self.show_defect_overlays:
                 for bmin, bmax in self._defect_boxes:
                     chunks.append(_build_bbox_lines(bmin, bmax, (0.92, 0.34, 0.28, 0.88)))
+            if self._component_gizmo_lines is not None and len(self._component_gizmo_lines) > 0:
+                chunks.append(self._component_gizmo_lines)
             if chunks:
                 arr = np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32)
                 stride = 7 * 4
@@ -1169,6 +1276,7 @@ class GLViewportWidget(QOpenGLWidget):
     # --- Mouse Interaction ---
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._last_pos = event.position().toPoint()
+        self._press_pos = self._last_pos
         btn = event.button()
         mods = event.modifiers()
         if (
@@ -1213,9 +1321,18 @@ class GLViewportWidget(QOpenGLWidget):
             self.camera.pan(dx, dy)
         self.update()
 
-    def mouseReleaseEvent(self, _event: QMouseEvent) -> None:
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        moved = (event.position().toPoint() - self._press_pos).manhattanLength()
+        was_orbit = self._drag_mode == "orbit"
         self._drag_mode = ""
-        self.unsetCursor()
+        if self.pick_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            if was_orbit and moved <= 4 and event.button() == Qt.MouseButton.LeftButton:
+                hit = self._pick_surface_point_at(event.position().toPoint())
+                if hit is not None:
+                    self.surface_point_picked.emit(hit)
+        else:
+            self.unsetCursor()
 
     def mouseDoubleClickEvent(self, _event: QMouseEvent) -> None:
         self.frame_model()

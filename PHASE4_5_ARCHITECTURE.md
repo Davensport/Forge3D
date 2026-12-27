@@ -1,10 +1,10 @@
 # Forge3D Phase 4.5 Architecture — Universal Modular Asset System, Regional Reconstruction & Early Texturing Feasibility
 
-> **Status**: **PROPOSED — Pending User Approval** (Documentation & Feasibility Plan Only; **NOT Implemented**)  
-> **Baseline Commit**: `main` at `2015bba` (Phase 1–4D Complete & Verified + targeted real-world Drake `T2` paired contour-shift fix)  
+> **Status**: **Decisions 1–6 Approved — Milestone 4.5A Complete & Verified** (Milestones 4.5B, 5A, 4.5C, 5B+ pending explicit approval)  
+> **Baseline Commit**: `main` at `2015bba` (planning doc `e8dc917`; Milestone 4.5A verified 2026-12-26)  
 > **Date**: 2026-12-26  
 > **Target Hardware**: Windows 11 Home / AMD Ryzen 9 7900X / NVIDIA RTX 4070 Ti SUPER (16 GB VRAM) / 32 GB DDR5 RAM / Blender 5.2.3 LTS / Python 3.13  
-> **Scope Guard**: Zero production code edits, zero model/dependency downloads, zero modifications to existing user projects (`H:\Forge3D\Projects\*`) until explicitly approved.
+> **Scope Guard**: Zero new model/dependency downloads; zero modifications to existing user projects (`H:\Forge3D\Projects\*`) or references (`H:\Forge3D\References\Drake Head\*`). Milestone 4.5B+ awaiting explicit user approval.
 
 ---
 

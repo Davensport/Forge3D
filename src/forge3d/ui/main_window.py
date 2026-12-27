@@ -34,6 +34,22 @@ from PySide6.QtWidgets import (
 from forge3d import __app_name__, __version__
 from forge3d.blender.bridge import BlenderBridge, POTION_STEP_NAMES, ProgressiveJobWorker
 from forge3d.blender.detector import detect_blender_installations
+from forge3d.components import (
+    AssemblyGraph,
+    ComponentGenerationParams,
+    ComponentWorkspaceManager,
+    RegionCutSpec,
+    RegionalGenerationWorker,
+    assign_dedicated_component_references,
+    auto_crop_component_references,
+    blender_aabb_to_gltf,
+    build_cut_spec_gizmo_lines,
+    clear_component_references,
+    gltf_point_to_blender,
+    infer_slot_map_from_paths,
+    replace_component_reference,
+    resolve_project_path,
+)
 from forge3d.config.logging_setup import get_ui_log_handler
 from forge3d.config.settings import AppSettings
 from forge3d.core.models import (
@@ -137,8 +153,10 @@ class NewProjectDialog(QDialog):
 
         self.category_combo = QComboBox()
         for c in AssetCategory:
-            self.category_combo.addItem(c.value.title(), c)
-        self.category_combo.setCurrentIndex(3)  # prop
+            self.category_combo.addItem(c.value.replace("_", " ").title(), c)
+        prop_idx = self.category_combo.findData(AssetCategory.PROP)
+        if prop_idx >= 0:
+            self.category_combo.setCurrentIndex(prop_idx)
 
         self.mode_combo = QComboBox()
         for m in ProcessingMode:
@@ -200,8 +218,11 @@ class MainWindow(QMainWindow):
         self.project: ProjectManager | None = None
         self._worker: ProgressiveJobWorker | None = None
         self._gen_worker: GenerationJobWorker | None = None
+        self._reg_gen_worker: RegionalGenerationWorker | None = None
         self._insp_worker: InspectionJobWorker | None = None
         self._refine_worker: RefinementSessionWorker | None = None
+        self._component_mgr: ComponentWorkspaceManager | None = None
+        self._assembly_graph: AssemblyGraph | None = None
         self._bg_tasks: list[BackgroundTaskWorker] = []
         self.auto_apply_recovery: bool = False
         self._expand_saved_sizes: tuple[list[int], list[int]] | None = None
@@ -338,6 +359,7 @@ class MainWindow(QMainWindow):
         nav_items = [
             ("workspace", "Workspace"),
             ("refine", "Refine Studio"),
+            ("components", "Components"),
             ("library", "Asset Library"),
             ("queue", "Generation Queue"),
             ("models", "Model Manager"),
@@ -354,7 +376,7 @@ class MainWindow(QMainWindow):
             self._nav_buttons[key] = b
             nav_l.addWidget(b)
         nav_l.addStretch(1)
-        ver_lbl = QLabel(f"  Phase 4D  •  v{__version__}")
+        ver_lbl = QLabel(f"  Phase 4.5A  •  v{__version__}")
         ver_lbl.setObjectName("muted")
         ver_lbl.setStyleSheet("padding: 6px 10px;")
         nav_l.addWidget(ver_lbl)
@@ -487,6 +509,31 @@ class MainWindow(QMainWindow):
         rf.switch_blender_mode_requested.connect(self.switch_blender_mode)
         rf.pull_blender_edits_requested.connect(self.pull_blender_refined_edits)
 
+        cp = rp.components_panel
+        cp.component_selected.connect(self._on_component_selected)
+        cp.isolate_requested.connect(self._on_component_isolate)
+        cp.show_all_requested.connect(self._on_component_show_all)
+        cp.toggle_visible_requested.connect(self._on_component_toggle_vis)
+        cp.save_version_requested.connect(self._on_component_save_version)
+        cp.reopen_version_requested.connect(self._on_component_reopen_version)
+        cp.restore_original_requested.connect(self._on_component_restore_original)
+        cp.cut_spec_changed.connect(self._on_component_cut_spec_changed)
+        cp.pick_mode_toggled.connect(self.viewport_panel.viewport.set_pick_mode)
+        cp.preview_region_requested.connect(self._on_component_preview_region)
+        cp.extract_component_requested.connect(self._on_component_extract)
+        cp.add_dedicated_refs_requested.connect(self._on_component_add_dedicated_refs)
+        cp.auto_crop_refs_requested.connect(self._on_component_auto_crop_refs)
+        cp.replace_ref_slot_requested.connect(self._on_component_replace_ref_slot)
+        cp.clear_refs_requested.connect(self._on_component_clear_refs)
+        cp.generate_candidates_requested.connect(self._on_component_generate)
+        cp.cancel_generation_requested.connect(self._on_component_cancel_generate)
+        cp.import_external_candidate_requested.connect(self._on_component_import_external)
+        cp.load_candidate_requested.connect(self._on_component_load_candidate)
+        cp.compare_candidate_requested.connect(self._on_component_compare_candidate)
+        cp.analyze_candidate_requested.connect(self._on_component_analyze_candidate)
+        cp.activate_candidate_requested.connect(self._on_component_activate_candidate)
+        self.viewport_panel.viewport.surface_point_picked.connect(self._on_viewport_surface_point_picked)
+
         bp = self.bottom_panel
         bp.restore_checkpoint_requested.connect(self.restore_checkpoint)
         bp.compare_checkpoint_requested.connect(lambda chk: self.viewport_panel.set_compare_checkpoint(chk.preview_glb_path))
@@ -516,6 +563,12 @@ class MainWindow(QMainWindow):
             self.right_panel.tabs.setCurrentWidget(self.right_panel.refine_panel)
             self.bottom_panel.tabs.setCurrentWidget(self.bottom_panel.refine_timeline)
             self._nav_buttons["refine"].setChecked(True)
+            return
+        if key == "components":
+            self.stack.setCurrentIndex(self.page_indices["workspace"])
+            self.right_panel.tabs.setCurrentWidget(self.right_panel.components_panel)
+            self._nav_buttons["components"].setChecked(True)
+            self._on_component_cut_spec_changed(self.right_panel.components_panel.build_cut_spec())
             return
         if key not in self.page_indices:
             return
@@ -670,8 +723,13 @@ class MainWindow(QMainWindow):
             active_path = proj.root_dir / proj.metadata.active_model_rel_path
             if active_path.exists() and active_path.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
                 self._init_refine_session_for(active_path)
+                self._init_component_workspace_for(active_path)
                 target_load = self.refine_session.active_mesh_path or active_path
                 self._load_viewport_async(target_load, frame_camera=True)
+        else:
+            self._component_mgr = ComponentWorkspaceManager(proj)
+            self._assembly_graph = self._component_mgr.init_or_load_assembly(None)
+            self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=True)
         self.navigate_to("workspace")
         self.statusBar().showMessage(f"Active project: {proj.root_dir}", 4000)
 
@@ -1833,6 +1891,9 @@ class MainWindow(QMainWindow):
         if self._gen_worker and self._gen_worker.isRunning():
             self._gen_worker.cancel()
             self.statusBar().showMessage("AI generation cancellation requested…", 4000)
+        if self._reg_gen_worker and self._reg_gen_worker.isRunning():
+            self._reg_gen_worker.cancel()
+            self.statusBar().showMessage("Regional component generation cancellation requested…", 4000)
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self.statusBar().showMessage("Stop requested — halting at next safe opportunity.", 4000)
@@ -1842,6 +1903,8 @@ class MainWindow(QMainWindow):
             self._refine_worker.cancel()
         if self._gen_worker and self._gen_worker.isRunning():
             self._gen_worker.cancel()
+        if self._reg_gen_worker and self._reg_gen_worker.isRunning():
+            self._reg_gen_worker.cancel()
         if self._insp_worker and self._insp_worker.isRunning():
             self._insp_worker.cancel()
         if self._worker and self._worker.isRunning():
@@ -2011,6 +2074,433 @@ class MainWindow(QMainWindow):
         self.h_splitter.setSizes([240, 720, 360])
         self.v_splitter.setSizes([600, 195])
 
+    # --- Phase 4.5A Universal Component Workspace Handlers ---
+    def _init_component_workspace_for(self, mesh_path: Path) -> None:
+        if self.project is None:
+            return
+        try:
+            self._component_mgr = ComponentWorkspaceManager(self.project)
+            self._assembly_graph = self._component_mgr.init_or_load_assembly(mesh_path)
+            intact, _exp, _act = self._component_mgr.verify_original_intact(self._assembly_graph)
+            self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=intact)
+        except Exception as exc:
+            logger.warning("Could not initialize component workspace for %s: %s", mesh_path, exc)
+
+    def _refresh_components_ui(self) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        intact, _exp, _act = self._component_mgr.verify_original_intact(self._assembly_graph)
+        self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=intact)
+        self._on_component_cut_spec_changed(self.right_panel.components_panel.build_cut_spec())
+
+    def _on_viewport_surface_point_picked(self, pt_gltf: list) -> None:
+        if len(pt_gltf) == 3:
+            pt_bl = gltf_point_to_blender(pt_gltf)
+            self.right_panel.components_panel.set_picked_point_blender(pt_bl)
+
+    def _on_component_cut_spec_changed(self, cut_spec: RegionCutSpec) -> None:
+        stats = self.viewport_panel.viewport.current_stats
+        diag = 2.0
+        if stats and len(stats.dimensions) == 3:
+            dx, dy, dz = stats.dimensions
+            diag = max(0.2, (dx * dx + dy * dy + dz * dz) ** 0.5)
+        sockets = list(self._assembly_graph.sockets.values()) if self._assembly_graph else []
+        lines = build_cut_spec_gizmo_lines(cut_spec, scene_diag=diag, sockets=sockets)
+        self.viewport_panel.viewport.set_component_gizmo_overlays(lines)
+
+        prot_boxes = []
+        for b in cut_spec.protected_aabbs:
+            bmin, bmax = b.get("min"), b.get("max")
+            if bmin and bmax and len(bmin) == 3 and len(bmax) == 3:
+                prot_boxes.append(blender_aabb_to_gltf(bmin, bmax))
+        self.viewport_panel.viewport.set_region_overlays(protected_boxes=prot_boxes)
+
+    def _on_component_selected(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        if node.cut_spec is not None:
+            self._on_component_cut_spec_changed(node.cut_spec)
+        if node.active_mesh_rel_path:
+            p = resolve_project_path(self.project, node.active_mesh_rel_path)
+            if p.exists():
+                self._load_viewport_async(p, frame_camera=False)
+
+    def _on_component_isolate(self, component_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        self._component_mgr.isolate_component(self._assembly_graph, component_id)
+        node = self._assembly_graph.nodes.get(component_id)
+        if node and node.active_mesh_rel_path:
+            p = resolve_project_path(self.project, node.active_mesh_rel_path) if self.project else None
+            if p and p.exists():
+                self._load_viewport_async(p, frame_camera=True)
+        self._refresh_components_ui()
+
+    def _on_component_show_all(self) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        self._component_mgr.restore_all_visibility(self._assembly_graph)
+        root_node = self._assembly_graph.nodes.get(self._assembly_graph.root_component_id)
+        if self.project and root_node and root_node.active_mesh_rel_path:
+            p = resolve_project_path(self.project, root_node.active_mesh_rel_path)
+            if p.exists():
+                self._load_viewport_async(p, frame_camera=True)
+        self._refresh_components_ui()
+
+    def _on_component_toggle_vis(self, component_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        self._component_mgr.toggle_visibility(self._assembly_graph, component_id, not node.visible)
+        self._refresh_components_ui()
+
+    def _on_component_restore_original(self) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        src_rel = self._assembly_graph.original_source_rel_path
+        if not src_rel:
+            return
+        p = resolve_project_path(self.project, src_rel)
+        if p.exists():
+            self._load_viewport_async(p, frame_camera=True)
+            self.viewport_panel.viewport.set_component_gizmo_overlays(None)
+            self.statusBar().showMessage(f"Viewing untouched original asset: {p.name}", 4000)
+
+    def _on_component_save_version(self, component_id: str, label: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        try:
+            ver = self._component_mgr.save_component_version(self._assembly_graph, component_id, label)
+            self._refresh_components_ui()
+            self.statusBar().showMessage(f"Saved component version '{ver.label}'.", 4000)
+        except Exception as exc:
+            self._show_error("Save Component Version Failed", exc)
+
+    def _on_component_reopen_version(self, component_id: str, version_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None or self.project is None:
+            return
+        try:
+            node = self._component_mgr.reopen_component_version(self._assembly_graph, component_id, version_id)
+            p = resolve_project_path(self.project, node.active_mesh_rel_path)
+            if p.exists():
+                self._load_viewport_async(p, frame_camera=True)
+            self._refresh_components_ui()
+            self.statusBar().showMessage("Restored saved component version.", 4000)
+        except Exception as exc:
+            self._show_error("Reopen Version Failed", exc)
+
+    def _on_component_preview_region(self, cut_spec: RegionCutSpec) -> None:
+        if self.project is None or self._assembly_graph is None:
+            QMessageBox.information(self, "No Active Asset", "Open a project with a 3D asset first.")
+            return
+        root_node = self._assembly_graph.nodes.get(self._assembly_graph.root_component_id)
+        if not root_node or not root_node.raw_mesh_rel_path:
+            return
+        src_glb = resolve_project_path(self.project, root_node.active_mesh_rel_path or root_node.raw_mesh_rel_path)
+        prev_glb = self.project.assemblies_dir / "_region_preview.glb"
+        cp = self.right_panel.components_panel
+        cp.set_selection_status("Computing non-destructive region preview in Blender…")
+
+        def _work():
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            self.render_worker.execute_tool("reset_scene", {})
+            self.render_worker.execute_tool("import_model", {"path": str(src_glb), "merge_vertices": False})
+            return self.render_worker.execute_tool(
+                "preview_region_selection",
+                {
+                    "cut_spec": cut_spec.model_dump(mode="json"),
+                    "preview_glb_path": str(prev_glb),
+                    "export_normals": False,
+                },
+            )
+
+        def _ok(res: dict[str, Any]) -> None:
+            cp.set_selection_status(
+                f"Preview: {res['selected_face_count']:,} sel faces, {res['base_face_count']:,} base faces, "
+                f"{res['protected_breach_count']} protected breaches."
+            )
+            if res.get("preview_glb_path") and Path(res["preview_glb_path"]).exists():
+                self._load_viewport_async(Path(res["preview_glb_path"]), frame_camera=False)
+                self.viewport_panel.viewport.set_shading_mode("material")
+
+        self._run_bg_task(
+            "Component Region Preview",
+            _work,
+            _ok,
+            lambda e, tb: (cp.set_selection_status(f"Preview failed: {e}"), self._show_error("Region Preview Failed", RuntimeError(e), tb)),
+        )
+
+    def _on_component_extract(self, name: str, role_tag: str, assembly_mode: str, cut_spec: RegionCutSpec) -> None:
+        if self.project is None or self._component_mgr is None or self._assembly_graph is None:
+            return
+        root_node = self._assembly_graph.nodes.get(self._assembly_graph.root_component_id)
+        if not root_node or not root_node.raw_mesh_rel_path:
+            return
+        src_glb = resolve_project_path(self.project, root_node.active_mesh_rel_path or root_node.raw_mesh_rel_path)
+        tmp_dir = self.project.assemblies_dir / "_extract_tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        ext_glb = tmp_dir / "extracted.glb"
+        base_glb = tmp_dir / "trimmed_base.glb"
+        cp = self.right_panel.components_panel
+        cp.set_selection_status(f"Extracting '{name}' non-destructively…")
+
+        def _work():
+            from forge3d.inspection.geometry import inspect_glb_attributes
+
+            has_n = bool(inspect_glb_attributes(src_glb).get("has_normals", False))
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            self.render_worker.execute_tool("reset_scene", {})
+            self.render_worker.execute_tool("import_model", {"path": str(src_glb), "merge_vertices": False})
+            return self.render_worker.execute_tool(
+                "extract_component_region",
+                {
+                    "cut_spec": cut_spec.model_dump(mode="json"),
+                    "extracted_glb_path": str(ext_glb),
+                    "trimmed_base_glb_path": str(base_glb),
+                    "export_normals": has_n,
+                },
+            )
+
+        def _ok(res: dict[str, Any]) -> None:
+            from forge3d.components.schemas import BoundaryMetrics, FloatingComponentAudit
+
+            node, sock = self._component_mgr.record_extraction(
+                self._assembly_graph,
+                component_name=name,
+                role_tag=role_tag,
+                assembly_mode=assembly_mode,  # type: ignore[arg-type]
+                cut_spec=cut_spec,
+                extracted_glb_path=Path(res["extracted_glb_path"]),
+                trimmed_base_glb_path=Path(res["trimmed_base_glb_path"]),
+                socket_name=f"{role_tag}_mount",
+                socket_origin_blender=res["socket_origin_blender"],
+                socket_normal_blender=res["socket_normal_blender"],
+                interface_radius=float(res["interface_radius"]),
+                extracted_boundary=BoundaryMetrics.model_validate(res["extracted_boundary_metrics"]),
+                base_boundary=BoundaryMetrics.model_validate(res["base_boundary_metrics"]),
+                floating_audit=[FloatingComponentAudit.model_validate(x) for x in (res.get("floating_audit") or [])],
+                metrics={"selected_faces": res["selected_face_count"], "base_faces": res["base_face_count"]},
+            )
+            cp.set_selection_status(
+                f"Extracted '{node.name}' ({res['selected_face_count']:,} faces) + socket '{sock.name}'. Original intact."
+            )
+            self._refresh_components_ui()
+            ext_p = resolve_project_path(self.project, node.active_mesh_rel_path)
+            if ext_p.exists():
+                self._load_viewport_async(ext_p, frame_camera=True)
+
+        self._run_bg_task(
+            f"Extract {name}",
+            _work,
+            _ok,
+            lambda e, tb: (cp.set_selection_status(f"Extract failed: {e}"), self._show_error("Extraction Failed", RuntimeError(e), tb)),
+        )
+
+    def _on_component_add_dedicated_refs(self, component_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select Dedicated High-Res Component References",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not files:
+            return
+        slot_map = infer_slot_map_from_paths(files)
+        if not slot_map:
+            slot_map = {"front": Path(files[0])}
+        try:
+            added = assign_dedicated_component_references(self._component_mgr, self._assembly_graph, component_id, slot_map)
+            self._refresh_components_ui()
+            self.statusBar().showMessage(f"Assigned {len(added)} dedicated reference(s).", 4000)
+        except Exception as exc:
+            self._show_error("Assign Dedicated References Failed", exc)
+
+    def _on_component_auto_crop_refs(self, component_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        cut = node.cut_spec or self.right_panel.components_panel.build_cut_spec()
+        cx, cy, cz = cut.box_center if cut.selection_mode == "oriented_box" else cut.plane_origin
+        ex, ey, ez = cut.box_extents if cut.selection_mode == "oriented_box" else [0.8, 0.8, 0.8]
+        r_aabb = ([cx - ex * 0.5, cy - ey * 0.5, cz - ez * 0.5], [cx + ex * 0.5, cy + ey * 0.5, cz + ez * 0.5])
+        f_aabb = ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])
+        try:
+            created = auto_crop_component_references(self._component_mgr, self._assembly_graph, component_id, r_aabb, f_aabb)
+            self._refresh_components_ui()
+            self.statusBar().showMessage(f"Created {len(created)} auto-cropped reference(s) (preliminary).", 4000)
+        except Exception as exc:
+            self._show_error("Auto-Crop References Failed", exc)
+
+    def _on_component_replace_ref_slot(self, component_id: str, slot: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Select Dedicated {slot.title()} Reference",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not path:
+            return
+        try:
+            replace_component_reference(self._component_mgr, self._assembly_graph, component_id, slot, path, is_dedicated=True)
+            self._refresh_components_ui()
+        except Exception as exc:
+            self._show_error("Replace Reference Failed", exc)
+
+    def _on_component_clear_refs(self, component_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        clear_component_references(self._component_mgr, self._assembly_graph, component_id)
+        self._refresh_components_ui()
+
+    def _on_component_generate(self, component_id: str, params_dict: dict[str, Any]) -> None:
+        if self._component_mgr is None or self._assembly_graph is None or self.project is None:
+            return
+        if self._reg_gen_worker and self._reg_gen_worker.isRunning():
+            return
+        svc = ModelManagerService(Path(self.settings.models_dir))
+        entry = svc.get_model("hunyuan3d-2mv")
+        if entry is None:
+            QMessageBox.warning(self, "Model Missing", "Hunyuan3D-2mv is not registered in the Model Manager.")
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        input_mode = "multiview" if (node and len({r.view_slot for r in node.references}) >= 2) else "single"
+        params = ComponentGenerationParams(
+            input_mode=input_mode,  # type: ignore[arg-type]
+            octree_resolution=int(params_dict.get("octree_resolution", 380)),
+            num_inference_steps=int(params_dict.get("num_inference_steps", 45)),
+            seed=int(params_dict.get("seed", 42)),
+            candidate_count=int(params_dict.get("candidate_count", 1)),
+            low_vram_offload=False,
+            auto_unload_model=True,
+        )
+        cp = self.right_panel.components_panel
+        cp.set_generation_running(True, "Starting regional component generation…")
+        self._reg_gen_worker = RegionalGenerationWorker(
+            mgr=self._component_mgr,
+            graph=self._assembly_graph,
+            component_id=component_id,
+            backend=self.ai_backend,
+            model_entry=entry,
+            models_dir=Path(self.settings.models_dir),
+            params=params,
+            gpu_manager=self.gpu_manager,
+            parent=self,
+        )
+        self._reg_gen_worker.progress_updated.connect(cp.update_generation_progress)
+        self._reg_gen_worker.candidate_generated.connect(lambda _c: self._refresh_components_ui())
+        self._reg_gen_worker.finished_generation.connect(self._on_component_generate_finished)
+        self._reg_gen_worker.start()
+
+    def _on_component_cancel_generate(self) -> None:
+        if self._reg_gen_worker and self._reg_gen_worker.isRunning():
+            self._reg_gen_worker.cancel()
+
+    def _on_component_generate_finished(self, ok: bool, msg: str, _cands: object) -> None:
+        cp = self.right_panel.components_panel
+        cp.set_generation_running(False)
+        cp.set_candidate_info(msg)
+        self._refresh_components_ui()
+        if not ok:
+            self.statusBar().showMessage(f"Regional generation stopped: {msg}", 5000)
+
+    def _on_component_import_external(self, component_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import External Component Mesh",
+            "",
+            "3D Meshes (*.glb *.gltf *.obj *.stl)",
+        )
+        if not path:
+            return
+        try:
+            cand = self._component_mgr.import_external_candidate(self._assembly_graph, component_id, path)
+            self._refresh_components_ui()
+            self.right_panel.components_panel.set_candidate_info(
+                f"Imported '{cand.label}' ({cand.vertex_count:,} verts, {cand.triangle_count:,} tris)."
+            )
+        except Exception as exc:
+            self._show_error("Import External Component Failed", exc)
+
+    def _find_cand_path(self, component_id: str, candidate_id: str) -> Path | None:
+        if self.project is None or self._assembly_graph is None:
+            return None
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return None
+        cand = next((c for c in node.candidates if c.candidate_id == candidate_id), None)
+        if cand is None:
+            return None
+        p = resolve_project_path(self.project, cand.working_mesh_rel_path or cand.raw_mesh_rel_path)
+        return p if p.exists() else None
+
+    def _on_component_load_candidate(self, component_id: str, candidate_id: str) -> None:
+        p = self._find_cand_path(component_id, candidate_id)
+        if p is not None:
+            self._load_viewport_async(p, frame_camera=True)
+
+    def _on_component_compare_candidate(self, component_id: str, candidate_id: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        cand_p = self._find_cand_path(component_id, candidate_id)
+        if node is None or cand_p is None:
+            return
+        orig_p = resolve_project_path(self.project, node.raw_mesh_rel_path) if node.raw_mesh_rel_path else None
+        self._load_viewport_async(cand_p, frame_camera=True)
+        if orig_p is not None and orig_p.exists():
+            self.viewport_panel.viewport.load_compare_model_async(orig_p)
+            self.viewport_panel.viewport.set_compare_labels("ORIGINAL EXTRACT", "CANDIDATE")
+            self.viewport_panel.compare_mode_combo.setCurrentIndex(3)  # Wipe
+
+    def _on_component_analyze_candidate(self, component_id: str, candidate_id: str) -> None:
+        cand_p = self._find_cand_path(component_id, candidate_id)
+        if cand_p is None:
+            return
+        cp = self.right_panel.components_panel
+        cp.set_candidate_info("Analyzing interface, pedestal, floaters & boundary density…")
+
+        def _work():
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            self.render_worker.execute_tool("reset_scene", {})
+            self.render_worker.execute_tool("import_model", {"path": str(cand_p), "merge_vertices": False})
+            return self.render_worker.execute_tool("analyze_component_interface", {})
+
+        def _ok(res: dict[str, Any]) -> None:
+            bm = res["interface_boundary_metrics"]
+            cp.set_candidate_info(
+                f"Audit: {res['component_count']} islands ({res['micro_speck_count']} micro-speck, "
+                f"{res['inspect_detail_count']} inspect). Pedestal={res['detected_pedestal']}. "
+                f"Boundary loop: {bm['boundary_vertex_count']} verts, mean edge={bm['edge_length_mean']:.4f}."
+            )
+
+        self._run_bg_task("Analyze Component Interface", _work, _ok, lambda e, tb: self._show_error("Audit Failed", RuntimeError(e), tb))
+
+    def _on_component_activate_candidate(self, component_id: str, candidate_id: str) -> None:
+        if self._component_mgr is None or self._assembly_graph is None or self.project is None:
+            return
+        try:
+            node = self._component_mgr.set_active_candidate(self._assembly_graph, component_id, candidate_id)
+            self._refresh_components_ui()
+            p = resolve_project_path(self.project, node.active_mesh_rel_path)
+            if p.exists():
+                self._load_viewport_async(p, frame_camera=False)
+            self.statusBar().showMessage(f"Activated candidate for '{node.name}'. Sibling textures untouched.", 4000)
+        except Exception as exc:
+            self._show_error("Set Active Candidate Failed", exc)
+
     def _show_error(self, title: str, exc: Exception, tb_text: str = "") -> None:
         logger.error("%s: %s\n%s", title, exc, tb_text or traceback.format_exc())
         QMessageBox.critical(self, title, f"{exc}\n\nCheck Bottom Panel → Console Logs or Diagnostics for details.")
@@ -2028,6 +2518,10 @@ class MainWindow(QMainWindow):
         if self._gen_worker and self._gen_worker.isRunning():
             self._gen_worker.cancel()
             self._gen_worker.wait(1500)
+
+        if self._reg_gen_worker and self._reg_gen_worker.isRunning():
+            self._reg_gen_worker.cancel()
+            self._reg_gen_worker.wait(1500)
 
         if self._worker and self._worker.isRunning():
             self._worker.cancel()

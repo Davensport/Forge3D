@@ -8,9 +8,9 @@ This file documents the invariants, architecture, commands, and workflows that A
 
 **Forge3D** is a local, offline-first, AI-assisted 3D asset creation studio for **Windows 11**, built with **PySide6**, an **OpenGL 3.3 Core** viewport, an authenticated **Blender 5.2 LTS** IPC bridge, isolated local **Hunyuan3D-2mv** image-to-3D generation, and Phase 3 geometry/silhouette inspection & local VLM infrastructure.
 
-- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestones 4A, 4A.1, 4B, 4C, 4C.1 & 4D** (transactional deterministic-first refinement engine, guarded Blender 5.2 repair/deformation/relaxation ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, geodesic vertex-group masks, DT-gradient multi-view silhouette & tube-slice correction, strict 8-gate + independent per-defect & surface-quality completion criteria, canonical `Red=Missing, Blue=Excess` discrepancy semantics & inverse-registered proposal cards, paired contour-shift detection preventing blind trimming, bounded multi-step iterative refinement with `StageProfiler` & `ManagedRenderWorker` boundary recycling, interactive `Refine Studio` UI with 4 approval modes, non-destructive `dry_run_no_commit` previews, persistent branching SQLite `refinement_timeline`/`refinement_rejections`, OpenGL 3.3 Core `normals`/`curvature`/draggable `wipe` comparison & 3D overlays, live Blender `Forge3D_Refined` sync with manual-edit conflict detection & disconnect recovery, and frozen-camera standalone embedded HTML proofs) are **complete and verified**.
-- **Active Gate**: **Phase 4 Complete (4A–4D)** — Phase 4.5 (Regional Reconstruction), Phase 5 (Texturing), and subsequent phases are **pending explicit user approval**.
-- **Scope Rule**: Do **not** download additional models/runtimes or begin Phase 4.5, Phase 5, texturing, or rigging unless the user explicitly asks.
+- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), Phase 4 Milestones 4A–4D (`2015bba`), and **Phase 4.5 Milestone 4.5A** (universal asset-agnostic component architecture & SQLite WAL tables, 13-value universal `AssetCategory`, centralized Blender Z-up↔glTF Y-up coordinate/gizmo helpers, pure `bpy`/`bmesh` `component_ops.py` supporting `oriented_plane`, `oriented_box`, `geodesic_seed_radius`, and `connected_component`, non-destructive extraction preserving normal-attribute contract, exact boundary loop density & conservative floating-island audit, dedicated-vs-autocrop reference provenance with override precedence, live sequential `Hunyuan3D-2mv` regional generation, OpenGL 3.3 Core gizmos & ray picking, artist-facing `Components` / `Parts` UI workspace, and real-world PoCs verified on disposable copies of `Scout Human + Scout Head`, `Drake Creature + Dedicated 4-View Drake Head`, and `Treasure Chest Front Lock` with `all_originals_sha256_intact=True`) are **complete and verified**.
+- **Active Gate**: **Phase 4.5A Complete** — Milestone 4.5B (Fitting, Socket Assembly & Collar-Band Seam Integration), Phase 5A (Early Texturing & Baking), Phase 4.5C, Phase 5B, and subsequent phases are **pending explicit user approval**.
+- **Scope Rule**: Do **not** download additional models/runtimes or begin Milestone 4.5B, Phase 5, texturing, or rigging unless the user explicitly asks.
 
 ---
 
@@ -81,11 +81,12 @@ Binary wheels for Qt, OpenCV, and PyTorch lag behind bleeding-edge CPython; alwa
 
 ```text
 Forge3D/
-  blender_addon/forge3d_bridge/   # Zero-dep Blender 5.2 add-on (IPC, geometry, inspection render, demo assets)
+  blender_addon/forge3d_bridge/   # Zero-dep Blender 5.2 add-on (IPC, geometry, repair, deform, component_ops, inspection render, demo assets)
   scripts/                        # Venv setup (.ps1), benchmark, audit & desktop validation scripts
   src/forge3d/
     config/                       # AppSettings (atomic Pydantic v2) & structured logging
-    core/                         # Domain models & SQLite WAL database
+    core/                         # Domain models (13-value universal AssetCategory) & SQLite WAL database
+    components/                   # Phase 4.5A universal schemas, coords, gizmos, AssemblyGraph, regional refs & Hunyuan3D-2mv worker
     diagnostics/                  # Stage timers, StageProfiler & GuiResponsivenessWatchdog
     hardware/                     # Hardware detection, live VRAM monitor & GpuResourceManager
     project/                      # Atomic ProjectManager, recovery & safe non-overwriting exporter

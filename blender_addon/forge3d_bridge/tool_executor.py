@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import asymmetric_test_asset, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops
+from . import asymmetric_test_asset, component_ops, deform_ops, geometry_ops, inspection_render, potion_bottle, repair_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -69,6 +69,26 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p.get("collection_name", "Forge3D_Refined"),
         bool(p.get("apply_modifiers", True)),
         bool(p.get("export_normals", True)),
+    ),
+    "preview_region_selection": lambda p: component_ops.preview_region_selection(
+        p.get("object_name", ""),
+        p.get("cut_spec"),
+        p.get("preview_glb_path", ""),
+        bool(p.get("export_normals", False)),
+    ),
+    "extract_component_region": lambda p: component_ops.extract_component_region(
+        p.get("object_name", ""),
+        p.get("cut_spec"),
+        p["extracted_glb_path"],
+        p["trimmed_base_glb_path"],
+        bool(p.get("export_normals", False)),
+    ),
+    "analyze_component_interface": lambda p: component_ops.analyze_component_interface(
+        p.get("object_name", ""),
+        p.get("interface_plane_origin"),
+        p.get("interface_plane_normal"),
+        int(p.get("num_z_bins", 20)),
+        int(p.get("max_components", 40)),
     ),
     "create_asymmetric_test_asset": lambda p: asymmetric_test_asset.create_asymmetric_test_asset(),
     "render_orthographic_references": lambda p: asymmetric_test_asset.render_orthographic_references(

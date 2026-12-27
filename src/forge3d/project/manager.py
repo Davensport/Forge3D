@@ -33,6 +33,9 @@ PROJECT_SUBDIRS = (
     "meshes/generated_raw",
     "meshes/refinement_work",
     "meshes/optimized",
+    "components",
+    "assemblies",
+    "textures",
     "renders",
     "exports",
     "logs",
@@ -82,6 +85,18 @@ class ProjectManager:
     @property
     def optimized_meshes_dir(self) -> Path:
         return self.root_dir / "meshes" / "optimized"
+
+    @property
+    def components_dir(self) -> Path:
+        return self.root_dir / "components"
+
+    @property
+    def assemblies_dir(self) -> Path:
+        return self.root_dir / "assemblies"
+
+    @property
+    def textures_dir(self) -> Path:
+        return self.root_dir / "textures"
 
     @property
     def exports_dir(self) -> Path:

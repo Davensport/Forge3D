@@ -351,7 +351,7 @@ def build_evidence_driven_crops(
         )
 
     # 2. For character/organic assets (or when silhouette has mild/moderate disagreement), include focal category crops
-    if category in (AssetCategory.CHARACTER, AssetCategory.ORGANIC) or (comparison is not None and not is_outer_silhouette_clean(comparison)):
+    if category in (AssetCategory.CHARACTER, AssetCategory.ORGANIC, AssetCategory.CREATURE) or (comparison is not None and not is_outer_silhouette_clean(comparison)):
         cat_crops = propose_regional_inspection_crops(
             category=category,
             reference_paths=reference_paths,

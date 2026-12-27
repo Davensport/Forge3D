@@ -200,7 +200,7 @@ def build_default_geometric_regions(
             _band("Belt & Accessories", 0.40, 0.56, 0.20, 0.80),
             _band("Feet & Boots", 0.00, 0.18, 0.15, 0.85),
         ]
-    if category == AssetCategory.ORGANIC:
+    if category in (AssetCategory.ORGANIC, AssetCategory.CREATURE):
         return [
             _band("Head & Face", 0.65, 1.00, 0.15, 0.85, recon=True, why="Facial anatomy & horns benefit from dedicated close-up inspection/reconstruction."),
             _band("Body & Torso", 0.30, 0.75, 0.15, 0.85),

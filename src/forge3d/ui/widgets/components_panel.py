@@ -1,0 +1,802 @@
+"""Artist-facing Interactive Component Workspace Panel for Milestone 4.5A.
+
+Provides intuitive controls for:
+  - Universal component hierarchy, isolation, visibility, and version save/reopen
+  - Interactive 3D region selection (Cut Plane, Bounding Box, Surface Brush, Connected Part)
+  - Protected & excluded region management with viewport overlay previews
+  - Component reference provenance (Dedicated Hi-Res vs Auto-Crop)
+  - Independent regional generation via installed Hunyuan3D-2mv & external mesh import
+  - Candidate inspection, comparison, and interface/floater auditing
+"""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from forge3d.components.coords import normal_from_pitch_yaw_deg
+from forge3d.components.regional_refs import resolve_effective_component_references
+from forge3d.components.schemas import (
+    AssemblyGraph,
+    ComponentCandidateRecord,
+    ComponentNode,
+    RegionCutSpec,
+)
+from forge3d.config.settings import AppSettings
+from forge3d.inspection.schemas import ReferenceProvenance
+from forge3d.project.manager import ProjectManager
+from forge3d.ui.theme import ACCENT_EMERALD, ACCENT_TEAL, TEXT_MUTED, WARN_AMBER
+
+
+class _RefThumbTile(QLabel):
+    """Compact component reference thumbnail showing slot, resolution, and provenance badge."""
+
+    clicked = Signal(str)  # slot
+
+    def __init__(self, slot: str, parent=None) -> None:
+        super().__init__(parent)
+        self.slot = slot
+        self._pm: QPixmap | None = None
+        self._badge = "—"
+        self._badge_color = QColor(125, 136, 150)
+        self._res_text = ""
+        self.setMinimumSize(64, 72)
+        self.setMaximumHeight(82)
+        self.setStyleSheet("background:#14161A; border:1px solid #2E343D; border-radius:4px;")
+        self.setToolTip(f"Click to replace {slot.title()} reference")
+
+    def mousePressEvent(self, _ev) -> None:
+        self.clicked.emit(self.slot)
+
+    def set_data(self, path: str = "", width: int = 0, height: int = 0, provenance: ReferenceProvenance | None = None) -> None:
+        if path and Path(path).exists():
+            pm = QPixmap(path)
+            self._pm = pm if not pm.isNull() else None
+        else:
+            self._pm = None
+        self._res_text = f"{width}×{height}" if (width and height) else ""
+        if provenance == ReferenceProvenance.INDEPENDENT_DETAIL_REFERENCE:
+            self._badge = "DED"
+            self._badge_color = QColor(56, 193, 114)
+        elif provenance == ReferenceProvenance.ORIGINAL_FULL_REFERENCE:
+            self._badge = "FULL"
+            self._badge_color = QColor(93, 169, 233)
+        elif provenance == ReferenceProvenance.CROPPED_ORIGINAL_REFERENCE:
+            self._badge = "CROP"
+            self._badge_color = QColor(235, 178, 70)
+        else:
+            self._badge = "—"
+            self._badge_color = QColor(125, 136, 150)
+        self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(20, 22, 26))
+        if self._pm is not None:
+            sc = self._pm.scaled(
+                max(1, self.width() - 4),
+                max(1, self.height() - 28),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            ox = (self.width() - sc.width()) // 2
+            oy = 12 + (self.height() - 28 - sc.height()) // 2
+            p.drawPixmap(ox, oy, sc)
+        else:
+            p.setPen(QColor(100, 110, 124))
+            p.drawText(self.rect().adjusted(0, 10, 0, -14), Qt.AlignmentFlag.AlignCenter, "Empty")
+
+        p.setPen(QColor(195, 204, 214))
+        p.drawText(4, 11, self.slot[:1].upper())
+        p.setPen(self._badge_color)
+        p.drawText(self.width() - 34, 11, self._badge)
+        p.setPen(QColor(150, 160, 172))
+        p.drawText(4, self.height() - 4, self._res_text or self.slot.title())
+        p.end()
+
+
+class ComponentsPanel(QWidget):
+    """Right-dock interactive Components Workspace."""
+
+    component_selected = Signal(str)                     # component_id
+    isolate_requested = Signal(str)                      # component_id
+    show_all_requested = Signal()
+    toggle_visible_requested = Signal(str)               # component_id
+    save_version_requested = Signal(str, str)            # component_id, label
+    reopen_version_requested = Signal(str, str)          # component_id, version_id
+    restore_original_requested = Signal()
+
+    cut_spec_changed = Signal(object)                    # RegionCutSpec
+    pick_mode_toggled = Signal(bool)
+    preview_region_requested = Signal(object)            # RegionCutSpec
+    extract_component_requested = Signal(str, str, str, object)  # name, role_tag, assembly_mode, RegionCutSpec
+
+    add_dedicated_refs_requested = Signal(str)           # component_id
+    auto_crop_refs_requested = Signal(str)               # component_id
+    replace_ref_slot_requested = Signal(str, str)        # component_id, slot
+    clear_refs_requested = Signal(str)                   # component_id
+
+    generate_candidates_requested = Signal(str, dict)    # component_id, params_dict
+    cancel_generation_requested = Signal()
+    import_external_candidate_requested = Signal(str)    # component_id
+    load_candidate_requested = Signal(str, str)          # component_id, candidate_id
+    compare_candidate_requested = Signal(str, str)       # component_id, candidate_id
+    analyze_candidate_requested = Signal(str, str)       # component_id, candidate_id
+    activate_candidate_requested = Signal(str, str)      # component_id, candidate_id
+
+    def __init__(self, settings: AppSettings | None = None, parent=None) -> None:
+        super().__init__(parent)
+        self.settings = settings or AppSettings()
+        self._project: ProjectManager | None = None
+        self._graph: AssemblyGraph | None = None
+        self._selected_component_id: str = ""
+        self._protected_aabbs: list[dict[str, Any]] = []
+        self._updating_controls = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.viewport().setObjectName("scrollViewport")
+
+        host = QWidget()
+        host.setObjectName("scrollHost")
+        v = QVBoxLayout(host)
+        v.setContentsMargins(6, 8, 6, 8)
+        v.setSpacing(8)
+
+        # Header + Original Integrity Badge
+        hdr = QHBoxLayout()
+        title = QLabel("COMPONENTS")
+        title.setObjectName("sectionTitle")
+        hdr.addWidget(title)
+        hdr.addStretch(1)
+        self.integrity_pill = QLabel("No Asset")
+        self.integrity_pill.setStyleSheet(
+            f"background:#23272D; border:1px solid {TEXT_MUTED}; border-radius:9px; "
+            f"padding:2px 6px; font-size:7.2pt; color:{TEXT_MUTED};"
+        )
+        hdr.addWidget(self.integrity_pill)
+        v.addLayout(hdr)
+
+        # --- Section 1: Component Hierarchy ---
+        hgrp = QGroupBox("Asset Hierarchy")
+        hv = QVBoxLayout(hgrp)
+        hv.setSpacing(5)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Part", "Mode", "Status"])
+        self.tree.setColumnWidth(0, 155)
+        self.tree.setColumnWidth(1, 70)
+        self.tree.setMaximumHeight(145)
+        self.tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
+        hv.addWidget(self.tree)
+
+        hbtn1 = QHBoxLayout()
+        hbtn1.setSpacing(3)
+        self.isolate_btn = QPushButton("Isolate")
+        self.show_all_btn = QPushButton("Show All")
+        self.vis_btn = QPushButton("Hide/Show")
+        self.restore_orig_btn = QPushButton("Original")
+        for b in (self.isolate_btn, self.show_all_btn, self.vis_btn, self.restore_orig_btn):
+            b.setStyleSheet("padding:2px 6px; font-size:7.8pt;")
+            hbtn1.addWidget(b)
+        self.isolate_btn.clicked.connect(self._on_isolate_clicked)
+        self.show_all_btn.clicked.connect(self.show_all_requested.emit)
+        self.vis_btn.clicked.connect(self._on_toggle_vis_clicked)
+        self.restore_orig_btn.clicked.connect(self.restore_original_requested.emit)
+        hv.addLayout(hbtn1)
+
+        hbtn2 = QHBoxLayout()
+        hbtn2.setSpacing(3)
+        self.save_ver_btn = QPushButton("Save Version…")
+        self.version_combo = QComboBox()
+        self.version_combo.setMinimumWidth(85)
+        self.reopen_ver_btn = QPushButton("Reopen")
+        self.save_ver_btn.setStyleSheet("padding:2px 6px; font-size:7.8pt;")
+        self.reopen_ver_btn.setStyleSheet("padding:2px 6px; font-size:7.8pt;")
+        self.save_ver_btn.clicked.connect(self._on_save_version)
+        self.reopen_ver_btn.clicked.connect(self._on_reopen_version)
+        hbtn2.addWidget(self.save_ver_btn)
+        hbtn2.addWidget(self.version_combo, 1)
+        hbtn2.addWidget(self.reopen_ver_btn)
+        hv.addLayout(hbtn2)
+        v.addWidget(hgrp)
+
+        # --- Section 2: Region Selection & Extraction ---
+        sgrp = QGroupBox("Select && Extract Region")
+        sv = QVBoxLayout(sgrp)
+        sv.setSpacing(5)
+
+        meta_form = QFormLayout()
+        meta_form.setSpacing(4)
+        self.comp_name_edit = QLineEdit("Head")
+        self.comp_name_edit.setPlaceholderText("e.g., Head, Front Lock, Door Leaf")
+        self.role_tag_edit = QLineEdit("head")
+        self.role_tag_edit.setPlaceholderText("e.g., head, lock, lid, blade, wheel")
+        self.assembly_mode_combo = QComboBox()
+        self.assembly_mode_combo.addItem("Rigid Socket (No Welding)", "rigid_socket")
+        self.assembly_mode_combo.addItem("Seam-Integrated (Phase 4.5B)", "seam_merge")
+        self.selection_mode_combo = QComboBox()
+        self.selection_mode_combo.addItem("Cut Plane (Oriented)", "oriented_plane")
+        self.selection_mode_combo.addItem("Bounding Box (Oriented)", "oriented_box")
+        self.selection_mode_combo.addItem("Surface Brush (Geodesic)", "geodesic_seed_radius")
+        self.selection_mode_combo.addItem("Connected Part", "connected_component")
+        self.selection_mode_combo.currentIndexChanged.connect(self._on_selection_mode_changed)
+
+        meta_form.addRow("Name:", self.comp_name_edit)
+        meta_form.addRow("Role Tag:", self.role_tag_edit)
+        meta_form.addRow("Attach Mode:", self.assembly_mode_combo)
+        meta_form.addRow("Method:", self.selection_mode_combo)
+        sv.addLayout(meta_form)
+
+        # Pick point toggle + position
+        pick_row = QHBoxLayout()
+        self.pick_btn = QPushButton("Pick Point on Mesh")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.setStyleSheet("padding:3px 7px; font-size:7.9pt;")
+        self.pick_btn.toggled.connect(self.pick_mode_toggled.emit)
+        pick_row.addWidget(self.pick_btn)
+        self.flip_side_chk = QCheckBox("Flip Side")
+        self.flip_side_chk.toggled.connect(self._emit_cut_spec)
+        pick_row.addWidget(self.flip_side_chk)
+        self.primary_only_chk = QCheckBox("Primary Island")
+        self.primary_only_chk.setChecked(True)
+        self.primary_only_chk.toggled.connect(self._emit_cut_spec)
+        pick_row.addWidget(self.primary_only_chk)
+        sv.addLayout(pick_row)
+
+        pos_row = QHBoxLayout()
+        pos_row.setSpacing(3)
+        pos_row.addWidget(QLabel("Pos:"))
+        self.pos_x = self._make_spin(-5.0, 5.0, 0.0, 0.02)
+        self.pos_y = self._make_spin(-5.0, 5.0, 0.0, 0.02)
+        self.pos_z = self._make_spin(-5.0, 5.0, 0.5, 0.02)
+        for sp in (self.pos_x, self.pos_y, self.pos_z):
+            sp.valueChanged.connect(self._emit_cut_spec)
+            pos_row.addWidget(sp, 1)
+        sv.addLayout(pos_row)
+
+        self.rot_widget = QWidget()
+        rot_row = QHBoxLayout(self.rot_widget)
+        rot_row.setContentsMargins(0, 0, 0, 0)
+        rot_row.setSpacing(3)
+        rot_row.addWidget(QLabel("Tilt:"))
+        self.rot_pitch = self._make_spin(-180.0, 180.0, 0.0, 2.0, decimals=1)
+        self.rot_yaw = self._make_spin(-180.0, 180.0, 0.0, 2.0, decimals=1)
+        self.rot_roll = self._make_spin(-180.0, 180.0, 0.0, 2.0, decimals=1)
+        for sp, tip in (
+            (self.rot_pitch, "Pitch (tilts forward/back)"),
+            (self.rot_yaw, "Yaw (rotates around vertical)"),
+            (self.rot_roll, "Roll (box mode)"),
+        ):
+            sp.setToolTip(tip)
+            sp.valueChanged.connect(self._emit_cut_spec)
+            rot_row.addWidget(sp, 1)
+        sv.addWidget(self.rot_widget)
+
+        self.size_widget = QWidget()
+        size_row = QHBoxLayout(self.size_widget)
+        size_row.setContentsMargins(0, 0, 0, 0)
+        size_row.setSpacing(3)
+        size_row.addWidget(QLabel("Size:"))
+        self.size_x = self._make_spin(0.02, 10.0, 0.6, 0.05)
+        self.size_y = self._make_spin(0.02, 10.0, 0.6, 0.05)
+        self.size_z = self._make_spin(0.02, 10.0, 0.6, 0.05)
+        for sp in (self.size_x, self.size_y, self.size_z):
+            sp.valueChanged.connect(self._emit_cut_spec)
+            size_row.addWidget(sp, 1)
+        sv.addWidget(self.size_widget)
+
+        self.radius_widget = QWidget()
+        rad_row = QHBoxLayout(self.radius_widget)
+        rad_row.setContentsMargins(0, 0, 0, 0)
+        rad_row.addWidget(QLabel("Brush Radius (% diag):"))
+        self.radius_spin = self._make_spin(0.01, 0.80, 0.14, 0.01)
+        self.radius_spin.valueChanged.connect(self._emit_cut_spec)
+        rad_row.addWidget(self.radius_spin, 1)
+        sv.addWidget(self.radius_widget)
+
+        # Protected Regions mini-list
+        prot_hdr = QHBoxLayout()
+        prot_hdr.addWidget(QLabel("Protected Regions:"))
+        prot_hdr.addStretch(1)
+        self.prot_below_btn = QPushButton("+ Protect Below")
+        self.prot_below_btn.setStyleSheet("padding:2px 5px; font-size:7.4pt;")
+        self.prot_below_btn.clicked.connect(self._add_protect_below_plane)
+        self.prot_clear_btn = QPushButton("Clear")
+        self.prot_clear_btn.setStyleSheet("padding:2px 5px; font-size:7.4pt;")
+        self.prot_clear_btn.clicked.connect(self._clear_protected)
+        prot_hdr.addWidget(self.prot_below_btn)
+        prot_hdr.addWidget(self.prot_clear_btn)
+        sv.addLayout(prot_hdr)
+
+        self.prot_list = QListWidget()
+        self.prot_list.setMaximumHeight(54)
+        sv.addWidget(self.prot_list)
+
+        act_row = QHBoxLayout()
+        self.preview_btn = QPushButton("Preview Region")
+        self.extract_btn = QPushButton("Extract Component")
+        self.extract_btn.setObjectName("primaryBtn")
+        self.preview_btn.clicked.connect(lambda: self.preview_region_requested.emit(self.build_cut_spec()))
+        self.extract_btn.clicked.connect(self._on_extract_clicked)
+        act_row.addWidget(self.preview_btn)
+        act_row.addWidget(self.extract_btn)
+        sv.addLayout(act_row)
+
+        self.selection_status_lbl = QLabel("Adjust selection controls or click 'Pick Point on Mesh'.")
+        self.selection_status_lbl.setObjectName("muted")
+        self.selection_status_lbl.setWordWrap(True)
+        sv.addWidget(self.selection_status_lbl)
+        v.addWidget(sgrp)
+
+        # --- Section 3: Component References ---
+        rgrp = QGroupBox("Component References")
+        rv = QVBoxLayout(rgrp)
+        rv.setSpacing(5)
+        rtop = QHBoxLayout()
+        self.ref_prov_pill = QLabel("None")
+        self.ref_prov_pill.setStyleSheet(
+            f"background:#23272D; border:1px solid {TEXT_MUTED}; border-radius:8px; "
+            f"padding:1px 7px; font-size:7.5pt; color:{TEXT_MUTED};"
+        )
+        rtop.addWidget(self.ref_prov_pill)
+        rtop.addStretch(1)
+        rv.addLayout(rtop)
+
+        thumbs_row = QHBoxLayout()
+        thumbs_row.setSpacing(4)
+        self._ref_tiles: dict[str, _RefThumbTile] = {}
+        for slot in ("front", "back", "left", "right"):
+            tile = _RefThumbTile(slot)
+            tile.clicked.connect(self._on_ref_tile_clicked)
+            self._ref_tiles[slot] = tile
+            thumbs_row.addWidget(tile, 1)
+        rv.addLayout(thumbs_row)
+
+        rbtn_row = QHBoxLayout()
+        rbtn_row.setSpacing(3)
+        self.add_ded_refs_btn = QPushButton("Add Dedicated…")
+        self.auto_crop_btn = QPushButton("Auto-Crop")
+        self.clear_refs_btn = QPushButton("Clear")
+        for b in (self.add_ded_refs_btn, self.auto_crop_btn, self.clear_refs_btn):
+            b.setStyleSheet("padding:2px 6px; font-size:7.7pt;")
+            rbtn_row.addWidget(b)
+        self.add_ded_refs_btn.clicked.connect(self._on_add_dedicated_refs)
+        self.auto_crop_btn.clicked.connect(self._on_auto_crop_refs)
+        self.clear_refs_btn.clicked.connect(self._on_clear_refs)
+        rv.addLayout(rbtn_row)
+        v.addWidget(rgrp)
+
+        # --- Section 4: Regional Generation & Candidates ---
+        ggrp = QGroupBox("Regional Generation & Candidates")
+        gv = QVBoxLayout(ggrp)
+        gv.setSpacing(5)
+
+        gform = QFormLayout()
+        gform.setSpacing(4)
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItem("Draft (256³, 20 steps)", "draft")
+        self.preset_combo.addItem("Balanced (256³, 30 steps)", "balanced")
+        self.preset_combo.addItem("High Detail (380³, 45 steps)", "high")
+        self.preset_combo.addItem("Custom", "custom")
+        self.preset_combo.setCurrentIndex(2)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+
+        self.res_combo = QComboBox()
+        self.res_combo.addItem("256³", 256)
+        self.res_combo.addItem("380³", 380)
+        self.res_combo.setCurrentIndex(1)
+
+        self.steps_spin = QSpinBox()
+        self.steps_spin.setRange(10, 75)
+        self.steps_spin.setValue(45)
+
+        seed_row = QHBoxLayout()
+        self.seed_spin = QSpinBox()
+        self.seed_spin.setRange(0, 2147483646)
+        self.seed_spin.setValue(42)
+        rand_btn = QPushButton("Rand")
+        rand_btn.setMaximumWidth(48)
+        rand_btn.clicked.connect(lambda: self.seed_spin.setValue(random.randint(1, 999999)))
+        seed_row.addWidget(self.seed_spin, 1)
+        seed_row.addWidget(rand_btn)
+
+        self.cand_count_spin = QSpinBox()
+        self.cand_count_spin.setRange(1, 4)
+        self.cand_count_spin.setValue(1)
+
+        gform.addRow("Preset:", self.preset_combo)
+        gform.addRow("Resolution:", self.res_combo)
+        gform.addRow("Steps:", self.steps_spin)
+        gform.addRow("Seed:", seed_row)
+        gform.addRow("Candidates:", self.cand_count_spin)
+        gv.addLayout(gform)
+
+        gbtn = QHBoxLayout()
+        self.gen_btn = QPushButton("Generate Candidates")
+        self.gen_btn.setObjectName("primaryBtn")
+        self.cancel_gen_btn = QPushButton("Cancel")
+        self.cancel_gen_btn.setEnabled(False)
+        self.gen_btn.clicked.connect(self._on_generate_clicked)
+        self.cancel_gen_btn.clicked.connect(self.cancel_generation_requested.emit)
+        gbtn.addWidget(self.gen_btn, 1)
+        gbtn.addWidget(self.cancel_gen_btn)
+        gv.addLayout(gbtn)
+
+        self.import_ext_btn = QPushButton("Import External Component Mesh…")
+        self.import_ext_btn.clicked.connect(self._on_import_external)
+        gv.addWidget(self.import_ext_btn)
+
+        self.gen_progress = QProgressBar()
+        self.gen_progress.setMaximumHeight(14)
+        self.gen_progress.setVisible(False)
+        gv.addWidget(self.gen_progress)
+
+        self.cand_list = QListWidget()
+        self.cand_list.setMaximumHeight(120)
+        gv.addWidget(self.cand_list)
+
+        cbtn_row = QHBoxLayout()
+        cbtn_row.setSpacing(3)
+        self.cand_load_btn = QPushButton("Load")
+        self.cand_cmp_btn = QPushButton("Compare")
+        self.cand_audit_btn = QPushButton("Audit")
+        self.cand_use_btn = QPushButton("Set Active")
+        for b in (self.cand_load_btn, self.cand_cmp_btn, self.cand_audit_btn, self.cand_use_btn):
+            b.setStyleSheet("padding:2px 5px; font-size:7.6pt;")
+            cbtn_row.addWidget(b)
+        self.cand_load_btn.clicked.connect(lambda: self._emit_cand_action(self.load_candidate_requested))
+        self.cand_cmp_btn.clicked.connect(lambda: self._emit_cand_action(self.compare_candidate_requested))
+        self.cand_audit_btn.clicked.connect(lambda: self._emit_cand_action(self.analyze_candidate_requested))
+        self.cand_use_btn.clicked.connect(lambda: self._emit_cand_action(self.activate_candidate_requested))
+        gv.addLayout(cbtn_row)
+
+        self.cand_info_lbl = QLabel("")
+        self.cand_info_lbl.setObjectName("muted")
+        self.cand_info_lbl.setWordWrap(True)
+        gv.addWidget(self.cand_info_lbl)
+        v.addWidget(ggrp)
+
+        v.addStretch(1)
+        self.scroll.setWidget(host)
+        outer.addWidget(self.scroll)
+        self._on_selection_mode_changed()
+
+    @staticmethod
+    def _make_spin(lo: float, hi: float, val: float, step: float, decimals: int = 3) -> QDoubleSpinBox:
+        sp = QDoubleSpinBox()
+        sp.setRange(lo, hi)
+        sp.setDecimals(decimals)
+        sp.setSingleStep(step)
+        sp.setValue(val)
+        return sp
+
+    def set_project(self, project: ProjectManager | None) -> None:
+        self._project = project
+        if project is None:
+            self._graph = None
+            self.tree.clear()
+            self.cand_list.clear()
+            self.version_combo.clear()
+            self.integrity_pill.setText("No Asset")
+            self._update_ref_tiles(None)
+
+    def set_assembly(self, graph: AssemblyGraph | None, *, original_intact: bool = True) -> None:
+        self._graph = graph
+        self._updating_controls = True
+        try:
+            self.tree.clear()
+            if graph is None:
+                self.integrity_pill.setText("No Asset")
+                return
+            if original_intact:
+                self.integrity_pill.setText("Source OK")
+                self.integrity_pill.setStyleSheet(
+                    f"background:#1A2D24; border:1px solid {ACCENT_EMERALD}; border-radius:9px; "
+                    f"padding:2px 7px; font-size:7.2pt; color:{ACCENT_EMERALD};"
+                )
+            else:
+                self.integrity_pill.setText("Source Modified!")
+                self.integrity_pill.setStyleSheet(
+                    "background:#3A1D1D; border:1px solid #E05252; border-radius:9px; "
+                    "padding:2px 8px; font-size:7.6pt; color:#E05252;"
+                )
+
+            item_map: dict[str, QTreeWidgetItem] = {}
+            root_node = graph.nodes.get(graph.root_component_id)
+            if root_node is not None:
+                vis_mark = "" if root_node.visible else " [hidden]"
+                ri = QTreeWidgetItem([f"{root_node.name}{vis_mark}", "root", root_node.status])
+                ri.setData(0, Qt.ItemDataRole.UserRole, root_node.component_id)
+                self.tree.addTopLevelItem(ri)
+                item_map[root_node.component_id] = ri
+
+            for cid, node in graph.nodes.items():
+                if cid == graph.root_component_id:
+                    continue
+                vis_mark = " [isolated]" if node.isolated else ("" if node.visible else " [hidden]")
+                mode_lbl = "socket" if node.assembly_mode == "rigid_socket" else "seam"
+                ti = QTreeWidgetItem([f"{node.name}{vis_mark}", mode_lbl, node.status])
+                ti.setData(0, Qt.ItemDataRole.UserRole, cid)
+                parent_item = item_map.get(node.parent_component_id or "")
+                if parent_item is not None:
+                    parent_item.addChild(ti)
+                else:
+                    self.tree.addTopLevelItem(ti)
+                item_map[cid] = ti
+
+            self.tree.expandAll()
+            target_id = self._selected_component_id if self._selected_component_id in graph.nodes else graph.root_component_id
+            if target_id in item_map:
+                self.tree.setCurrentItem(item_map[target_id])
+                self._selected_component_id = target_id
+                self._refresh_selected_component_details(graph.nodes[target_id])
+        finally:
+            self._updating_controls = False
+
+    def _selected_node(self) -> ComponentNode | None:
+        if self._graph is None or not self._selected_component_id:
+            return None
+        return self._graph.nodes.get(self._selected_component_id)
+
+    def _refresh_selected_component_details(self, node: ComponentNode | None) -> None:
+        self.cand_list.clear()
+        self.version_combo.clear()
+        if node is None:
+            self._update_ref_tiles(None)
+            return
+
+        for cand in node.candidates:
+            active_tag = " ★" if cand.candidate_id == node.active_candidate_id else ""
+            it = QListWidgetItem(f"{cand.label}{active_tag} [{cand.vertex_count:,}v]")
+            it.setData(Qt.ItemDataRole.UserRole, cand.candidate_id)
+            self.cand_list.addItem(it)
+
+        for ver in node.versions:
+            self.version_combo.addItem(ver.label, ver.version_id)
+        if self.version_combo.count() > 0:
+            self.version_combo.setCurrentIndex(self.version_combo.count() - 1)
+
+        self._update_ref_tiles(node)
+
+    def _update_ref_tiles(self, node: ComponentNode | None) -> None:
+        if node is None or self._project is None:
+            self.ref_prov_pill.setText("None")
+            for tile in self._ref_tiles.values():
+                tile.set_data()
+            return
+        effective, summary = resolve_effective_component_references(node)
+        self.ref_prov_pill.setText(summary)
+        if "Dedicated High-Res" in summary:
+            col = ACCENT_EMERALD
+        elif "Auto-Crop" in summary:
+            col = WARN_AMBER
+        elif "Mixed" in summary:
+            col = ACCENT_TEAL
+        else:
+            col = TEXT_MUTED
+        self.ref_prov_pill.setStyleSheet(
+            f"background:#23272D; border:1px solid {col}; border-radius:8px; "
+            f"padding:1px 7px; font-size:7.5pt; color:{col};"
+        )
+        for slot, tile in self._ref_tiles.items():
+            item = effective.get(slot)
+            if item is not None:
+                p = Path(item.image_rel_path)
+                full = p if p.is_absolute() else (self._project.root_dir / p)
+                tile.set_data(str(full), item.native_width, item.native_height, item.provenance)
+            else:
+                tile.set_data()
+
+    def _on_tree_selection_changed(self) -> None:
+        if self._updating_controls:
+            return
+        items = self.tree.selectedItems()
+        if not items:
+            return
+        cid = str(items[0].data(0, Qt.ItemDataRole.UserRole) or "")
+        if not cid:
+            return
+        self._selected_component_id = cid
+        node = self._selected_node()
+        self._refresh_selected_component_details(node)
+        self.component_selected.emit(cid)
+
+    def _on_selection_mode_changed(self) -> None:
+        mode = str(self.selection_mode_combo.currentData() or "oriented_plane")
+        self.rot_widget.setVisible(mode in ("oriented_plane", "oriented_box"))
+        self.rot_roll.setVisible(mode == "oriented_box")
+        self.size_widget.setVisible(mode == "oriented_box")
+        self.radius_widget.setVisible(mode == "geodesic_seed_radius")
+        self._emit_cut_spec()
+
+    def build_cut_spec(self) -> RegionCutSpec:
+        mode = str(self.selection_mode_combo.currentData() or "oriented_plane")
+        pos = [float(self.pos_x.value()), float(self.pos_y.value()), float(self.pos_z.value())]
+        normal = normal_from_pitch_yaw_deg(float(self.rot_pitch.value()), float(self.rot_yaw.value()))
+        return RegionCutSpec(
+            selection_mode=mode,  # type: ignore[arg-type]
+            plane_origin=pos,
+            plane_normal=normal,
+            plane_preview_size=max(0.4, float(self.size_x.value()) * 1.6),
+            box_center=pos,
+            box_extents=[float(self.size_x.value()), float(self.size_y.value()), float(self.size_z.value())],
+            box_rotation_euler_deg=[float(self.rot_pitch.value()), float(self.rot_roll.value()), float(self.rot_yaw.value())],
+            seed_points=[pos] if mode in ("geodesic_seed_radius", "connected_component") else [],
+            geodesic_radius_ratio=float(self.radius_spin.value()),
+            flip_side=self.flip_side_chk.isChecked(),
+            keep_primary_island_only=self.primary_only_chk.isChecked(),
+            protected_aabbs=list(self._protected_aabbs),
+        )
+
+    def set_picked_point_blender(self, pt_blender: list[float]) -> None:
+        if len(pt_blender) != 3:
+            return
+        self._updating_controls = True
+        try:
+            self.pos_x.setValue(float(pt_blender[0]))
+            self.pos_y.setValue(float(pt_blender[1]))
+            self.pos_z.setValue(float(pt_blender[2]))
+        finally:
+            self._updating_controls = False
+        self.pick_btn.setChecked(False)
+        self.selection_status_lbl.setText(
+            f"Picked point: ({pt_blender[0]:.3f}, {pt_blender[1]:.3f}, {pt_blender[2]:.3f}) [Blender Z-up]"
+        )
+        self._emit_cut_spec()
+
+    def _emit_cut_spec(self) -> None:
+        if self._updating_controls:
+            return
+        self.cut_spec_changed.emit(self.build_cut_spec())
+
+    def _add_protect_below_plane(self) -> None:
+        z_cut = float(self.pos_z.value()) - 0.04
+        box = {"label": f"Protect z <= {z_cut:.2f}", "min": [-2.5, -2.5, -3.0], "max": [2.5, 2.5, round(z_cut, 4)]}
+        self._protected_aabbs.append(box)
+        self.prot_list.addItem(box["label"])
+        self._emit_cut_spec()
+
+    def _clear_protected(self) -> None:
+        self._protected_aabbs.clear()
+        self.prot_list.clear()
+        self._emit_cut_spec()
+
+    def set_selection_status(self, text: str) -> None:
+        self.selection_status_lbl.setText(text)
+
+    def set_candidate_info(self, text: str) -> None:
+        self.cand_info_lbl.setText(text)
+
+    def set_generation_running(self, running: bool, message: str = "") -> None:
+        self.gen_btn.setEnabled(not running)
+        self.cancel_gen_btn.setEnabled(running)
+        self.gen_progress.setVisible(running)
+        if running:
+            self.gen_progress.setRange(0, 0)
+            if message:
+                self.cand_info_lbl.setText(message)
+        else:
+            self.gen_progress.setRange(0, 100)
+            self.gen_progress.setValue(100)
+
+    def update_generation_progress(self, message: str, step: int, total: int, indeterminate: bool) -> None:
+        self.gen_progress.setVisible(True)
+        if indeterminate or total <= 0:
+            self.gen_progress.setRange(0, 0)
+        else:
+            self.gen_progress.setRange(0, total)
+            self.gen_progress.setValue(min(step, total))
+        if message:
+            self.cand_info_lbl.setText(message)
+
+    def _on_isolate_clicked(self) -> None:
+        if self._selected_component_id:
+            self.isolate_requested.emit(self._selected_component_id)
+
+    def _on_toggle_vis_clicked(self) -> None:
+        if self._selected_component_id:
+            self.toggle_visible_requested.emit(self._selected_component_id)
+
+    def _on_save_version(self) -> None:
+        node = self._selected_node()
+        if node is None:
+            return
+        label, ok = QInputDialog.getText(self, "Save Component Version", "Version label:", text=f"v{len(node.versions) + 1}")
+        if ok and label.strip():
+            self.save_version_requested.emit(node.component_id, label.strip())
+
+    def _on_reopen_version(self) -> None:
+        node = self._selected_node()
+        if node is None or self.version_combo.count() == 0:
+            return
+        ver_id = str(self.version_combo.currentData() or "")
+        if ver_id:
+            self.reopen_version_requested.emit(node.component_id, ver_id)
+
+    def _on_extract_clicked(self) -> None:
+        name = self.comp_name_edit.text().strip() or "Component"
+        role = self.role_tag_edit.text().strip() or name.lower().replace(" ", "_")
+        mode = str(self.assembly_mode_combo.currentData() or "rigid_socket")
+        self.extract_component_requested.emit(name, role, mode, self.build_cut_spec())
+
+    def _on_add_dedicated_refs(self) -> None:
+        if self._selected_component_id:
+            self.add_dedicated_refs_requested.emit(self._selected_component_id)
+
+    def _on_auto_crop_refs(self) -> None:
+        if self._selected_component_id:
+            self.auto_crop_refs_requested.emit(self._selected_component_id)
+
+    def _on_ref_tile_clicked(self, slot: str) -> None:
+        if self._selected_component_id:
+            self.replace_ref_slot_requested.emit(self._selected_component_id, slot)
+
+    def _on_clear_refs(self) -> None:
+        if self._selected_component_id:
+            self.clear_refs_requested.emit(self._selected_component_id)
+
+    def _on_preset_changed(self) -> None:
+        preset = str(self.preset_combo.currentData() or "high")
+        if preset == "draft":
+            self.res_combo.setCurrentIndex(0)
+            self.steps_spin.setValue(20)
+        elif preset == "balanced":
+            self.res_combo.setCurrentIndex(0)
+            self.steps_spin.setValue(30)
+        elif preset == "high":
+            self.res_combo.setCurrentIndex(1)
+            self.steps_spin.setValue(45)
+
+    def _on_generate_clicked(self) -> None:
+        if not self._selected_component_id:
+            return
+        params = {
+            "octree_resolution": int(self.res_combo.currentData() or 380),
+            "num_inference_steps": int(self.steps_spin.value()),
+            "seed": int(self.seed_spin.value()),
+            "candidate_count": int(self.cand_count_spin.value()),
+        }
+        self.generate_candidates_requested.emit(self._selected_component_id, params)
+
+    def _on_import_external(self) -> None:
+        if self._selected_component_id:
+            self.import_external_candidate_requested.emit(self._selected_component_id)
+
+    def _emit_cand_action(self, sig) -> None:
+        item = self.cand_list.currentItem()
+        if not self._selected_component_id or item is None:
+            return
+        cand_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if cand_id:
+            sig.emit(self._selected_component_id, cand_id)

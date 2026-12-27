@@ -292,7 +292,7 @@ def propose_regional_inspection_crops(
                 "Compact character silhouette; lower facial crop inspects eyes, nostrils, lips, and beard/jaw relief.",
                 pad=0.02,
             )
-    elif category == AssetCategory.ORGANIC:
+    elif category in (AssetCategory.ORGANIC, AssetCategory.CREATURE):
         covered_views.add("front")
         _add_crop(
             "Head, Face & Upper Appendages",
