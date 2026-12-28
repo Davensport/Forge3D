@@ -298,3 +298,81 @@ def run_d13_asset_validation(
     rep.defects = defects
     rep.d12_attribution["detected_automatically_by_forge3d"] = [d.code for d in defects]
     return rep
+
+
+def run_local_vlm_visual_review(
+    render_paths: list[str | Path],
+    *,
+    models_dir: Path | None,
+    llama_server_path: str | Path = "",
+    gpu_manager: Any | None = None,
+) -> dict[str, Any]:
+    """Optional offline Qwen3-VL-8B visual defect review on downscaled rendered views."""
+    import re
+    from forge3d.hardware.gpu_manager import GpuResourceManager
+    from forge3d.models.catalog import get_model_entry
+    from forge3d.vision.backends.llamacpp_backend import (
+        LlamaCppVisionBackend,
+        build_multimodal_messages,
+    )
+
+    valid_imgs = [Path(p).resolve() for p in render_paths if Path(p).exists()][:4]
+    if not valid_imgs or models_dir is None:
+        return {"ok": False, "summary": "Skipped (missing renders or models_dir).", "defects": []}
+
+    entry = get_model_entry("qwen3-vl-8b-gguf-q8")
+    if entry is None:
+        return {"ok": False, "summary": "Qwen3-VL-8B catalog entry missing.", "defects": []}
+    tdir = entry.model_dir(Path(models_dir))
+    ckpt = tdir / entry.checkpoint_rel_path
+    if not ckpt.exists():
+        return {"ok": False, "summary": "Qwen3-VL-8B checkpoint not installed.", "defects": []}
+
+    gm = gpu_manager or GpuResourceManager()
+    exe_s = str(llama_server_path) if llama_server_path else r"D:\llama.cpp\llama-server.exe"
+    if not Path(exe_s).exists():
+        return {"ok": False, "summary": f"llama-server.exe not found at {exe_s}.", "defects": []}
+
+    backend = LlamaCppVisionBackend(
+        model_entry=entry,
+        models_dir=Path(models_dir),
+        llama_server_exe=Path(exe_s),
+        gpu_manager=gm,
+        context_size=16384,
+    )
+    try:
+        backend.load()
+        msgs = build_multimodal_messages(
+            system_prompt=(
+                "You are an offline 3D asset QA inspector. Examine the rendered views of a 3D game asset "
+                "and list ONLY concrete visual or mechanical defects you clearly see. Respond ONLY with JSON."
+            ),
+            user_prompt=(
+                "Inspect these renders and return ONE JSON object:\n"
+                '{"summary": "short factual assessment", "defects": [{"code": "SHORT_CODE", "severity": "warning|error", "message": "what is wrong"}]}'
+            ),
+            image_paths=[str(p) for p in valid_imgs],
+            max_dim=768,
+        )
+        raw = backend.chat_completion(msgs, max_tokens=512, temperature=0.1)
+        txt = re.sub(r"<think>.*?</think>", "", str(raw.get("text") or raw.get("content") or ""), flags=re.DOTALL | re.IGNORECASE).strip()
+        m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
+        if m:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict):
+                return {
+                    "ok": True,
+                    "model_id": entry.model_id,
+                    "summary": str(parsed.get("summary") or ""),
+                    "defects": [d for d in (parsed.get("defects") or []) if isinstance(d, dict)],
+                }
+        return {"ok": False, "summary": "VLM returned non-JSON output.", "defects": []}
+    except Exception as exc:
+        logger.warning("Local VLM visual review skipped: %s", exc)
+        return {"ok": False, "summary": str(exc), "defects": []}
+    finally:
+        try:
+            backend.unload()
+        except Exception:
+            pass
+

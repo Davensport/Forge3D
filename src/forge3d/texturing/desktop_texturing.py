@@ -201,6 +201,21 @@ def resolve_mvadapter_model_dirs(models_dir: Path | None) -> dict[str, Path] | N
     return None
 
 
+def resolve_marigold_model_dirs(models_dir: Path | None) -> dict[str, Path]:
+    """Return available installed local Marigold-IID diffusers directories (`lighting`, `appearance`)."""
+    out: dict[str, Path] = {}
+    if models_dir is None:
+        return out
+    base = Path(models_dir)
+    lt_d = base / "prs-eth" / "marigold-iid-lighting-v1-1"
+    ap_d = base / "prs-eth" / "marigold-iid-appearance-v1-1"
+    if lt_d.exists() and (lt_d / "model_index.json").exists():
+        out["lighting"] = lt_d
+    if ap_d.exists() and (ap_d / "model_index.json").exists():
+        out["appearance"] = ap_d
+    return out
+
+
 def is_mvadapter_ready(models_dir: Path | None, texture_worker_python: Path | None) -> tuple[bool, str]:
     """Report whether isolated .venv-tex + MV-Adapter local weights are ready."""
     if texture_worker_python is None or not Path(texture_worker_python).exists():
@@ -285,6 +300,8 @@ def run_desktop_texturing_stage(
     static_refs: list[ReferenceImageItem],
     requested_resolution: int = 2048,
     enable_ai_texturing: bool = False,
+    enable_marigold_delight: bool = False,
+    enable_marigold_appearance: bool = False,
     seed: int = 42,
     mvadapter_steps: int = 25,
     mvadapter_resolution: int = 768,
@@ -425,6 +442,12 @@ def run_desktop_texturing_stage(
     suppressed_white_pct = 0.0
     quality_report_dict: dict[str, Any] = {}
     provenance_shares_pct: dict[str, float] = {}
+    marigold_delight_used = False
+    marigold_appearance_used = False
+    marigold_peak_vram_mb = 0.0
+    marigold_scalar_entries: list[dict[str, Any]] = []
+    mg_dirs = resolve_marigold_model_dirs(models_dir)
+    tex_py_ok = texture_worker_python is not None and Path(texture_worker_python).exists()
 
     # 6C. Path 1: Local AI MV-Adapter IG2MV SDXL + Direct Multi-View User Reference Fusion
     mv_dirs = resolve_mvadapter_model_dirs(models_dir) if enable_ai_texturing else None
@@ -495,6 +518,120 @@ def run_desktop_texturing_stage(
             ai_conditioning_views = ["front"]
         finally:
             adapter.unload()
+
+        # Sequential Marigold-IID Lighting (delighting) & Appearance (roughness/metallic) AFTER MV-Adapter unload!
+        if enable_marigold_delight and tex_py_ok and "lighting" in mg_dirs and ref_by_view:
+            from forge3d.texturing.ai_adapters import MarigoldIidLightingAdapter
+            from forge3d.texturing.ai_fusion import fuse_intrinsic_albedo
+            from forge3d.texturing.ai_worker_interface import DelightRequest
+
+            _check_cancel()
+            _emit("Delighting reference views with local Marigold-IID Lighting…", 0.68)
+            mg_lt_dir = out_root / "marigold_delit_refs"
+            mg_lt_dir.mkdir(parents=True, exist_ok=True)
+            lt_adapter = MarigoldIidLightingAdapter(
+                model_dir=mg_dirs["lighting"],
+                gpu_manager=gm,
+                python_exe=Path(texture_worker_python),  # type: ignore[arg-type]
+            )
+            try:
+                lt_adapter.load()
+                delit_refs: dict[str, Path] = {}
+                for vn, rp in ref_by_view.items():
+                    _check_cancel()
+                    alb_p = mg_lt_dir / f"{vn}_raw_albedo.png"
+                    shd_p = mg_lt_dir / f"{vn}_shading.png"
+                    res_p = mg_lt_dir / f"{vn}_residual.png"
+                    dresp = lt_adapter.delight(
+                        DelightRequest(
+                            input_image_path=str(rp),
+                            output_albedo_path=str(alb_p),
+                            output_shading_path=str(shd_p),
+                            output_residual_path=str(res_p),
+                            denoising_steps=4,
+                            seed=int(seed),
+                        ),
+                        ensemble_size=1,
+                        processing_resolution=768,
+                    )
+                    if dresp.ok and alb_p.exists():
+                        marigold_peak_vram_mb = max(marigold_peak_vram_mb, float(dresp.peak_vram_mb))
+                        orig_u8, fg_m, _ = extract_reference_foreground(rp, erode_px=0, exclude_interior_bg_holes=True)
+                        with Image.open(alb_p) as mim:
+                            mg_alb_u8 = np.asarray(mim.convert("RGB"), dtype=np.uint8)
+                        fused_u8 = fuse_intrinsic_albedo(orig_u8, mg_alb_u8, fg_m)
+                        fused_p = mg_lt_dir / f"{vn}_delit_fused.png"
+                        Image.fromarray(fused_u8).save(str(fused_p))
+                        delit_refs[vn] = fused_p
+                        marigold_delight_used = True
+                    else:
+                        delit_refs[vn] = rp
+                if delit_refs:
+                    ref_by_view = delit_refs
+            except Exception as exc:
+                logger.warning("Marigold-IID Lighting delighting skipped: %s", exc)
+            finally:
+                lt_adapter.unload()
+
+        if enable_marigold_appearance and tex_py_ok and "appearance" in mg_dirs and ref_by_view:
+            from forge3d.texturing.ai_adapters import MarigoldIidAppearanceAdapter
+            from forge3d.texturing.ai_fusion import calibrate_marigold_scalar_map
+            from forge3d.texturing.ai_worker_interface import MaterialEstimateRequest
+
+            _check_cancel()
+            _emit("Estimating PBR roughness/metallic with local Marigold-IID Appearance…", 0.74)
+            mg_ap_dir = out_root / "marigold_appearance"
+            mg_ap_dir.mkdir(parents=True, exist_ok=True)
+            ap_adapter = MarigoldIidAppearanceAdapter(
+                model_dir=mg_dirs["appearance"],
+                gpu_manager=gm,
+                python_exe=Path(texture_worker_python),  # type: ignore[arg-type]
+            )
+            try:
+                ap_adapter.load()
+                for vn, rp in ref_by_view.items():
+                    if vn not in cams:
+                        continue
+                    _check_cancel()
+                    alb_p = mg_ap_dir / f"{vn}_alb.png"
+                    rgh_p = mg_ap_dir / f"{vn}_rough_raw.png"
+                    met_p = mg_ap_dir / f"{vn}_metal_raw.png"
+                    mresp = ap_adapter.estimate_materials(
+                        MaterialEstimateRequest(
+                            input_image_path=str(rp),
+                            output_albedo_path=str(alb_p),
+                            output_roughness_path=str(rgh_p),
+                            output_metallic_path=str(met_p),
+                            denoising_steps=4,
+                            seed=int(seed),
+                        ),
+                        ensemble_size=1,
+                        processing_resolution=768,
+                    )
+                    if mresp.ok and rgh_p.exists() and met_p.exists():
+                        marigold_peak_vram_mb = max(marigold_peak_vram_mb, float(mresp.peak_vram_mb))
+                        _, fg_m, _ = extract_reference_foreground(rp, erode_px=0, exclude_interior_bg_holes=True)
+                        with Image.open(rgh_p) as rim:
+                            r_f = np.asarray(rim.convert("L"), dtype=np.float32) / 255.0
+                        with Image.open(met_p) as mim:
+                            m_f = np.asarray(mim.convert("L"), dtype=np.float32) / 255.0
+                        r_cal = calibrate_marigold_scalar_map(r_f, fg_m, kind="roughness")
+                        m_cal = calibrate_marigold_scalar_map(m_f, fg_m, kind="metallic")
+                        r_cp = mg_ap_dir / f"{vn}_rough_cal.png"
+                        m_cp = mg_ap_dir / f"{vn}_metal_cal.png"
+                        Image.fromarray(np.clip(np.round(r_cal * 255.0), 0, 255).astype(np.uint8)).save(str(r_cp))
+                        Image.fromarray(np.clip(np.round(m_cal * 255.0), 0, 255).astype(np.uint8)).save(str(m_cp))
+                        marigold_scalar_entries.append({
+                            "domain_id": "global",
+                            "view_name": vn,
+                            "roughness_path": str(r_cp),
+                            "metallic_path": str(m_cp),
+                        })
+                        marigold_appearance_used = True
+            except Exception as exc:
+                logger.warning("Marigold-IID Appearance estimation skipped: %s", exc)
+            finally:
+                ap_adapter.unload()
 
         _check_cancel()
         _emit("Fusing AI views with user references & synthesizing PBR maps…", 0.78)
@@ -644,6 +781,32 @@ def run_desktop_texturing_stage(
                 cavity_map=cav_map,
                 provenance=prov_full,
             )
+            if marigold_scalar_entries:
+                try:
+                    from forge3d.texturing.ai_fusion import project_scalar_pbr_maps
+
+                    mg_proj = project_scalar_pbr_maps(
+                        pos_ws,
+                        nrm_ws,
+                        c_isl_mask,
+                        marigold_scalar_entries,
+                        {"global": mv_cams},
+                        bbox_diag=bbox_diag,
+                    )
+                    obs_m = mg_proj.get("observed_mask")
+                    if obs_m is not None and np.any(obs_m):
+                        r_base = pbr["roughness_u8"].astype(np.float32) / 255.0
+                        m_base = pbr["metallic_u8"].astype(np.float32) / 255.0
+                        r_mg = np.asarray(mg_proj["roughness_f32"], dtype=np.float32)
+                        m_mg = np.asarray(mg_proj["metallic_f32"], dtype=np.float32)
+                        r_bl = np.where(obs_m, 0.45 * r_base + 0.55 * r_mg, r_base)
+                        m_bl = np.where(obs_m, 0.45 * m_base + 0.55 * m_mg, m_base)
+                        pbr["roughness_u8"] = np.clip(np.round(r_bl * 255.0), 0, 255).astype(np.uint8)
+                        pbr["metallic_u8"] = np.clip(np.round(m_bl * 255.0), 0, 255).astype(np.uint8)
+                        pbr["orm_rgb"][:, :, 1] = pbr["roughness_u8"]
+                        pbr["orm_rgb"][:, :, 2] = pbr["metallic_u8"]
+                except Exception as exc:
+                    logger.warning("Marigold scalar PBR projection blend skipped: %s", exc)
             pbr, qc_rep = evaluate_and_correct_textures(
                 pbr,
                 c_isl_mask,
@@ -931,6 +1094,12 @@ def run_desktop_texturing_stage(
         "texturing_cache_key": tex_cache_key,
         "note": extra_note,
         "effective_resolution": eff_res,
+        "native_ai_resolution": int(mvadapter_resolution) if texturing_mode == "ai_mvadapter_hybrid_pbr" else 0,
+        "output_texture_resolution": int(eff_res),
+        "is_upscaled_from_native": bool(texturing_mode == "ai_mvadapter_hybrid_pbr" and eff_res > int(mvadapter_resolution)),
+        "marigold_delight_used": bool(marigold_delight_used),
+        "marigold_appearance_used": bool(marigold_appearance_used),
+        "marigold_peak_vram_mb": round(float(marigold_peak_vram_mb), 1),
         "uv_method": uv_res.uv_method_used,
         "uv_proxy_glb": str(uv_glb),
         "textured_glb": str(out_glb),

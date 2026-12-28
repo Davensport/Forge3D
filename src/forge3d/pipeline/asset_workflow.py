@@ -116,6 +116,10 @@ class AssetWorkflowConfig(BaseModel):
     enable_optimize_and_uv: bool = True
     enable_bake_and_texture: bool = True
     enable_ai_texturing: bool = False
+    enable_marigold_delight: bool = False
+    enable_marigold_appearance: bool = False
+    export_source_highres: bool = True
+    generate_lods: bool = False
     enable_godot_verify: bool = True
     export_name: str = ""
 
@@ -161,6 +165,9 @@ class AssetWorkflowManifest(BaseModel):
     mechanical_validation: dict[str, Any] = Field(default_factory=dict)
     companion_metadata_path: str = ""
     godot_verification: dict[str, Any] = Field(default_factory=dict)
+    source_highres_export_glb: str = ""
+    lod_outputs: list[dict[str, Any]] = Field(default_factory=list)
+    d13_validation: dict[str, Any] = Field(default_factory=dict)
     runtime_parameters_log: dict[str, Any] = Field(default_factory=dict)
     candidate_scores: list[dict[str, Any]] = Field(default_factory=list)
     fallbacks_triggered: list[str] = Field(default_factory=list)
@@ -967,6 +974,8 @@ class AssetWorkflowRunner:
                             static_refs=safe_static_tex,
                             requested_resolution=int(config.texture_resolution),
                             enable_ai_texturing=bool(config.enable_ai_texturing),
+                            enable_marigold_delight=bool(config.enable_marigold_delight),
+                            enable_marigold_appearance=bool(config.enable_marigold_appearance),
                             seed=int(config.seed),
                             mvadapter_steps=int(config.mvadapter_steps),
                             mvadapter_resolution=int(config.mvadapter_resolution),
@@ -1140,6 +1149,44 @@ class AssetWorkflowRunner:
                 exp_glb = _safe_non_overwriting_path(project.root_dir / "exports", exp_stem, ".glb")
                 shutil.copy2(manifest.active_working_glb, exp_glb)
                 manifest.final_exported_glb = str(exp_glb)
+                # D13 Phase 5: Optional separate high-resolution source export & LOD0/LOD1/LOD2 generation
+                if config.export_source_highres and manifest.highres_source_glb and Path(manifest.highres_source_glb).exists():
+                    hi_exp = _safe_non_overwriting_path(project.root_dir / "exports", f"{exp_stem}_source_highres", ".glb")
+                    shutil.copy2(manifest.highres_source_glb, hi_exp)
+                    manifest.source_highres_export_glb = str(hi_exp)
+                if config.generate_lods:
+                    try:
+                        lod_res = _ensure_blender().execute_tool(
+                            "generate_mesh_lods",
+                            {
+                                "input_glb_path": str(exp_glb),
+                                "output_dir": str(project.root_dir / "exports" / "lods"),
+                                "asset_name": exp_stem,
+                                "lod_ratios": [1.0, 0.50, 0.25],
+                                "preserve_uv_seams": True,
+                            },
+                            timeout=180.0,
+                        )
+                        manifest.lod_outputs = list(lod_res.get("lods") or [])
+                        _record_op("generate_lods", "ok", f"Generated {len(manifest.lod_outputs)} LOD levels")
+                    except Exception as exc:
+                        logger.warning("LOD generation skipped: %s", exc)
+                        manifest.fallbacks_triggered.append(f"LOD generation failed: {exc}")
+                        _record_op("generate_lods", "warning", f"LOD generation skipped: {exc}")
+                # D13 Phase 9: Separate technical export status from visual & functional quality!
+                from forge3d.inspection.d13_validator import run_d13_asset_validation
+
+                d13_rep = run_d13_asset_validation(
+                    exp_glb,
+                    empty_parent_glb_path=manifest.empty_parent_glb_path or None,
+                    expected_min_texture_res=min(1024, int(config.texture_resolution)) if config.enable_bake_and_texture else 0,
+                )
+                manifest.d13_validation = d13_rep.model_dump(mode="json")
+                _record_op(
+                    "d13_validation",
+                    "ok" if d13_rep.overall_status == "passed" else "warning",
+                    f"export={d13_rep.technical_export_ok} visual={d13_rep.visual_quality_status} func={d13_rep.functional_quality_status} defects={len(d13_rep.defects)}",
+                )
                 manifest.triangle_accounting = compute_full_triangle_accounting(exp_glb)
                 project.metadata.active_model_rel_path = str(exp_glb.relative_to(project.root_dir))
                 if manifest.editable_blend and Path(manifest.editable_blend).exists():

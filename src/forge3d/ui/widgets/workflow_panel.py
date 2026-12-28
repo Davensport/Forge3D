@@ -355,6 +355,22 @@ class WorkflowPanel(QWidget):
         self.adv_mv_steps_spin.setValue(25)
         af.addRow("MV-Adapter Steps:", self.adv_mv_steps_spin)
 
+        self.adv_export_highres_chk = QCheckBox("Export high-res source GLB")
+        self.adv_export_highres_chk.setChecked(True)
+        af.addRow(self.adv_export_highres_chk)
+
+        self.adv_gen_lods_chk = QCheckBox("Generate LOD0 / LOD1 / LOD2")
+        self.adv_gen_lods_chk.setChecked(False)
+        af.addRow(self.adv_gen_lods_chk)
+
+        self.adv_marigold_delight_chk = QCheckBox("Marigold albedo delighting")
+        self.adv_marigold_delight_chk.setChecked(False)
+        af.addRow(self.adv_marigold_delight_chk)
+
+        self.adv_marigold_app_chk = QCheckBox("Marigold appearance PBR")
+        self.adv_marigold_app_chk.setChecked(False)
+        af.addRow(self.adv_marigold_app_chk)
+
         self.adv_grp.setVisible(False)
         self.adv_toggle_chk.toggled.connect(self.adv_grp.setVisible)
         v.addWidget(self.adv_grp)
@@ -773,6 +789,10 @@ class WorkflowPanel(QWidget):
             enable_extremities=self.chk_extremities.isChecked(),
             enable_bake_and_texture=self.chk_bake.isChecked(),
             enable_ai_texturing=self.chk_ai_tex.isChecked() and self.chk_ai_tex.isEnabled(),
+            enable_marigold_delight=self.adv_marigold_delight_chk.isChecked(),
+            enable_marigold_appearance=self.adv_marigold_app_chk.isChecked(),
+            export_source_highres=self.adv_export_highres_chk.isChecked(),
+            generate_lods=self.adv_gen_lods_chk.isChecked(),
             enable_godot_verify=self.chk_godot.isChecked(),
         )
         self.run_workflow_requested.emit(cfg)

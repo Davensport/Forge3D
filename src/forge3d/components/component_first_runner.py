@@ -500,6 +500,15 @@ def run_autonomous_component_first(
         "d12_attribution": plan.d12_attribution,
         "created_at": utc_now_iso(),
     }
+    from forge3d.inspection.d13_validator import run_d13_asset_validation
+
+    d13_val = run_d13_asset_validation(
+        out_glb,
+        empty_parent_glb_path=empty_glb if empty_glb.exists() else None,
+        expected_min_components=max(1, len(plan.universal_components)) if plan.universal_components else 1,
+        expected_min_texture_res=min(1024, int(texture_resolution)),
+    )
+    companion["d13_validation"] = d13_val.model_dump(mode="json")
     write_companion_metadata(companion_path, companion)
     val = validate_modular_assembly(out_glb, companion_meta=companion, target_triangle_budget=target_triangles)
     companion["spatial_validation"] = val
@@ -539,6 +548,7 @@ def run_autonomous_component_first(
         "blender_report": bl_res,
         "spatial_validation": val,
         "fidelity_validation": fidelity_rep.model_dump(mode="json"),
+        "d13_validation": d13_val.model_dump(mode="json"),
         "mechanical_validation": {
             "passed": mech_overall_ok,
             "reports": {k: v.model_dump(mode="json") for k, v in mech_results.items()},
