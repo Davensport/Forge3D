@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_first_ops, component_ops, deform_ops, extremity_ops, geometry_ops, inspection_render, modular_ops, potion_bottle, repair_ops, texture_ops, topology_ops
+from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_first_ops, component_ops, deform_ops, extremity_ops, geometry_ops, inspection_render, modular_ops, potion_bottle, repair_ops, texture_ops, topology_ops, universal_builders
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -572,6 +572,25 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         hide_tokens=p.get("hide_tokens"),
         move_offsets=p.get("move_offsets"),
         rotate_euler_deg=p.get("rotate_euler_deg"),
+    ),
+    "reconstruct_universal_component_assembly": lambda p: universal_builders.reconstruct_universal_component_assembly(
+        p["source_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        asset_name=str(p.get("asset_name", "Asset")),
+        universal_components=p.get("universal_components"),
+        linked_motion_drivers=p.get("linked_motion_drivers"),
+        texture_library_dir=str(p.get("texture_library_dir", "")),
+        detail_level=str(p.get("detail_level", "detailed")),
+        empty_parent_glb_path=str(p.get("empty_parent_glb_path", "")),
+        isolated_components_dir=str(p.get("isolated_components_dir", "")),
+    ),
+    "generate_mesh_lods": lambda p: topology_ops.generate_mesh_lods(
+        p["input_glb_path"],
+        p["output_dir"],
+        asset_name=str(p.get("asset_name", "Asset")),
+        lod_ratios=p.get("lod_ratios"),
+        preserve_uv_seams=bool(p.get("preserve_uv_seams", True)),
     ),
     "shutdown": _handle_shutdown,
 }

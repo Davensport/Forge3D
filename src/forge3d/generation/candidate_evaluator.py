@@ -34,10 +34,14 @@ class CandidateScore(BaseModel):
     vertex_count: int = 0
     triangle_count: int = 0
     non_manifold_edges: int = 0
+    geom_non_manifold_edges: int = 0
     degenerate_faces: int = 0
     disconnected_islands: int = 1
+    geom_disconnected_islands: int = 1
     floating_island_ratio: float = 0.0
     laplacian_detail_p90: float = 0.0
+    laplacian_detail_edge_normalized: float = 0.0
+    mean_edge_length_rel: float = 0.0
     aspect_ratio_error: float = 0.0
     silhouette_iou_by_view: dict[str, float] = Field(default_factory=dict)
     silhouette_iou_mean: float = 0.0
@@ -125,15 +129,35 @@ def _compute_mesh_health_and_detail(glb_path: Path) -> dict[str, Any]:
     largest_cnt = max(counts.values()) if counts else nf
     floating_ratio = float(nf - largest_cnt) / float(max(1, nf))
 
-    # Surface Laplacian detail variance (p90 displacement relative to bbox diagonal)
+    # Surface Laplacian detail variance (p90 displacement relative to bbox diagonal AND mean edge length)
     bmin = v.min(axis=0)
     bmax = v.max(axis=0)
     diag = max(float(np.linalg.norm(bmax - bmin)), 1e-5)
+    # UV-seam-aware geometric vertex welding (coincident positions quantized to diag * 1e-5)
+    q_step = max(diag * 1e-5, 1e-6)
+    vq = np.round((v - bmin) / q_step).astype(np.int64)
+    _, inv_map = np.unique(vq, axis=0, return_inverse=True)
+    fq = inv_map[f]
+    ga = np.concatenate((fq[:, 0], fq[:, 1], fq[:, 2]))
+    gb = np.concatenate((fq[:, 1], fq[:, 2], fq[:, 0]))
+    gpacked = (np.minimum(ga, gb) << 32) | np.maximum(ga, gb)
+    gpacked.sort()
+    gis_new = np.empty(len(gpacked), dtype=bool)
+    gis_new[0] = True
+    gis_new[1:] = gpacked[1:] != gpacked[:-1]
+    gstarts = np.flatnonzero(gis_new)
+    gends = np.append(gstarts[1:], len(gpacked))
+    geom_nm_edges = int(np.sum((gends - gstarts) != 2))
+
+    # Mean edge length normalized to bbox diagonal (resolution-independent scale reference)
+    ea = np.concatenate((f[:, 0], f[:, 1], f[:, 2]))
+    eb = np.concatenate((f[:, 1], f[:, 2], f[:, 0]))
+    edge_lens = np.linalg.norm(v[ea] - v[eb], axis=1)
+    mean_edge_rel = float(np.mean(edge_lens) / diag) if len(edge_lens) else 1e-3
+
     # Accumulate neighbor sum via edges (O(F))
     nb_sum = np.zeros_like(v, dtype=np.float64)
     nb_cnt = np.zeros(nv, dtype=np.float64)
-    ea = np.concatenate((f[:, 0], f[:, 1], f[:, 2]))
-    eb = np.concatenate((f[:, 1], f[:, 2], f[:, 0]))
     for ax in range(3):
         nb_sum[:, ax] += np.bincount(ea, weights=v[eb, ax], minlength=nv)
         nb_sum[:, ax] += np.bincount(eb, weights=v[ea, ax], minlength=nv)
@@ -145,6 +169,38 @@ def _compute_mesh_health_and_detail(glb_path: Path) -> dict[str, Any]:
     avg[valid] = (nb_sum[valid] / nb_cnt[valid, None]).astype(np.float32)
     disp[valid] = np.linalg.norm(v[valid] - avg[valid], axis=1) / diag
     lap_p90 = float(np.percentile(disp[valid], 90)) if np.any(valid) else 0.0
+    lap_edge_norm = float(lap_p90 / max(mean_edge_rel, 1e-6))
+
+    # Connected islands on UV-welded geometric vertices
+    n_gv = int(inv_map.max()) + 1
+    gparent = list(range(n_gv))
+    for i0, i1, i2 in fq.tolist():
+        ra = i0
+        while gparent[ra] != ra:
+            gparent[ra] = gparent[gparent[ra]]
+            ra = gparent[ra]
+        rb = i1
+        while gparent[rb] != rb:
+            gparent[rb] = gparent[gparent[rb]]
+            rb = gparent[rb]
+        if ra != rb:
+            gparent[rb] = ra
+        rc = i2
+        while gparent[rc] != rc:
+            gparent[rc] = gparent[gparent[rc]]
+            rc = gparent[rc]
+        if ra != rc:
+            gparent[rc] = ra
+    gcounts: dict[int, int] = {}
+    for i0 in fq[:, 0].tolist():
+        r = i0
+        while gparent[r] != r:
+            gparent[r] = gparent[gparent[r]]
+            r = gparent[r]
+        gcounts[r] = gcounts.get(r, 0) + 1
+    geom_islands = max(1, len(gcounts))
+    geom_largest = max(gcounts.values()) if gcounts else nf
+    geom_floating_ratio = float(nf - geom_largest) / float(max(1, nf))
 
     # glTF Y-up extents
     ext = (bmax - bmin).tolist()
@@ -153,10 +209,14 @@ def _compute_mesh_health_and_detail(glb_path: Path) -> dict[str, Any]:
         "vertex_count": nv,
         "triangle_count": nf,
         "non_manifold_edges": nm_edges,
+        "geom_non_manifold_edges": geom_nm_edges,
         "degenerate_faces": degen,
         "disconnected_islands": n_islands,
-        "floating_island_ratio": round(floating_ratio, 5),
+        "geom_disconnected_islands": geom_islands,
+        "floating_island_ratio": round(geom_floating_ratio, 5),
         "laplacian_detail_p90": round(lap_p90, 6),
+        "laplacian_detail_edge_normalized": round(lap_edge_norm, 4),
+        "mean_edge_length_rel": round(mean_edge_rel, 6),
         "extents_gltf": ext,
     }
 
@@ -274,14 +334,17 @@ def evaluate_and_rank_candidates(
                 logger.warning("Candidate %d silhouette render failed: %s", idx, exc)
 
         nf = max(1, int(hd["triangle_count"]))
-        nm_rate = float(hd["non_manifold_edges"]) / float(nf)
+        nm_eff = int(hd.get("geom_non_manifold_edges", hd["non_manifold_edges"]))
+        isl_eff = int(hd.get("geom_disconnected_islands", hd["disconnected_islands"]))
+        nm_rate = float(nm_eff) / float(nf)
         dg_rate = float(hd["degenerate_faces"]) / float(nf)
         fl_rate = float(hd["floating_island_ratio"])
-        topo_pen = min(1.0, nm_rate * 25.0 + dg_rate * 40.0 + fl_rate * 2.5 + max(0, int(hd["disconnected_islands"]) - 3) * 0.04)
+        topo_pen = min(1.0, nm_rate * 25.0 + dg_rate * 40.0 + fl_rate * 2.5 + max(0, isl_eff - 3) * 0.04)
         topo_score = round(max(0.0, 1.0 - topo_pen), 4)
 
-        # Normalize detail relative to expected marching-cubes p90 (~0.002–0.015)
-        detail_norm = round(min(1.0, float(hd["laplacian_detail_p90"]) / 0.008), 4)
+        # Edge-length-normalized detail metric (comparable across 256/380/512/640 octrees!)
+        lap_edge_norm = float(hd.get("laplacian_detail_edge_normalized", 0.0))
+        detail_norm = round(min(1.0, lap_edge_norm / 0.65), 4) if lap_edge_norm > 0 else round(min(1.0, float(hd["laplacian_detail_p90"]) / 0.008), 4)
 
         # Weighted composite favoring silhouette fidelity + clean topology + crisp surface detail
         if ious:
@@ -292,8 +355,8 @@ def evaluate_and_rank_candidates(
         warns: list[str] = []
         if fl_rate > 0.01:
             warns.append(f"Floating geometry ratio {fl_rate*100:.2f}%")
-        if int(hd["non_manifold_edges"]) > 0:
-            warns.append(f"{hd['non_manifold_edges']} non-manifold/boundary edges")
+        if nm_eff > 0:
+            warns.append(f"{nm_eff} geometric non-manifold/boundary edges")
         if int(hd["degenerate_faces"]) > 0:
             warns.append(f"{hd['degenerate_faces']} degenerate triangles")
         if ious and mean_iou < 0.72:
@@ -307,10 +370,14 @@ def evaluate_and_rank_candidates(
                 vertex_count=int(hd["vertex_count"]),
                 triangle_count=int(hd["triangle_count"]),
                 non_manifold_edges=int(hd["non_manifold_edges"]),
+                geom_non_manifold_edges=nm_eff,
                 degenerate_faces=int(hd["degenerate_faces"]),
                 disconnected_islands=int(hd["disconnected_islands"]),
+                geom_disconnected_islands=isl_eff,
                 floating_island_ratio=fl_rate,
                 laplacian_detail_p90=float(hd["laplacian_detail_p90"]),
+                laplacian_detail_edge_normalized=lap_edge_norm,
+                mean_edge_length_rel=float(hd.get("mean_edge_length_rel", 0.0)),
                 silhouette_iou_by_view=ious,
                 silhouette_iou_mean=mean_iou,
                 topology_score=topo_score,

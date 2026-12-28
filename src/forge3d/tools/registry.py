@@ -663,6 +663,27 @@ class RenderComponentStatePreviewParams(BaseModel):
     rotate_euler_deg: dict[str, list[float]] | None = None
 
 
+class ReconstructUniversalComponentAssemblyParams(BaseModel):
+    source_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    output_blend_path: str = ""
+    asset_name: str = "Asset"
+    universal_components: list[dict[str, Any]] = Field(min_length=1)
+    linked_motion_drivers: list[dict[str, Any]] | None = None
+    texture_library_dir: str = ""
+    detail_level: str = "detailed"
+    empty_parent_glb_path: str = ""
+    isolated_components_dir: str = ""
+
+
+class GenerateMeshLodsParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    output_dir: str = Field(min_length=1)
+    asset_name: str = "Asset"
+    lod_ratios: list[float] | None = None
+    preserve_uv_seams: bool = True
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default Forge3D tool registry with Phase 1 active tools and future schemas."""
     reg = ToolRegistry()
@@ -1159,6 +1180,20 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Export an exploded, hidden, moved, or rotated state preview GLB directly from an assembly.",
             phase_target="ComponentFirst",
             params_model=RenderComponentStatePreviewParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_universal_component_assembly",
+            category=ToolCategory.GEOMETRY,
+            description="Build a generalized hierarchical modular asset strictly from capability-family specs and linked joint drivers.",
+            phase_target="D13",
+            params_model=ReconstructUniversalComponentAssemblyParams,
+        ),
+        ToolDefinition(
+            name="generate_mesh_lods",
+            category=ToolCategory.GEOMETRY,
+            description="Generate UV/seam/material-preserving LOD0, LOD1, LOD2 GLB files directly from a completed asset.",
+            phase_target="D13",
+            params_model=GenerateMeshLodsParams,
         ),
     ]
     for t in active_tools:

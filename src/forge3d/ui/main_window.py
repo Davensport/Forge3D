@@ -3411,17 +3411,46 @@ class MainWindow(QMainWindow):
             xforms: dict[str, np.ndarray] = {}
             avail = vp.submesh_names
             t = max(0.0, min(1.0, float(articulation_value)))
+            key_to_cid: dict[str, str] = {}
+            for cid, node in self._assembly_graph.nodes.items():
+                key_to_cid[node.name.lower().replace(" ", "_")] = cid
+                if node.role_tag:
+                    key_to_cid[node.role_tag.lower().replace(" ", "_")] = cid
+                if node.glb_node_names:
+                    tok = node.glb_node_names[0].split("_", 1)[-1].lower()
+                    key_to_cid[tok] = cid
+
+            def _find_driven_cid(key: str) -> str | None:
+                kl = key.lower().strip()
+                if kl in key_to_cid:
+                    return key_to_cid[kl]
+                for cid, node in self._assembly_graph.nodes.items():
+                    if node.glb_node_names and any(kl in gn.lower() for gn in node.glb_node_names):
+                        return cid
+                    if kl in node.name.lower().replace(" ", "_"):
+                        return cid
+                return None
+
+            # Pass 1: primary joint motion (skip pure 'suspended' or child drivers that inherit from parent)
+            driver_values: dict[str, float] = {}
             for cid, node in self._assembly_graph.nodes.items():
                 art = node.articulation
                 if art is None or art.articulation_type == "none":
                     continue
+                if getattr(art, "joint_kind", "") == "pivoting_handle":
+                    pnode = self._assembly_graph.nodes.get(node.parent_component_id or "")
+                    if pnode and pnode.articulation and getattr(pnode.articulation, "joint_kind", "") == "rotating_shaft":
+                        continue
                 owned = resolve_component_glb_nodes(self._assembly_graph, cid, avail, include_descendants=True)
                 if not owned:
                     continue
-                val = art.min_limit + t * (art.max_limit - art.min_limit) if art.max_limit != art.min_limit else t * (360.0 if art.continuous_rotation else 45.0)
+                val = (
+                    art.min_limit + t * (art.max_limit - art.min_limit)
+                    if art.max_limit != art.min_limit
+                    else t * (360.0 if art.continuous_rotation else 45.0)
+                )
                 p_bl = art.pivot_blender or [0.0, 0.0, 0.0]
                 a_bl = art.axis_blender or [1.0, 0.0, 0.0]
-                # Blender Z-up -> glTF Y-up
                 piv = np.array([float(p_bl[0]), float(p_bl[2]), -float(p_bl[1])], dtype=np.float32)
                 ax = np.array([float(a_bl[0]), float(a_bl[2]), -float(a_bl[1])], dtype=np.float32)
                 norm = float(np.linalg.norm(ax))
@@ -3430,8 +3459,7 @@ class MainWindow(QMainWindow):
                 ax /= norm
                 mat = np.eye(4, dtype=np.float32)
                 if art.articulation_type == "linear_slide":
-                    tr = ax * float(val)
-                    mat[:3, 3] = tr
+                    mat[:3, 3] = ax * float(val)
                 else:
                     ang = math.radians(float(val))
                     c, s = math.cos(ang), math.sin(ang)
@@ -3441,6 +3469,69 @@ class MainWindow(QMainWindow):
                     mat[:3, 3] = piv - R @ piv
                 for nm in owned:
                     xforms[nm] = mat
+                driver_values[cid] = float(val)
+
+            # Pass 2: coupled LinkedMotionDrivers (e.g., suspended container translate_z + rope scale_length_z)
+            for cid, node in self._assembly_graph.nodes.items():
+                art = node.articulation
+                drivers = getattr(art, "linked_drivers", None) if art else None
+                if not drivers:
+                    continue
+                drv_val = driver_values.get(cid)
+                if drv_val is None:
+                    drv_val = (
+                        art.min_limit + t * (art.max_limit - art.min_limit)
+                        if art.max_limit != art.min_limit
+                        else t * (360.0 if art.continuous_rotation else 45.0)
+                    )
+                for drv in drivers:
+                    dcid = _find_driven_cid(drv.driven_component_key)
+                    if not dcid:
+                        continue
+                    downed = resolve_component_glb_nodes(self._assembly_graph, dcid, avail, include_descendants=False)
+                    if not downed:
+                        continue
+                    delta = float(drv.ratio) * float(drv_val)
+                    dnode = self._assembly_graph.nodes[dcid]
+                    # Keep rope shortening synchronized with suspended container travel limits
+                    lim_node = None
+                    if drv.driven_motion == "translate_z":
+                        lim_node = dnode
+                    elif drv.driven_motion == "scale_length_z":
+                        for other_drv in drivers:
+                            if other_drv.driven_motion == "translate_z":
+                                ocid = _find_driven_cid(other_drv.driven_component_key)
+                                if ocid:
+                                    lim_node = self._assembly_graph.nodes[ocid]
+                                    break
+                    if lim_node is not None and lim_node.articulation and (lim_node.articulation.max_limit > lim_node.articulation.min_limit):
+                        delta = max(lim_node.articulation.min_limit, min(lim_node.articulation.max_limit, delta))
+                    if drv.driven_motion == "translate_z":
+                        m = np.eye(4, dtype=np.float32)
+                        m[1, 3] = delta  # Blender +Z == glTF +Y
+                        for nm in downed:
+                            xforms[nm] = m
+                    elif drv.driven_motion == "scale_length_z":
+                        top_bl = drv.anchor_top_blender or (dnode.articulation.pivot_blender if dnode.articulation else [0.0, 0.0, 0.0])
+                        top_y = float(top_bl[2])
+                        bmin = dnode.bounds_min_blender
+                        bmax = dnode.bounds_max_blender
+                        rest_len = max(0.05, float(bmax[2] - bmin[2])) if (len(bmin) == 3 and len(bmax) == 3) else 0.35
+                        new_len = max(0.04, rest_len - delta)
+                        sy = new_len / rest_len
+                        m = np.eye(4, dtype=np.float32)
+                        m[1, 1] = sy
+                        m[1, 3] = top_y * (1.0 - sy)
+                        for nm in downed:
+                            xforms[nm] = m
+                    elif drv.driven_motion == "translate_axis":
+                        ax_b = drv.axis_blender or [0.0, 0.0, 1.0]
+                        ax_g = np.array([float(ax_b[0]), float(ax_b[2]), -float(ax_b[1])], dtype=np.float32)
+                        m = np.eye(4, dtype=np.float32)
+                        m[:3, 3] = ax_g * delta
+                        for nm in downed:
+                            xforms[nm] = m
+
             if xforms:
                 vp.set_submesh_transforms(xforms)
                 return

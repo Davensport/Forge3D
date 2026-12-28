@@ -43,26 +43,55 @@ _SYSTEM_PROMPT = (
 )
 
 _USER_PROMPT_TEMPLATE = """Analyze the object shown in these canonical orthographic reference views.
-Return strictly JSON with this shape:
+Coordinate convention for region_norm [x0, x1, y0, y1, z0, z1] (values in 0.0..1.0):
+  - x: 0.0 = left edge of Front view, 1.0 = right edge of Front view
+  - y: 0.0 = front face of object, 1.0 = back face of object
+  - z: 0.0 = bottom of object, 1.0 = top of object
+Estimate distinct, accurate [x0, x1, y0, y1, z0, z1] bounds for EACH component separately (never reuse placeholder numbers across components).
+
+Capability family guide:
+  - hollow_container: circular or hollow masonry base, basin, barrel, tub, pot, bowl
+  - timber_framework: vertical support posts, beams, trestle, rigid frame
+  - pitched_roof_or_canopy: sloped gable/pitched roof or canopy covering the top
+  - planar_structure: flat horizontal deck, tabletop, shelf, or board (NOT a roof or curved base)
+  - rotating_shaft_assembly: horizontal winding axle, crossbar, drum, roller, or spindle
+  - pivoting_crank_or_handle: outboard rotating crank handle or lever
+  - suspended_container: hanging bucket, pail, lantern, basket, or bell
+  - flexible_connector: vertical rope, cord, chain, cable, or tether
+  - fasteners: repeated iron brackets, bolts, rivets, straps
+  - extract_and_repair: any other distinct static part
+
+Return strictly ONE JSON object matching this exact schema:
 {
-  "object_class": "short generic class name (e.g. wheeled cart, workbench, sword, treasure chest, lantern)",
-  "description": "1 sentence factual description of structure and materials",
+  "object_class": "short generic class name",
+  "description": "1 sentence factual description of structure, materials, and moving parts",
+  "confidence": 0.9,
+  "symmetry": {"bilateral_x": true, "bilateral_y": false, "radial_z": false},
+  "functional_openings": [
+    {"name": "opening name", "region_norm": [x0, x1, y0, y1, z0, z1], "orientation": "+Z", "is_hollow_interior": true, "confidence": 0.9}
+  ],
   "components": [
     {
       "name": "human name",
-      "role": "short role tag (wheel, axle, handle, cargo_body, frame, drawer, bottle, mortar, book, scroll, candleholder, lid, lock, blade, crossguard, grip, pommel, gemstone, bracket, spoke, rivet, plank, other)",
+      "role": "short role tag",
       "parent": "parent component name or empty string",
+      "capability_family": "hollow_container|cylindrical_assembly|timber_framework|planar_structure|pitched_roof_or_canopy|rotating_shaft_assembly|pivoting_crank_or_handle|suspended_container|flexible_connector|radial_assembly|hinged_assembly|sliding_assembly|fasteners|surface_mounted_object|extract_and_repair",
+      "region_norm": [x0, x1, y0, y1, z0, z1],
       "count": 1,
-      "material": "wood|forged_iron|brushed_steel|brass_gold|leather|stone|parchment|glass_transparent|liquid_colored|gemstone_faceted|other",
-      "articulation": "none|rotational_axle|hinge|linear_slide|removable|equipment_grip",
+      "material": "wood|stone|forged_iron|brushed_steel|brass_gold|rope|leather|fabric|glass|painted|parchment|organic",
+      "hollow_interior": false,
+      "articulation": {"type": "none|rotational_axle|hinge|linear_slide|removable|suspended", "axis": "X|Y|Z", "linked_to": "", "continuous": false},
       "repeated": false,
       "symmetric": false,
-      "subcomponents": ["optional child part names, e.g. rim, tire, hub, spokes, rivets"]
+      "observed": "observed|inferred",
+      "confidence": 0.85,
+      "subcomponents": ["optional child part names"]
     }
   ],
+  "conflicting_references": [],
   "estimated_spoke_count": 0
 }
-Keep JSON concise and factual. Set estimated_spoke_count to the exact integer count of spokes if a spoked wheel is visible, else 0."""
+Decompose into genuine functional/structural assemblies (do not split simple single-piece solid objects like an anvil or boulder into unnecessary parts). Include rotating shafts, cranks, suspended items, ropes/chains, roofs, hollow bases, frameworks, and repeated brackets when clearly visible. Keep JSON concise and factual. Set estimated_spoke_count to the exact integer spoke count if a spoked wheel is visible, else 0."""
 
 
 def _strip_think_and_parse_json(raw_text: str) -> dict[str, Any] | None:
@@ -152,7 +181,7 @@ def run_vlm_object_understanding(
                 _SYSTEM_PROMPT,
                 _USER_PROMPT_TEMPLATE,
                 temperature=0.05 if attempt == 0 else 0.0,
-                max_tokens=1536,
+                max_tokens=2048,
                 max_image_dim=768,
             )
             parsed = _strip_think_and_parse_json(raw_reply)
@@ -330,4 +359,39 @@ def analyze_object_for_component_first(
         rendered_triangle_budget=rendered_bud,
         elapsed_seconds=round(time.perf_counter() - t0, 2),
     )
+
+    # D13 Phase 3: When no specialized D12 archetype matched and live VLM returned a multi-part
+    # structural/functional breakdown, cross-validate against the 3D scaffold mesh and promote
+    # to the generalized `universal_semantic_assembly` pipeline (ZERO asset-specific generators!).
+    if vlm_parsed and detection.detected_archetype == "compact_static_prop":
+        from forge3d.components.universal_planner import build_validated_universal_plan
+
+        u_res = build_validated_universal_plan(
+            scaffold_glb_path,
+            vlm_parsed,
+            detection,
+            construction_detail=construction_detail,
+            target_triangles=target_triangles,
+            base_texture_resolution=texture_resolution,
+        )
+        if u_res.get("promoted"):
+            plan.archetype = "universal_semantic_assembly"
+            detection.detected_archetype = "universal_semantic_assembly"
+            detection.recommended_mode = "autonomous_component_first"
+            detection.recommendation_reason = u_res["reason"]
+            plan.universal_components = u_res["universal_components"]
+            plan.functional_openings = u_res["functional_openings"]
+            plan.symmetry_info = u_res["symmetry_info"]
+            plan.conflicting_references = u_res["conflicting_references"]
+            plan.linked_motion_drivers = u_res["linked_motion_drivers"]
+            plan.root_components = u_res["root_components"]
+            plan.warnings.extend(u_res["warnings"])
+            plan.d12_attribution["detected_automatically"] = [
+                c.key for c in plan.universal_components if c.observed_status == "observed"
+            ]
+            plan.d12_attribution["inferred_automatically"] = [
+                c.key for c in plan.universal_components if c.observed_status == "inferred"
+            ]
+            plan.elapsed_seconds = round(time.perf_counter() - t0, 2)
+
     return detection, plan

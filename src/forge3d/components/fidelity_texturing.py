@@ -453,6 +453,30 @@ def generate_harmonized_component_textures(
     pa_col = np.clip(np.array([0.87, 0.79, 0.61], dtype=np.float32)[None, None, :] * (0.86 + 0.22 * pa_h[:, :, None]), 0.0, 1.0)
     manifest["parchment"] = _save_pbr_set(d, "parchment", pa_col, pa_h, np.clip(0.82 + 0.12 * (1.0 - pa_h), 0.76, 0.96), np.zeros((res, res), dtype=np.float32), np.clip(0.90 + 0.10 * pa_h, 0.78, 1.0), normal_strength=1.5)
 
+    # 8. Twisted hemp rope (high-frequency diagonal fibers, matte dielectric R=0.88–0.96)
+    yy_r, xx_r = np.mgrid[0:res, 0:res].astype(np.float32) / float(res)
+    rp_twist = 0.5 + 0.5 * np.sin((xx_r * 26.0 + yy_r * 14.0) * 2.0 * math.pi)
+    rp_fib = _tileable_fbm(res, 32, 8, octaves=3, seed=1001)
+    rp_h = np.clip(0.55 * rp_twist + 0.45 * rp_fib, 0.0, 1.0)
+    rp_base = np.array([0.56, 0.44, 0.28], dtype=np.float32)
+    rp_col = np.clip(rp_base[None, None, :] * (0.68 + 0.56 * rp_h[:, :, None]), 0.0, 1.0)
+    manifest["rope"] = _save_pbr_set(d, "rope", rp_col, rp_h, np.clip(0.86 + 0.10 * (1.0 - rp_h), 0.80, 0.97), np.zeros((res, res), dtype=np.float32), np.clip(0.72 + 0.28 * rp_h, 0.46, 1.0), normal_strength=4.6)
+
+    # 9. Woven matte fabric, painted wood/enamel & mossy organic surfaces
+    fb_warp = 0.5 + 0.5 * np.sin(xx_r * 64.0 * 2.0 * math.pi)
+    fb_weft = 0.5 + 0.5 * np.sin(yy_r * 64.0 * 2.0 * math.pi)
+    fb_h = np.clip(0.45 * (fb_warp * 0.5 + fb_weft * 0.5) + 0.55 * _tileable_fbm(res, 12, 12, octaves=3, seed=1101), 0.0, 1.0)
+    fb_col = np.clip(np.array([0.56, 0.51, 0.44], dtype=np.float32)[None, None, :] * (0.78 + 0.36 * fb_h[:, :, None]), 0.0, 1.0)
+    manifest["fabric"] = _save_pbr_set(d, "fabric", fb_col, fb_h, np.clip(0.84 + 0.12 * (1.0 - fb_h), 0.78, 0.96), np.zeros((res, res), dtype=np.float32), np.clip(0.80 + 0.20 * fb_h, 0.58, 1.0), normal_strength=2.4)
+
+    pt_h = _tileable_fbm(res, 10, 10, octaves=4, seed=1201)
+    pt_col = np.clip(np.array([0.32, 0.42, 0.48], dtype=np.float32)[None, None, :] * (0.86 + 0.24 * pt_h[:, :, None]), 0.0, 1.0)
+    manifest["painted"] = _save_pbr_set(d, "painted", pt_col, pt_h, np.clip(0.40 + 0.18 * (1.0 - pt_h), 0.30, 0.65), np.zeros((res, res), dtype=np.float32), np.clip(0.88 + 0.12 * pt_h, 0.70, 1.0), normal_strength=1.4)
+
+    og_h = _tileable_fbm(res, 18, 18, octaves=4, seed=1301)
+    og_col = np.clip(np.array([0.28, 0.37, 0.20], dtype=np.float32)[None, None, :] * (0.72 + 0.48 * og_h[:, :, None]), 0.0, 1.0)
+    manifest["organic"] = _save_pbr_set(d, "organic", og_col, og_h, np.clip(0.72 + 0.18 * (1.0 - og_h), 0.60, 0.92), np.zeros((res, res), dtype=np.float32), np.clip(0.74 + 0.26 * og_h, 0.50, 1.0), normal_strength=3.2)
+
     meta = {"resolution": res, "swatches": sw, "sets": manifest}
     (d / "texture_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     (d / "harmonization_report.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")

@@ -223,7 +223,25 @@ def _build_recursive_assembly_graph(
         graph.nodes[cid] = node
 
     # Populate exact GLB node ownership, vertex/triangle counts, and bounds on every ComponentNode
-    if glb_node_names_all:
+    bl_node_map = (mech_map.get("__node_map__") or {}) if isinstance(mech_map, dict) else {}
+    if bl_node_map:
+        for spec, cid in ((s, key_to_cid[s.key]) for s in flat):
+            info = bl_node_map.get(spec.key)
+            if not isinstance(info, dict):
+                continue
+            node = graph.nodes[cid]
+            node.glb_node_names = [str(x) for x in (info.get("glb_node_names") or []) if x]
+            node.mesh_datablock_name = str(info.get("mesh_datablock_name") or "")
+            node.vertex_count = int(info.get("vertex_count") or 0)
+            node.triangle_count = int(info.get("triangle_count") or 0)
+            if info.get("bounds_min_blender"):
+                node.bounds_min_blender = [float(x) for x in info["bounds_min_blender"]]
+            if info.get("bounds_max_blender"):
+                node.bounds_max_blender = [float(x) for x in info["bounds_max_blender"]]
+            iso_p_str = str(info.get("isolated_glb_path") or "")
+            if iso_p_str:
+                node.isolated_mesh_rel_path = _rel(Path(iso_p_str))
+    elif glb_node_names_all:
         from forge3d.components.assembly_graph import resolve_component_glb_nodes
 
         for cid, node in graph.nodes.items():
@@ -390,21 +408,40 @@ def run_autonomous_component_first(
 
     _emit(f"Building {detection.detected_archetype.replace('_', ' ')} ({construction_detail}) hierarchy in Blender 5.2…", 0.62)
 
-    bl_res = bridge.execute_tool(
-        "reconstruct_component_first_assembly",
-        {
-            "archetype": detection.detected_archetype,
-            "source_glb_path": str(src_glb),
-            "output_glb_path": str(out_glb),
-            "output_blend_path": str(out_blend),
-            "asset_name": asset_name,
-            "candidates": [c.model_dump(mode="json") for c in detection.candidates],
-            "texture_library_dir": str(tex_dir),
-            "detail_level": construction_detail,
-            "empty_parent_glb_path": str(empty_glb),
-        },
-        timeout=360.0,
-    )
+    isolated_dir = out_dir / "isolated_components"
+    if detection.detected_archetype == "universal_semantic_assembly" and plan.universal_components:
+        bl_res = bridge.execute_tool(
+            "reconstruct_universal_component_assembly",
+            {
+                "source_glb_path": str(src_glb),
+                "output_glb_path": str(out_glb),
+                "output_blend_path": str(out_blend),
+                "asset_name": asset_name,
+                "universal_components": [c.model_dump(mode="json") for c in plan.universal_components],
+                "linked_motion_drivers": [d.model_dump(mode="json") for d in plan.linked_motion_drivers],
+                "texture_library_dir": str(tex_dir),
+                "detail_level": construction_detail,
+                "empty_parent_glb_path": str(empty_glb),
+                "isolated_components_dir": str(isolated_dir),
+            },
+            timeout=360.0,
+        )
+    else:
+        bl_res = bridge.execute_tool(
+            "reconstruct_component_first_assembly",
+            {
+                "archetype": detection.detected_archetype,
+                "source_glb_path": str(src_glb),
+                "output_glb_path": str(out_glb),
+                "output_blend_path": str(out_blend),
+                "asset_name": asset_name,
+                "candidates": [c.model_dump(mode="json") for c in detection.candidates],
+                "texture_library_dir": str(tex_dir),
+                "detail_level": construction_detail,
+                "empty_parent_glb_path": str(empty_glb),
+            },
+            timeout=360.0,
+        )
 
     # 5. Mechanical & Empty-Parent Validation
     _emit("Validating mechanical precision, clearances & clean parent surfaces…", 0.84)
@@ -471,6 +508,9 @@ def run_autonomous_component_first(
     # 6. Persist full recursive AssemblyGraph into project so Components tab expands immediately!
     assembly_id = ""
     if project is not None:
+        mech_for_graph = dict(mech_results)
+        if isinstance(bl_res.get("node_map"), dict) and bl_res["node_map"]:
+            mech_for_graph["__node_map__"] = bl_res["node_map"]
         graph = _build_recursive_assembly_graph(
             project,
             asset_name=asset_name,
@@ -480,7 +520,7 @@ def run_autonomous_component_first(
             detection=detection,
             plan=plan,
             seg_map=seg_map,
-            mech_map=mech_results,
+            mech_map=mech_for_graph,
         )
         ComponentWorkspaceManager(project).save_assembly(graph)
         assembly_id = graph.assembly_id

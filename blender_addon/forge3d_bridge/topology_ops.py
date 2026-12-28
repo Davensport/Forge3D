@@ -288,3 +288,113 @@ def optimize_regional_topology(
         "post_topology": after_stats,
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
     }
+
+
+def generate_mesh_lods(
+    input_glb_path: str,
+    output_dir: str,
+    *,
+    asset_name: str = "Asset",
+    lod_ratios: list[float] | None = None,
+    preserve_uv_seams: bool = True,
+) -> dict[str, Any]:
+    """Generate LOD0, LOD1, LOD2 GLBs preserving materials, UVs, sharp boundaries & hierarchy.
+
+    LOD0 is always a lossless export of the input mesh. LOD1/LOD2 apply Collapse decimation
+    with UV/material/boundary delimiting so silhouettes and texture seams stay intact.
+    """
+    t0 = time.perf_counter()
+    geometry_ops.reset_scene()
+    src = Path(input_glb_path).resolve()
+    out_d = Path(output_dir).resolve()
+    out_d.mkdir(parents=True, exist_ok=True)
+    if not src.exists():
+        raise FileNotFoundError(f"Input mesh not found: {src}")
+
+    ratios = [float(r) for r in (lod_ratios if lod_ratios else [1.0, 0.50, 0.25])]
+    if not ratios:
+        ratios = [1.0, 0.50, 0.25]
+
+    geometry_ops.import_model(str(src), merge_vertices=False, import_shading="NORMALS")
+    base_objs = geometry_ops.get_mesh_objects()
+    if not base_objs:
+        raise ValueError("No mesh objects loaded for LOD generation.")
+
+    base_tris = sum(sum(max(1, len(p.vertices) - 2) for p in o.data.polygons) for o in base_objs)
+    lods_out: list[dict[str, Any]] = []
+
+    for idx, ratio in enumerate(ratios):
+        eff_ratio = max(0.05, min(1.0, float(ratio)))
+        lod_path = out_d / f"{asset_name}_LOD{idx}.glb"
+        if eff_ratio >= 0.999:
+            bpy.ops.export_scene.gltf(
+                filepath=str(lod_path),
+                export_format="GLB",
+                use_selection=False,
+                export_yup=True,
+                export_texcoords=True,
+                export_normals=True,
+                export_tangents=True,
+                export_materials="EXPORT",
+                export_extras=True,
+            )
+            lods_out.append({
+                "lod": idx,
+                "ratio": 1.0,
+                "triangle_count": int(base_tris),
+                "glb_path": str(lod_path),
+            })
+            continue
+
+        # Work on fresh re-imported scene so every LOD derives directly from LOD0 (never cumulative!)
+        geometry_ops.reset_scene()
+        geometry_ops.import_model(str(src), merge_vertices=False, import_shading="NORMALS")
+        objs = geometry_ops.get_mesh_objects()
+        seen_me: set[str] = set()
+        for o in objs:
+            if o.data.name in seen_me:
+                continue
+            seen_me.add(o.data.name)
+            o_tris = sum(max(1, len(p.vertices) - 2) for p in o.data.polygons)
+            if o_tris < 120:
+                continue
+            dec = o.modifiers.new(name=f"LOD{idx}_Decimate", type="DECIMATE")
+            dec.decimate_type = "COLLAPSE"
+            dec.ratio = eff_ratio
+            dec.use_collapse_triangulate = True
+            if preserve_uv_seams and hasattr(dec, "delimit"):
+                dec.delimit = {"UV", "MATERIAL", "SHARP"}
+            geometry_ops.deselect_all()
+            o.select_set(True)
+            bpy.context.view_layer.objects.active = o
+            try:
+                bpy.ops.object.modifier_apply(modifier=dec.name)
+            except Exception:
+                o.modifiers.remove(dec)
+
+        lod_tris = sum(sum(max(1, len(p.vertices) - 2) for p in o.data.polygons) for o in objs)
+        bpy.ops.export_scene.gltf(
+            filepath=str(lod_path),
+            export_format="GLB",
+            use_selection=False,
+            export_yup=True,
+            export_texcoords=True,
+            export_normals=True,
+            export_tangents=True,
+            export_materials="EXPORT",
+            export_extras=True,
+        )
+        lods_out.append({
+            "lod": idx,
+            "ratio": eff_ratio,
+            "triangle_count": int(lod_tris),
+            "glb_path": str(lod_path),
+        })
+
+    return {
+        "input_glb_path": str(src),
+        "output_dir": str(out_d),
+        "base_triangles": int(base_tris),
+        "lods": lods_out,
+        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+    }

@@ -100,6 +100,100 @@ RelationshipKind = Literal[
 ]
 
 
+CapabilityFamily = Literal[
+    "hollow_container",
+    "cylindrical_assembly",
+    "timber_framework",
+    "planar_structure",
+    "pitched_roof_or_canopy",
+    "rotating_shaft_assembly",
+    "pivoting_crank_or_handle",
+    "suspended_container",
+    "flexible_connector",
+    "radial_assembly",
+    "hinged_assembly",
+    "sliding_assembly",
+    "fasteners",
+    "surface_mounted_object",
+    "extract_and_repair",
+]
+JointKind = Literal[
+    "fixed",
+    "hinge",
+    "rotating_shaft",
+    "sliding",
+    "pivoting_handle",
+    "wheel",
+    "suspended",
+    "linked_motion",
+    "flexible_connector",
+]
+
+
+class LinkedMotionDriver(BaseModel):
+    """Kinematic coupling between a driver joint and a driven component (D13/D14)."""
+
+    driver_component_key: str
+    driven_component_key: str
+    driver_motion: Literal["rotate_deg", "slide_m"] = "rotate_deg"
+    driven_motion: Literal["translate_z", "translate_axis", "rotate_deg", "scale_length_z"] = "translate_z"
+    ratio: float = 0.0
+    axis_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0], min_length=3, max_length=3)
+    anchor_top_blender: list[float] | None = None
+    notes: str = ""
+
+
+class JointConstraintSpec(BaseModel):
+    """Reusable D13/D14 mechanical joint & articulation constraint schema."""
+
+    joint_kind: JointKind = "fixed"
+    pivot_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    axis_blender: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0], min_length=3, max_length=3)
+    min_limit: float = 0.0
+    max_limit: float = 0.0
+    continuous_rotation: bool = False
+    clearance_m: float = Field(default=0.008, ge=0.0)
+    socket_name: str = ""
+    parent_key: str = ""
+    linked_drivers: list[LinkedMotionDriver] = Field(default_factory=list)
+
+
+class FunctionalOpeningSpec(BaseModel):
+    """Observed or inferred opening/hollow cavity that repair must NEVER seal."""
+
+    name: str
+    bounds_norm: list[float] = Field(default_factory=lambda: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], min_length=6, max_length=6)
+    orientation: str = "+Z"
+    is_hollow_interior: bool = True
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    observed: bool = True
+
+
+class UniversalComponentSpec(BaseModel):
+    """Validated universal construction plan entry dispatched by capability_family."""
+
+    key: str
+    name: str
+    role_tag: str
+    parent_key: str = ""
+    capability_family: CapabilityFamily = "extract_and_repair"
+    strategy: ComponentStrategyKind = "selective_extraction"
+    spatial_zone_norm: list[float] = Field(default_factory=lambda: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], min_length=6, max_length=6)
+    bounds_min_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    bounds_max_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    material_kind: str = "wood"
+    hollow_interior: bool = False
+    repeated: bool = False
+    count: int = Field(default=1, ge=1)
+    symmetric: bool = False
+    observed_status: Literal["observed", "inferred"] = "observed"
+    confidence: float = Field(default=0.75, ge=0.0, le=1.0)
+    geometric_support_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    measured_params: dict[str, Any] = Field(default_factory=dict)
+    joint: JointConstraintSpec = Field(default_factory=JointConstraintSpec)
+    subcomponents: list[str] = Field(default_factory=list)
+
+
 class ArticulationSpec(BaseModel):
     """Engine-agnostic articulation and detachment metadata (exported alongside GLB)."""
 
@@ -111,6 +205,7 @@ class ArticulationSpec(BaseModel):
         "removable",
         "equipment_grip",
     ] = "none"
+    joint_kind: str = ""
     axis_blender: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0], min_length=3, max_length=3)
     pivot_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
     rest_value: float = 0.0
@@ -120,10 +215,11 @@ class ArticulationSpec(BaseModel):
     wheel_radius: float = Field(default=0.0, ge=0.0)
     physics_detachable: bool = False
     companion_notes: str = ""
+    linked_drivers: list[LinkedMotionDriver] = Field(default_factory=list)
 
 
 class ComponentMaterialProfile(BaseModel):
-    """Reusable per-component material profile (incl. glass, liquid, gem & emissive)."""
+    """Reusable per-component material profile (incl. glass, liquid, gem, rope, fabric, painted, organic & emissive)."""
 
     material_kind: Literal[
         "auto_pbr",
@@ -133,6 +229,11 @@ class ComponentMaterialProfile(BaseModel):
         "brass_gold",
         "leather",
         "stone",
+        "rope",
+        "fabric",
+        "glass",
+        "painted",
+        "organic",
         "parchment",
         "glass_transparent",
         "liquid_colored",
@@ -277,6 +378,11 @@ class ObjectUnderstandingPlan(BaseModel):
     vlm_model_id: str = ""
     vlm_raw_summary: str = ""
     root_components: list[ComponentHierarchySpec] = Field(default_factory=list)
+    universal_components: list[UniversalComponentSpec] = Field(default_factory=list)
+    functional_openings: list[FunctionalOpeningSpec] = Field(default_factory=list)
+    symmetry_info: dict[str, Any] = Field(default_factory=dict)
+    conflicting_references: list[str] = Field(default_factory=list)
+    linked_motion_drivers: list[LinkedMotionDriver] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     d12_attribution: dict[str, list[str]] = Field(default_factory=dict)
     unique_triangle_budget: int = 0
