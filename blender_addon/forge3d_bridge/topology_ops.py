@@ -350,17 +350,18 @@ def generate_mesh_lods(
         geometry_ops.reset_scene()
         geometry_ops.import_model(str(src), merge_vertices=False, import_shading="NORMALS")
         objs = geometry_ops.get_mesh_objects()
+        multi_part = len(objs) > 1
         seen_me: set[str] = set()
         for o in objs:
             if o.data.name in seen_me:
                 continue
             seen_me.add(o.data.name)
             o_tris = sum(max(1, len(p.vertices) - 2) for p in o.data.polygons)
-            if o_tris < 120:
+            if o_tris < 800:
                 continue
             dec = o.modifiers.new(name=f"LOD{idx}_Decimate", type="DECIMATE")
             dec.decimate_type = "COLLAPSE"
-            dec.ratio = eff_ratio
+            dec.ratio = max(0.35, eff_ratio) if multi_part else eff_ratio
             dec.use_collapse_triangulate = True
             if preserve_uv_seams and hasattr(dec, "delimit"):
                 dec.delimit = {"UV", "MATERIAL", "SHARP"}

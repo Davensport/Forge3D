@@ -372,20 +372,27 @@ def run_autonomous_component_first(
     out_blend = out_dir / f"{asset_name}_component_first.blend"
     empty_glb = out_dir / f"{asset_name}_empty_parent.glb"
 
-    # Preserve compact static props untouched in Basic/Functional detail (e.g. Anvil V2 regression!)
-    if detection.detected_archetype == "compact_static_prop" and construction_detail in ("basic", "functional") and not user_overrides:
+    # Preserve compact/unfamiliar non-frame props intact across ALL detail tiers when no manual override is given
+    # (prevents destructive Z-slicing or hallucinated brackets on chests, sculptures, figurines, anvils, etc.).
+    if detection.detected_archetype == "compact_static_prop" and not user_overrides:
         import shutil
-        _emit("Preserving compact static prop intact (no destructive split needed)…", 0.80)
+        from forge3d.inspection.d13_validator import run_d13_asset_validation
+
+        _emit("Preserving non-frame / compact asset PBR master intact (no destructive split needed)…", 0.80)
         shutil.copy2(src_glb, out_glb)
         bl_res = {
             "skipped_split": True,
-            "reason": "Compact static prop preserved intact at requested detail tier.",
+            "reason": "Asset preserved intact (no matching specialized/structural assembly preconditions).",
             "mesh_object_count": 1,
-            "reconstruction_profile": "preserved_compact_static",
+            "reconstruction_profile": "preserved_universal_pbr",
         }
         fidelity_rep = evaluate_modular_fidelity(
             src_glb, out_glb, reconstruction_profile="fidelity_hybrid",
             blender_report=bl_res, target_triangle_budget=target_triangles,
+        )
+        d13_val = run_d13_asset_validation(
+            out_glb,
+            expected_min_texture_res=min(1024, int(texture_resolution)),
         )
         return {
             "ok": True,
@@ -401,6 +408,7 @@ def run_autonomous_component_first(
             "blender_report": bl_res,
             "spatial_validation": {"ok": True, "mesh_node_count": 1},
             "fidelity_validation": fidelity_rep.model_dump(mode="json"),
+            "d13_validation": d13_val.model_dump(mode="json"),
             "mechanical_validation": {"passed": True, "reports": {}},
             "assembly_id": "",
             "elapsed_seconds": round(time.perf_counter() - t0, 2),

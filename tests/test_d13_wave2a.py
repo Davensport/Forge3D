@@ -181,3 +181,41 @@ def test_universal_planner_reclassifies_mislabeled_planar_and_flags_copied_regio
     assert "identical region_norm" in warns
     assert "hollow_container" in warns
     assert "rotating_shaft_assembly" in warns
+
+
+@pytest.mark.parametrize(
+    "obj_class,components",
+    [
+        (
+            "treasure_chest",
+            [
+                {"name": "wooden chest body", "role": "container", "capability_family": "hollow_container", "material": "wood", "hollow_interior": True},
+                {"name": "metal straps", "role": "fasteners", "capability_family": "fasteners", "material": "forged_iron", "repeated": True, "count": 4},
+                {"name": "circular handle", "role": "handle", "capability_family": "pivoting_crank_or_handle", "material": "forged_iron"},
+            ],
+        ),
+        (
+            "abstract geometric sculpture",
+            [
+                {"name": "central block", "role": "body", "capability_family": "extract_and_repair", "material": "stone"},
+                {"name": "teal cylinder", "role": "accent", "capability_family": "rotating_shaft_assembly", "material": "painted"},
+                {"name": "red vertical bar", "role": "pillar", "capability_family": "timber_framework", "material": "painted"},
+                {"name": "blue cone", "role": "cap", "capability_family": "pivoting_crank_or_handle", "material": "painted"},
+            ],
+        ),
+        (
+            "figurine",
+            [
+                {"name": "head", "role": "head", "capability_family": "extract_and_repair", "material": "organic"},
+                {"name": "vest", "role": "torso", "capability_family": "extract_and_repair", "material": "fabric"},
+                {"name": "belt", "role": "strap", "capability_family": "fasteners", "material": "leather"},
+                {"name": "boots", "role": "feet", "capability_family": "extract_and_repair", "material": "leather"},
+            ],
+        ),
+    ],
+)
+def test_universal_planner_preserves_unfamiliar_non_frame_assets(tmp_path: Path, obj_class: str, components: list[dict]) -> None:
+    glb = _make_synthetic_frame_scaffold(tmp_path / f"{obj_class.replace(' ', '_')}.glb")
+    det = ComponentDetectionReport(source_mesh_path=str(glb), detected_archetype="compact_static_prop")
+    res = build_validated_universal_plan(glb, {"object_class": obj_class, "components": components}, det)
+    assert res["promoted"] is False

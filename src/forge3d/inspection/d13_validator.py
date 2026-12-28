@@ -243,6 +243,9 @@ def run_d13_asset_validation(
     if rep.degenerate_faces > max(10, int(0.005 * rep.rendered_triangles)):
         defects.append(ValidationDefect(code="DEGENERATE_FACES", severity="warning", category="geometry", message=f"{rep.degenerate_faces} degenerate triangles detected.", suggested_repair="Run clean_degenerate_geometry."))
 
+    if rep.mesh_node_count == 1 and rep.floating_island_ratio > 0.15:
+        defects.append(ValidationDefect(code="HIGH_FLOATING_ISLAND_RATIO", severity="warning", category="geometry", message=f"High floating island ratio ({rep.floating_island_ratio*100:.1f}%) on single-node mesh."))
+
     stray_strands = _detect_unintended_thin_strands(p)
     if stray_strands > 0:
         defects.append(ValidationDefect(code="UNINTENDED_THIN_STRANDS", severity="warning", category="geometry", message=f"{stray_strands} thin horizontal stray strand(s) detected."))
@@ -333,29 +336,33 @@ def run_local_vlm_visual_review(
     if not Path(exe_s).exists():
         return {"ok": False, "summary": f"llama-server.exe not found at {exe_s}.", "defects": []}
 
-    backend = LlamaCppVisionBackend(
-        model_entry=entry,
-        models_dir=Path(models_dir),
-        llama_server_exe=Path(exe_s),
-        gpu_manager=gm,
-        context_size=16384,
-    )
+    backend = LlamaCppVisionBackend(server_executable=str(exe_s), context_size=16384)
+    labeled = [(f"Render {i + 1}", p) for i, p in enumerate(valid_imgs)]
     try:
-        backend.load()
-        msgs = build_multimodal_messages(
-            system_prompt=(
+        gm.ensure_capacity_for("vision", float(entry.estimated_vram_gb) * 1024.0)
+        load_res = backend.load_model(entry, Path(models_dir), context_size=16384, startup_timeout=150.0)
+        gm.mark_loaded(
+            "vision",
+            entry.model_id,
+            backend_id=backend.backend_id,
+            estimated_vram_mb=float(entry.estimated_vram_gb) * 1024.0,
+            measured_vram_mb=float((load_res or {}).get("vram_allocated_mb", 0.0)),
+        )
+        raw_reply = backend.analyze_images(
+            labeled,
+            (
                 "You are an offline 3D asset QA inspector. Examine the rendered views of a 3D game asset "
                 "and list ONLY concrete visual or mechanical defects you clearly see. Respond ONLY with JSON."
             ),
-            user_prompt=(
+            (
                 "Inspect these renders and return ONE JSON object:\n"
                 '{"summary": "short factual assessment", "defects": [{"code": "SHORT_CODE", "severity": "warning|error", "message": "what is wrong"}]}'
             ),
-            image_paths=[str(p) for p in valid_imgs],
-            max_dim=768,
+            temperature=0.1,
+            max_tokens=512,
+            max_image_dim=768,
         )
-        raw = backend.chat_completion(msgs, max_tokens=512, temperature=0.1)
-        txt = re.sub(r"<think>.*?</think>", "", str(raw.get("text") or raw.get("content") or ""), flags=re.DOTALL | re.IGNORECASE).strip()
+        txt = re.sub(r"<think>.*?</think>", "", str(raw_reply or ""), flags=re.DOTALL | re.IGNORECASE).strip()
         m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
         if m:
             parsed = json.loads(m.group(0))
@@ -372,7 +379,11 @@ def run_local_vlm_visual_review(
         return {"ok": False, "summary": str(exc), "defects": []}
     finally:
         try:
-            backend.unload()
+            backend.unload_model()
+        except Exception:
+            pass
+        try:
+            gm.mark_unloaded("vision")
         except Exception:
             pass
 

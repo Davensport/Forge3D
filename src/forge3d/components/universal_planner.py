@@ -500,6 +500,33 @@ def build_validated_universal_plan(
         reclassified_entries.append((key, rc, new_cap))
     parsed_entries = reclassified_entries
 
+    # Strict generalized structural-assembly precondition gate (prevents turning unfamiliar
+    # chests, sculptures, totems, or figurines into cylindrical wells, gantries, or floating brackets!).
+    obj_cls_lower = str(vlm_parsed.get("object_class") or "").lower()
+    _NON_STRUCTURAL_TOKENS = (
+        "figurine", "human", "character", "person", "creature", "animal",
+        "statue", "sculpture", "bust", "head", "totem", "toy",
+    )
+    if any(tok in obj_cls_lower for tok in _NON_STRUCTURAL_TOKENS):
+        return {
+            "promoted": False,
+            "reason": f"Object class '{vlm_parsed.get('object_class')}' is organic/sculptural; preserving high-fidelity PBR master intact.",
+        }
+    caps_final = {c for _, _, c in parsed_entries}
+    has_structural_frame = ("timber_framework" in caps_final) and bool(
+        caps_final & {"pitched_roof_or_canopy", "rotating_shaft_assembly"}
+    )
+    if not has_structural_frame:
+        return {
+            "promoted": False,
+            "reason": "Object does not match validated frame/hoist structural preconditions; preserving high-fidelity PBR master intact.",
+        }
+    if "hollow_container" in caps_final and float(base_geom.get("circle_rms", 1.0)) >= 0.16:
+        return {
+            "promoted": False,
+            "reason": f"Lower scaffold is not circular (circle_rms={base_geom.get('circle_rms', 1.0):.4f} >= 0.16); preserving high-fidelity PBR master intact.",
+        }
+
     # Locate key role anchors for clean parent-child & kinematic coupling
     key_by_cap: dict[str, str] = {}
     for k, _rc, cap in parsed_entries:
