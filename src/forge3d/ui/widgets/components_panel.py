@@ -170,6 +170,15 @@ class ComponentsPanel(QWidget):
     sync_assembly_blender_requested = Signal()
     export_modular_glb_requested = Signal()
 
+    # Universal Modular Generation, Identification, Preview & Library controls
+    auto_detect_components_requested = Signal()
+    exploded_preview_requested = Signal(float)           # 0.0 .. 1.0
+    articulation_preview_requested = Signal(float)       # 0.0 .. 1.0
+    toggle_lock_requested = Signal(str)                  # component_id
+    save_component_library_requested = Signal(str)       # component_id
+    replace_from_library_requested = Signal(str)         # component_id
+    assign_material_profile_requested = Signal(str, str) # component_id, material_kind
+
     def __init__(self, settings: AppSettings | None = None, parent=None) -> None:
         super().__init__(parent)
         self.settings = settings or AppSettings()
@@ -673,6 +682,93 @@ class ComponentsPanel(QWidget):
         av.addWidget(self.assembly_info_lbl)
         v.addWidget(agrp)
 
+        # --- Section 6: Modular Controls, Articulation & Reusable Library ---
+        mgrp = QGroupBox("Modular Detection, Preview && Library")
+        mv = QVBoxLayout(mgrp)
+        mv.setSpacing(5)
+
+        mdet_row = QHBoxLayout()
+        self.auto_detect_btn = QPushButton("Auto-Detect Components")
+        self.auto_detect_btn.setObjectName("primaryBtn")
+        self.lock_comp_btn = QPushButton("Lock/Unlock")
+        self.auto_detect_btn.clicked.connect(self.auto_detect_components_requested.emit)
+        self.lock_comp_btn.clicked.connect(self._on_toggle_lock_clicked)
+        mdet_row.addWidget(self.auto_detect_btn, 1)
+        mdet_row.addWidget(self.lock_comp_btn)
+        mv.addLayout(mdet_row)
+
+        exp_sl_row = QHBoxLayout()
+        exp_sl_row.addWidget(QLabel("Explode:"))
+        self.explode_slider = QSlider(Qt.Orientation.Horizontal)
+        self.explode_slider.setRange(0, 100)
+        self.explode_slider.setValue(0)
+        self.explode_apply_btn = QPushButton("Apply")
+        self.explode_reset_btn = QPushButton("Reset")
+        self.explode_apply_btn.setStyleSheet("padding:2px 6px; font-size:7.6pt;")
+        self.explode_reset_btn.setStyleSheet("padding:2px 6px; font-size:7.6pt;")
+        self.explode_apply_btn.clicked.connect(
+            lambda: self.exploded_preview_requested.emit(self.explode_slider.value() / 100.0)
+        )
+        self.explode_reset_btn.clicked.connect(self._on_reset_explode)
+        exp_sl_row.addWidget(self.explode_slider, 1)
+        exp_sl_row.addWidget(self.explode_apply_btn)
+        exp_sl_row.addWidget(self.explode_reset_btn)
+        mv.addLayout(exp_sl_row)
+
+        art_sl_row = QHBoxLayout()
+        art_sl_row.addWidget(QLabel("Articulate:"))
+        self.articulate_slider = QSlider(Qt.Orientation.Horizontal)
+        self.articulate_slider.setRange(0, 100)
+        self.articulate_slider.setValue(0)
+        self.articulate_apply_btn = QPushButton("Pose")
+        self.articulate_apply_btn.setStyleSheet("padding:2px 6px; font-size:7.6pt;")
+        self.articulate_apply_btn.clicked.connect(
+            lambda: self.articulation_preview_requested.emit(self.articulate_slider.value() / 100.0)
+        )
+        art_sl_row.addWidget(self.articulate_slider, 1)
+        art_sl_row.addWidget(self.articulate_apply_btn)
+        mv.addLayout(art_sl_row)
+
+        mat_row = QHBoxLayout()
+        mat_row.addWidget(QLabel("Material:"))
+        self.mat_kind_combo = QComboBox()
+        for mk in (
+            "auto_pbr",
+            "wood",
+            "forged_iron",
+            "brushed_steel",
+            "brass_gold",
+            "leather",
+            "stone",
+            "parchment",
+            "glass_transparent",
+            "liquid_colored",
+            "gemstone_faceted",
+            "emissive_flame",
+        ):
+            self.mat_kind_combo.addItem(mk.replace("_", " ").title(), mk)
+        self.mat_assign_btn = QPushButton("Assign")
+        self.mat_assign_btn.setStyleSheet("padding:2px 6px; font-size:7.6pt;")
+        self.mat_assign_btn.clicked.connect(self._on_assign_material_clicked)
+        mat_row.addWidget(self.mat_kind_combo, 1)
+        mat_row.addWidget(self.mat_assign_btn)
+        mv.addLayout(mat_row)
+
+        lib_row = QHBoxLayout()
+        self.save_lib_btn = QPushButton("Save to Library…")
+        self.replace_lib_btn = QPushButton("Replace from Library…")
+        self.save_lib_btn.clicked.connect(self._on_save_to_library)
+        self.replace_lib_btn.clicked.connect(self._on_replace_from_library)
+        lib_row.addWidget(self.save_lib_btn, 1)
+        lib_row.addWidget(self.replace_lib_btn, 1)
+        mv.addLayout(lib_row)
+
+        self.modular_prov_lbl = QLabel("Provenance: — | Relationship: —")
+        self.modular_prov_lbl.setObjectName("muted")
+        self.modular_prov_lbl.setWordWrap(True)
+        mv.addWidget(self.modular_prov_lbl)
+        v.addWidget(mgrp)
+
         v.addStretch(1)
         self.scroll.setWidget(host)
         outer.addWidget(self.scroll)
@@ -813,6 +909,19 @@ class ComponentsPanel(QWidget):
                 self.rot_roll.setVisible(mode_str == "oriented_box")
                 self.size_widget.setVisible(mode_str == "oriented_box")
                 self.radius_widget.setVisible(mode_str == "geodesic_seed_radius")
+
+            if hasattr(self, "modular_prov_lbl"):
+                lk = " [LOCKED]" if node.locked else ""
+                art_t = node.articulation.articulation_type if node.articulation else "none"
+                mat_k = node.material_profile.material_kind if node.material_profile else "auto_pbr"
+                self.modular_prov_lbl.setText(
+                    f"Provenance: {node.identification_provenance} ({node.confidence_score:.2f}){lk} | "
+                    f"Rel: {node.relationship_kind} | Art: {art_t} | Mat: {mat_k}"
+                )
+            if hasattr(self, "mat_kind_combo") and node.material_profile is not None:
+                mk_idx = self.mat_kind_combo.findData(node.material_profile.material_kind)
+                if mk_idx >= 0:
+                    self.mat_kind_combo.setCurrentIndex(mk_idx)
 
             # Sync pivot angle
             self.pivot_spin.setValue(float(node.pivot_angle_deg))
@@ -1206,3 +1315,25 @@ class ComponentsPanel(QWidget):
     def _on_reject_assembly_clicked(self) -> None:
         if self._selected_component_id:
             self.reject_assembly_requested.emit(self._selected_component_id)
+
+    def _on_toggle_lock_clicked(self) -> None:
+        if self._selected_component_id:
+            self.toggle_lock_requested.emit(self._selected_component_id)
+
+    def _on_reset_explode(self) -> None:
+        self.explode_slider.setValue(0)
+        self.articulate_slider.setValue(0)
+        self.exploded_preview_requested.emit(0.0)
+
+    def _on_assign_material_clicked(self) -> None:
+        if self._selected_component_id:
+            mk = str(self.mat_kind_combo.currentData() or "auto_pbr")
+            self.assign_material_profile_requested.emit(self._selected_component_id, mk)
+
+    def _on_save_to_library(self) -> None:
+        if self._selected_component_id:
+            self.save_component_library_requested.emit(self._selected_component_id)
+
+    def _on_replace_from_library(self) -> None:
+        if self._selected_component_id:
+            self.replace_from_library_requested.emit(self._selected_component_id)

@@ -362,7 +362,7 @@ class PbrMaterialPreset(BaseModel):
 
     preset_id: str
     display_name: str
-    category: Literal["organic", "textile", "structural", "metal", "transparent_wet", "foliage"]
+    category: Literal["organic", "textile", "structural", "metal", "transparent_wet", "foliage", "emissive"]
     roughness_base: float = Field(ge=0.02, le=1.0)
     roughness_min: float = Field(ge=0.02, le=1.0)
     roughness_max: float = Field(ge=0.02, le=1.0)

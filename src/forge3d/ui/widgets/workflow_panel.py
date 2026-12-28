@@ -145,6 +145,7 @@ class WorkflowPanel(QWidget):
     generate_inspection_sheet_requested = Signal(str)  # glb path
     open_in_blender_requested = Signal(str)     # blend or glb path
     open_exports_requested = Signal()
+    open_components_tab_requested = Signal()
 
     def __init__(self, settings: AppSettings, parent=None) -> None:
         super().__init__(parent)
@@ -190,6 +191,18 @@ class WorkflowPanel(QWidget):
             self.cat_combo.addItem(c.value.replace("_", " ").title(), c)
         self.cat_combo.currentIndexChanged.connect(self._update_bio_controls)
         f.addRow("Category:", self.cat_combo)
+
+        self.gen_mode_combo = QComboBox()
+        self.gen_mode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.gen_mode_combo.addItem("Standard (Single Mesh)", "standard")
+        self.gen_mode_combo.addItem("Hybrid (Auto-Detect & Reconstruct Parts)", "hybrid")
+        self.gen_mode_combo.addItem("Modular (Independent Component Assembly)", "modular")
+        self.gen_mode_combo.setToolTip(
+            "Standard preserves single-mesh workflow for simple props. "
+            "Hybrid detects complex articulated/removable parts and reconstructs them cleanly. "
+            "Modular forces independent multi-component separation."
+        )
+        f.addRow("Gen Mode:", self.gen_mode_combo)
 
         self.style_combo = QComboBox()
         self.style_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -380,6 +393,11 @@ class WorkflowPanel(QWidget):
         row_i2.addWidget(self.btn_blender)
         row_i2.addWidget(self.btn_exports)
         iv.addLayout(row_i2)
+
+        self.btn_open_components = QPushButton("Open in Components Tab")
+        self.btn_open_components.setToolTip("Inspect hierarchy, exploded view, articulation & reusable library options.")
+        self.btn_open_components.clicked.connect(self.open_components_tab_requested.emit)
+        iv.addWidget(self.btn_open_components)
         v.addWidget(insp_grp)
 
         v.addStretch(1)
@@ -537,6 +555,14 @@ class WorkflowPanel(QWidget):
         else:
             parts.append("QC OK")
             self.qc_summary_lbl.setStyleSheet(f"color: {ACCENT_EMERALD};")
+        mv = manifest.modular_verification or {}
+        if mv:
+            parts.append(
+                f"Modular: {mv.get('mesh_node_count', 0)} parts, {mv.get('material_count', 0)} mats, "
+                f"ok={mv.get('ok', False)}"
+            )
+        elif (manifest.modular_assembly_summary or {}).get("skipped_modular"):
+            parts.append("Modular: kept Standard")
         self.qc_summary_lbl.setText(" | ".join(parts))
 
     def set_status_message(self, msg: str, frac: float) -> None:
@@ -572,6 +598,7 @@ class WorkflowPanel(QWidget):
         cfg = AssetWorkflowConfig(
             asset_name=self.name_edit.text().strip() or "ForgeAsset",
             asset_category=cat,
+            generation_mode=str(self.gen_mode_combo.currentData() or "standard"),  # type: ignore[arg-type]
             art_style=str(self.style_combo.currentData() or "stylized_realistic"),
             species_hint=str(self.species_combo.currentData() or "auto"),
             quality_preset=self.preset_combo.currentData() or GenerationQualityPreset.BALANCED,

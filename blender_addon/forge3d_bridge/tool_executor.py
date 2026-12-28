@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, extremity_ops, geometry_ops, inspection_render, potion_bottle, repair_ops, texture_ops, topology_ops
+from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, extremity_ops, geometry_ops, inspection_render, modular_ops, potion_bottle, repair_ops, texture_ops, topology_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -471,6 +471,54 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p["output_blend_path"],
         p["output_glb_path"],
         skin_texture_paths=p.get("skin_texture_paths"),
+    ),
+    "reconstruct_wheeled_assembly": lambda p: modular_ops.reconstruct_wheeled_assembly(
+        p["source_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        asset_name=str(p.get("asset_name", "Cart")),
+        candidates=p.get("candidates"),
+        triangle_budgets=p.get("triangle_budgets"),
+        texture_library_dir=str(p.get("texture_library_dir", "")),
+    ),
+    "reconstruct_workbench_assembly": lambda p: modular_ops.reconstruct_workbench_assembly(
+        p["source_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        asset_name=str(p.get("asset_name", "Workbench")),
+        candidates=p.get("candidates"),
+        triangle_budgets=p.get("triangle_budgets"),
+        texture_library_dir=str(p.get("texture_library_dir", "")),
+    ),
+    "reconstruct_weapon_assembly": lambda p: modular_ops.reconstruct_weapon_assembly(
+        p["source_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        asset_name=str(p.get("asset_name", "Sword")),
+        candidates=p.get("candidates"),
+        triangle_budgets=p.get("triangle_budgets"),
+        texture_library_dir=str(p.get("texture_library_dir", "")),
+    ),
+    "reconstruct_stacked_prop_assembly": lambda p: modular_ops.reconstruct_stacked_prop_assembly(
+        p["source_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        asset_name=str(p.get("asset_name", "Prop")),
+        candidates=p.get("candidates"),
+        triangle_budgets=p.get("triangle_budgets"),
+    ),
+    "build_reused_wheel_secondary_assembly": lambda p: modular_ops.build_reused_wheel_secondary_assembly(
+        p["wheel_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        asset_name=str(p.get("asset_name", "Secondary_Rack_Cart")),
+        wheel_scale=float(p.get("wheel_scale", 0.85)),
+    ),
+    "export_exploded_or_posed_preview": lambda p: modular_ops.export_exploded_or_posed_preview(
+        p["input_glb_path"],
+        p["output_glb_path"],
+        explode_factor=float(p.get("explode_factor", 0.0)),
+        articulation_value=float(p.get("articulation_value", 0.0)),
     ),
     "shutdown": _handle_shutdown,
 }

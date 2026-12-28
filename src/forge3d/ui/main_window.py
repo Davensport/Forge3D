@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -511,6 +512,7 @@ class MainWindow(QMainWindow):
         wp.generate_inspection_sheet_requested.connect(self._generate_inspection_sheet_for_glb)
         wp.open_in_blender_requested.connect(self._open_file_in_live_blender)
         wp.open_exports_requested.connect(self._open_project_exports_dir)
+        wp.open_components_tab_requested.connect(lambda: self.navigate_to("components"))
         rp.launch_live_clicked.connect(lambda: self.launch_blender(BlenderMode.LIVE))
         rp.launch_bg_clicked.connect(lambda: self.launch_blender(BlenderMode.BACKGROUND))
         rp.run_potion_demo_clicked.connect(self.run_potion_bottle_demo)
@@ -584,6 +586,13 @@ class MainWindow(QMainWindow):
         cp.reject_assembly_requested.connect(self._on_component_reject_assembly)
         cp.sync_assembly_blender_requested.connect(self._on_sync_assembly_to_blender)
         cp.export_modular_glb_requested.connect(self._on_export_modular_glb)
+        cp.auto_detect_components_requested.connect(self._on_auto_detect_components)
+        cp.exploded_preview_requested.connect(self._on_exploded_preview_requested)
+        cp.articulation_preview_requested.connect(self._on_articulation_preview_requested)
+        cp.toggle_lock_requested.connect(self._on_toggle_component_lock)
+        cp.save_component_library_requested.connect(self._on_save_component_to_library)
+        cp.replace_from_library_requested.connect(self._on_replace_component_from_library)
+        cp.assign_material_profile_requested.connect(self._on_assign_component_material_profile)
         self.viewport_panel.viewport.surface_point_picked.connect(self._on_viewport_surface_point_picked)
 
         bp = self.bottom_panel
@@ -598,6 +607,8 @@ class MainWindow(QMainWindow):
 
         self.library_page.load_in_viewport_requested.connect(self._preview_and_go_workspace)
         self.library_page.import_copy_requested.connect(self._import_copy_from_library)
+        self.library_page.insert_library_component_requested.connect(self._on_insert_library_component)
+        self.library_page.export_library_component_requested.connect(self._on_export_library_component)
 
         blp = self.blender_page
         blp.launch_live_requested.connect(lambda exe: self.launch_blender(BlenderMode.LIVE, exe))
@@ -3170,6 +3181,207 @@ class MainWindow(QMainWindow):
 
         if hasattr(os, "startfile"):
             os.startfile(str(exp_dir))  # type: ignore[attr-defined]
+
+    # --- Universal Modular Generation, Identification, Preview & Library Handlers ---
+
+    def _active_mesh_for_modular_ops(self) -> Path | None:
+        if self._assembly_graph is not None and self._assembly_graph.assembled_master_rel_path:
+            p = self.project.root_dir / self._assembly_graph.assembled_master_rel_path if self.project else None
+            if p is not None and p.exists():
+                return p
+        if self.project is not None and self.project.metadata.active_model_rel_path:
+            p = self.project.root_dir / self.project.metadata.active_model_rel_path
+            if p.exists():
+                return p
+        return None
+
+    def _on_auto_detect_components(self) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project", "Open a project first.")
+            return
+        src = self._active_mesh_for_modular_ops()
+        if src is None:
+            QMessageBox.information(self, "No Active Mesh", "Generate or import a mesh before auto-detecting components.")
+            return
+        proj = self.project
+        refs = {}
+        for r in proj.metadata.references:
+            rel = r.processed_rel_path or r.original_rel_path
+            if rel and (proj.root_dir / rel).exists():
+                refs[r.slot.value.lower()] = proj.root_dir / rel
+
+        def _work():
+            from forge3d.components.identifier import identify_asset_components
+            from forge3d.components.modular_reconstructor import _build_assembly_graph_from_detection, allocate_modular_triangle_budgets
+            from forge3d.components.assembly_graph import ComponentWorkspaceManager
+
+            rep = identify_asset_components(src, reference_paths=refs, asset_category=proj.metadata.asset_category)
+            budgets = allocate_modular_triangle_budgets(rep.candidates, 60000)
+            graph = _build_assembly_graph_from_detection(
+                proj,
+                asset_name=proj.metadata.name.replace(" ", "_"),
+                asset_category=proj.metadata.asset_category,
+                generation_mode=rep.recommended_mode,
+                source_glb=src,
+                modular_glb=src,
+                detection=rep,
+                budgets=budgets,
+            )
+            ComponentWorkspaceManager(proj).save_assembly(graph)
+            return rep, graph
+
+        def _done(res) -> None:
+            rep, graph = res
+            self._assembly_graph = graph
+            self.right_panel.components_panel.set_assembly(graph, original_intact=True)
+            self.right_panel.components_panel.set_assembly_info(
+                f"Detected {len(rep.candidates)} component(s) ({rep.detected_archetype}; rec: {rep.recommended_mode})."
+            )
+            self.statusBar().showMessage(f"Auto-detected {len(rep.candidates)} component(s) in {rep.elapsed_seconds:.2f}s.", 5000)
+
+        self._run_bg_task("auto_detect_components", _work, on_success=_done, busy_message="Auto-detecting components…")
+
+    def _on_exploded_preview_requested(self, explode_factor: float) -> None:
+        self._render_modular_preview(explode_factor=explode_factor, articulation_value=self.right_panel.components_panel.articulate_slider.value() / 100.0)
+
+    def _on_articulation_preview_requested(self, articulation_value: float) -> None:
+        self._render_modular_preview(explode_factor=self.right_panel.components_panel.explode_slider.value() / 100.0, articulation_value=articulation_value)
+
+    def _render_modular_preview(self, *, explode_factor: float, articulation_value: float) -> None:
+        if self.project is None:
+            return
+        src = self._active_mesh_for_modular_ops()
+        if src is None:
+            return
+        if explode_factor <= 0.001 and abs(articulation_value) <= 0.001:
+            self._load_asset_path(str(src))
+            return
+        out_p = self.project.root_dir / "assemblies" / "previews" / f"live_pose_{int(explode_factor*100)}_{int(articulation_value*100)}.glb"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        bl_exe = self.settings.blender_executable or ""
+        if not bl_exe or not Path(bl_exe).exists():
+            from forge3d.blender.detector import detect_blender_installations
+            insts = detect_blender_installations()
+            bl_exe = str(insts[0].executable) if insts else ""
+        if not bl_exe:
+            QMessageBox.information(self, "Blender Not Found", "Configure Blender 5.2 in Settings to preview exploded/articulated poses.")
+            return
+
+        def _work():
+            br = BlenderBridge()
+            try:
+                br.launch_and_connect(Path(bl_exe), BlenderMode.BACKGROUND)
+                br.execute_tool(
+                    "export_exploded_or_posed_preview",
+                    {
+                        "input_glb_path": str(src),
+                        "output_glb_path": str(out_p),
+                        "explode_factor": float(explode_factor),
+                        "articulation_value": float(articulation_value),
+                    },
+                    timeout=120.0,
+                )
+            finally:
+                br.disconnect(graceful=True)
+            return str(out_p)
+
+        self._run_bg_task(
+            "modular_pose_preview",
+            _work,
+            on_success=lambda p: self._load_asset_path(p),
+            busy_message="Generating modular pose preview…",
+        )
+
+    def _on_toggle_component_lock(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        node.locked = not node.locked
+        from forge3d.components.assembly_graph import ComponentWorkspaceManager
+        ComponentWorkspaceManager(self.project).save_assembly(self._assembly_graph)
+        self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=True)
+        self.statusBar().showMessage(f"{'Locked' if node.locked else 'Unlocked'} component '{node.name}'.", 3000)
+
+    def _on_assign_component_material_profile(self, component_id: str, material_kind: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        from forge3d.components.schemas import ComponentMaterialProfile
+        from forge3d.components.assembly_graph import ComponentWorkspaceManager
+        node.material_profile = ComponentMaterialProfile(material_kind=material_kind)  # type: ignore[arg-type]
+        ComponentWorkspaceManager(self.project).save_assembly(self._assembly_graph)
+        self.right_panel.components_panel._refresh_selected_component_details(node)
+        self.statusBar().showMessage(f"Assigned material '{material_kind}' to '{node.name}'.", 3000)
+
+    def _on_save_component_to_library(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        mesh_rel = node.active_mesh_rel_path or node.raw_mesh_rel_path
+        src = (self.project.root_dir / mesh_rel) if mesh_rel else self._active_mesh_for_modular_ops()
+        if src is None or not src.exists():
+            QMessageBox.information(self, "No Mesh", "Component has no mesh file to save yet.")
+            return
+        from forge3d.components.library import ComponentLibraryManager
+        from forge3d.components.schemas import LibraryComponentMetadata
+        lib = ComponentLibraryManager()
+        meta = LibraryComponentMetadata(
+            name=node.name,
+            category=self.project.metadata.asset_category.value,
+            role_tag=node.role_tag,
+            provenance=node.identification_provenance,
+            compatible_relationships=[node.relationship_kind],
+            articulation=node.articulation.model_copy(deep=True) if node.articulation else None,  # type: ignore[arg-type]
+        )
+        if meta.articulation is None:
+            from forge3d.components.schemas import ArticulationSpec
+            meta.articulation = ArticulationSpec()
+        saved = lib.save_component(src, meta)
+        self.library_page.refresh()
+        self.statusBar().showMessage(f"Saved '{saved.name}' to Component Library ({saved.entry_id}).", 4500)
+
+    def _on_replace_component_from_library(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        from forge3d.components.library import ComponentLibraryManager
+        lib = ComponentLibraryManager()
+        entries = lib.list_components()
+        if not entries:
+            QMessageBox.information(self, "Library Empty", "Save a component to the Component Library first.")
+            return
+        labels = [f"{e.name} [{e.role_tag}] ({e.entry_id})" for e in entries]
+        choice, ok = QInputDialog.getItem(self, "Replace from Component Library", "Select component:", labels, 0, False)
+        if not ok or not choice:
+            return
+        entry = entries[labels.index(choice)]
+        node = lib.instantiate_into_project(entry.entry_id, self.project, self._assembly_graph, replace_component_id=component_id)
+        self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=True)
+        self.statusBar().showMessage(f"Replaced '{node.name}' from library '{entry.name}'.", 4000)
+
+    def _on_insert_library_component(self, entry_id: str) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project", "Open a project first to insert a reusable component.")
+            return
+        if self._assembly_graph is None:
+            from forge3d.components.schemas import AssemblyGraph
+            self._assembly_graph = AssemblyGraph(name=self.project.metadata.name, asset_category=self.project.metadata.asset_category.value)
+        from forge3d.components.library import ComponentLibraryManager
+        lib = ComponentLibraryManager()
+        node = lib.instantiate_into_project(entry_id, self.project, self._assembly_graph)
+        self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=True)
+        self.navigate_to("components")
+        self.statusBar().showMessage(f"Inserted reusable component '{node.name}' into project.", 4000)
+
+    def _on_export_library_component(self, entry_id: str, dest_path: str) -> None:
+        from forge3d.components.library import ComponentLibraryManager
+        dst = ComponentLibraryManager().export_component_standalone(entry_id, dest_path)
+        self.statusBar().showMessage(f"Exported reusable component to {dst.name}.", 4000)
 
     def _show_error(self, title: str, exc: Exception, tb_text: str = "") -> None:
         logger.error("%s: %s\n%s", title, exc, tb_text or traceback.format_exc())

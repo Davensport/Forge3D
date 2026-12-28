@@ -13,6 +13,7 @@ import json
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 import traceback
@@ -57,10 +58,10 @@ def _verify_token(provided: str, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
-def _win_commit_free_mb() -> tuple[float, float]:
-    """Return (commit_free_mb, commit_limit_mb) via stdlib ctypes GlobalMemoryStatusEx."""
+def _win_memory_free_mb() -> tuple[float, float, float]:
+    """Return (commit_free_mb, commit_limit_mb, ram_free_mb) via ctypes GlobalMemoryStatusEx."""
     if os.name != "nt":
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     try:
         import ctypes
 
@@ -80,14 +81,24 @@ def _win_commit_free_mb() -> tuple[float, float]:
         ms = _MS()
         ms.dwLength = ctypes.sizeof(_MS)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
-            return 0.0, 0.0
-        return round(ms.ullAvailPageFile / (1024**2), 1), round(ms.ullTotalPageFile / (1024**2), 1)
+            return 0.0, 0.0, 0.0
+        return (
+            round(ms.ullAvailPageFile / (1024**2), 1),
+            round(ms.ullTotalPageFile / (1024**2), 1),
+            round(ms.ullAvailPhys / (1024**2), 1),
+        )
     except Exception:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
+
+
+def _win_commit_free_mb() -> tuple[float, float]:
+    """Return (commit_free_mb, commit_limit_mb) via stdlib ctypes GlobalMemoryStatusEx."""
+    cf, cl, _rf = _win_memory_free_mb()
+    return cf, cl
 
 
 def _worker_memory_snapshot() -> dict[str, Any]:
-    commit_free, commit_limit = _win_commit_free_mb()
+    commit_free, commit_limit, ram_free = _win_memory_free_mb()
     rss_mb = 0.0
     try:
         import psutil
@@ -99,15 +110,31 @@ def _worker_memory_snapshot() -> dict[str, Any]:
         "worker_rss_mb": rss_mb,
         "commit_free_mb": commit_free,
         "commit_limit_mb": commit_limit,
+        "ram_free_mb": ram_free,
     }
 
 
 def _check_commit_headroom(min_commit_free_mb: float = 4096.0) -> None:
-    commit_free, commit_limit = _win_commit_free_mb()
-    if commit_limit > 0 and commit_free < min_commit_free_mb:
+    commit_free, commit_limit, ram_free = _win_memory_free_mb()
+    if commit_limit <= 0:
+        return
+    # On Windows 11 with system-managed pagefile and generous physical RAM (>= 8 GiB free),
+    # allow standard (< 448³) loads down to 2560 MiB commit headroom with a clear warning.
+    eff_floor = min_commit_free_mb
+    if min_commit_free_mb <= 4096.0 and ram_free >= 8192.0:
+        eff_floor = 2560.0
+        if commit_free < min_commit_free_mb:
+            print(
+                f"[worker] WARNING: Windows commit headroom is tight ({commit_free:.0f} MiB free / "
+                f"{commit_limit:.0f} MiB limit), proceeding because {ram_free:.0f} MiB physical RAM "
+                f"is free (floor {eff_floor:.0f} MiB).",
+                file=sys.stderr,
+                flush=True,
+            )
+    if commit_free < eff_floor:
         raise _InsufficientMemoryError(
             f"Insufficient Windows committed memory ({commit_free:.0f} MiB free of "
-            f"{commit_limit:.0f} MiB limit; need >= {min_commit_free_mb:.0f} MiB). "
+            f"{commit_limit:.0f} MiB limit; need >= {eff_floor:.0f} MiB; RAM free={ram_free:.0f} MiB). "
             "Reduce octree resolution, enable Low-VRAM offload, or close background apps."
         )
 

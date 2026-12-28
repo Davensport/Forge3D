@@ -333,6 +333,31 @@ class RenderPlaceholderParams(BaseModel):
     resolution: int = Field(default=512, ge=128, le=4096)
 
 
+class ModularReconstructParams(BaseModel):
+    source_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    output_blend_path: str = ""
+    asset_name: str = "Asset"
+    candidates: list[dict[str, Any]] | None = None
+    triangle_budgets: dict[str, int] | None = None
+    texture_library_dir: str = ""
+
+
+class BuildReusedWheelSecondaryParams(BaseModel):
+    wheel_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    output_blend_path: str = ""
+    asset_name: str = "Secondary_Rack_Cart"
+    wheel_scale: float = Field(default=0.85, gt=0.1, le=5.0)
+
+
+class ExportExplodedOrPosedPreviewParams(BaseModel):
+    input_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    explode_factor: float = Field(default=0.0, ge=0.0, le=2.0)
+    articulation_value: float = Field(default=0.0, ge=-2.0, le=2.0)
+
+
 class ToolDefinition(BaseModel):
     name: str
     category: ToolCategory
@@ -1005,6 +1030,48 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Attach R3-C extremities onto a facial-rigged character blend, unifying FacialRig and ExtremityRig into one CharacterRig GLB.",
             phase_target="R3-E",
             params_model=AttachExtremitiesToCharacterBlendParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_wheeled_assembly",
+            category=ToolCategory.GEOMETRY,
+            description="Reconstruct wheeled vehicle into independent cargo body, frame, axle, handles, and instanced open-spoked wheels with Socket_* empties.",
+            phase_target="Modular",
+            params_model=ModularReconstructParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_workbench_assembly",
+            category=ToolCategory.GEOMETRY,
+            description="Reconstruct multi-deck workbench with hollow drawer bays, sliding drawers, glass+liquid potion bottles, mortar, spellbook, candleholder & scroll.",
+            phase_target="Modular",
+            params_model=ModularReconstructParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_weapon_assembly",
+            category=ToolCategory.GEOMETRY,
+            description="Reconstruct elongated weapon into independent straight blade, symmetric crossguard, faceted gemstone, wrapped grip, pommel & equipment socket.",
+            phase_target="Modular",
+            params_model=ModularReconstructParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_stacked_prop_assembly",
+            category=ToolCategory.GEOMETRY,
+            description="Non-destructively split a stacked prop along its detected vertical waist with capped interfaces and Socket_* mount.",
+            phase_target="Modular",
+            params_model=ModularReconstructParams,
+        ),
+        ToolDefinition(
+            name="build_reused_wheel_secondary_assembly",
+            category=ToolCategory.PROJECT,
+            description="Build a secondary 2-wheel hand-truck reusing a saved ComponentLibrary wheel GLB (zero AI inference).",
+            phase_target="Modular",
+            params_model=BuildReusedWheelSecondaryParams,
+        ),
+        ToolDefinition(
+            name="export_exploded_or_posed_preview",
+            category=ToolCategory.INSPECTION,
+            description="Export an exploded or articulated preview GLB from any modular multi-node GLB.",
+            phase_target="Modular",
+            params_model=ExportExplodedOrPosedPreviewParams,
         ),
     ]
     for t in active_tools:

@@ -1,4 +1,4 @@
-"""Asset Library page: browse project assets and read-only default export folder (e.g. H:\\Blender Assets)."""
+"""Asset Library page: project/export files + Reusable Modular Component Library."""
 
 from __future__ import annotations
 
@@ -6,16 +6,20 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from forge3d.components.library import ComponentLibraryManager
+from forge3d.components.schemas import LibraryComponentMetadata
 from forge3d.config.settings import AppSettings
 from forge3d.project.manager import ProjectManager
 
@@ -25,19 +29,23 @@ ASSET_EXTS = {".glb", ".gltf", ".obj", ".stl", ".fbx", ".blend"}
 class AssetLibraryPage(QWidget):
     load_in_viewport_requested = Signal(str)
     import_copy_requested = Signal(str)
+    insert_library_component_requested = Signal(str)  # entry_id
+    export_library_component_requested = Signal(str, str)  # entry_id, dest_path
 
     def __init__(self, settings: AppSettings, parent=None) -> None:
         super().__init__(parent)
         self.settings = settings
         self._project: ProjectManager | None = None
         self._paths: list[Path] = []
+        self._lib_entries: list[LibraryComponentMetadata] = []
+        self._lib = ComponentLibraryManager()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
         hdr = QHBoxLayout()
-        title = QLabel("Asset Library")
+        title = QLabel("Asset & Component Library")
         title.setObjectName("pageTitle")
         hdr.addWidget(title)
         hdr.addStretch(1)
@@ -46,12 +54,23 @@ class AssetLibraryPage(QWidget):
         hdr.addWidget(refresh_b)
         root.addLayout(hdr)
 
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            "QTabWidget::pane { background: #1A1D23; border: 1px solid #2E343D; }"
+            "QTabBar::tab { background: #23272D; color: #C5CDD8; padding: 6px 14px; border: 1px solid #2E343D; }"
+            "QTabBar::tab:selected { background: #2C333E; color: #FFFFFF; border-bottom-color: #2C333E; }"
+        )
+
+        # --- Tab 1: Existing Project & Export Files ---
+        files_tab = QWidget()
+        fv = QVBoxLayout(files_tab)
+        fv.setContentsMargins(6, 8, 6, 6)
         note = QLabel(
             "External library folders (such as H:\\Blender Assets) are read-only here. "
             "Forge3D never overwrites existing user assets."
         )
         note.setObjectName("muted")
-        root.addWidget(note)
+        fv.addWidget(note)
 
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["File", "Source", "Size", "Path"])
@@ -61,7 +80,7 @@ class AssetLibraryPage(QWidget):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
-        root.addWidget(self.table, 1)
+        fv.addWidget(self.table, 1)
 
         btns = QHBoxLayout()
         view_b = QPushButton("Preview in Viewport")
@@ -72,7 +91,47 @@ class AssetLibraryPage(QWidget):
         btns.addWidget(view_b)
         btns.addWidget(copy_b)
         btns.addStretch(1)
-        root.addLayout(btns)
+        fv.addLayout(btns)
+        self.tabs.addTab(files_tab, "Project & Export Files")
+
+        # --- Tab 2: Reusable Modular Components ---
+        comp_tab = QWidget()
+        cv = QVBoxLayout(comp_tab)
+        cv.setContentsMargins(6, 8, 6, 6)
+        cnote = QLabel(
+            f"Shared reusable component store: {self._lib.root}  "
+            "(Inserting deep-copies the mesh; originals remain immutable)."
+        )
+        cnote.setObjectName("muted")
+        cv.addWidget(cnote)
+
+        self.comp_table = QTableWidget(0, 6)
+        self.comp_table.setHorizontalHeaderLabels(
+            ["Name", "Category", "Role", "Tris", "Articulation", "Provenance"]
+        )
+        self.comp_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.comp_table.verticalHeader().setVisible(False)
+        self.comp_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.comp_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.comp_table.setAlternatingRowColors(True)
+        cv.addWidget(self.comp_table, 1)
+
+        cbtns = QHBoxLayout()
+        self.comp_preview_btn = QPushButton("Preview in Viewport")
+        self.comp_preview_btn.setObjectName("primaryBtn")
+        self.comp_insert_btn = QPushButton("Insert into Current Project")
+        self.comp_export_btn = QPushButton("Export Standalone GLB…")
+        self.comp_preview_btn.clicked.connect(self._on_preview_component)
+        self.comp_insert_btn.clicked.connect(self._on_insert_component)
+        self.comp_export_btn.clicked.connect(self._on_export_component)
+        cbtns.addWidget(self.comp_preview_btn)
+        cbtns.addWidget(self.comp_insert_btn)
+        cbtns.addWidget(self.comp_export_btn)
+        cbtns.addStretch(1)
+        cv.addLayout(cbtns)
+        self.tabs.addTab(comp_tab, "Reusable Components")
+
+        root.addWidget(self.tabs, 1)
 
     def set_project(self, project: ProjectManager | None) -> None:
         self._project = project
@@ -101,10 +160,27 @@ class AssetLibraryPage(QWidget):
             item.setToolTip(str(p))
             self.table.setItem(r, 3, item)
 
+        # Refresh Reusable Components table
+        self._lib_entries = self._lib.list_components()
+        self.comp_table.setRowCount(len(self._lib_entries))
+        for r, meta in enumerate(self._lib_entries):
+            self.comp_table.setItem(r, 0, QTableWidgetItem(meta.name))
+            self.comp_table.setItem(r, 1, QTableWidgetItem(meta.category))
+            self.comp_table.setItem(r, 2, QTableWidgetItem(meta.role_tag))
+            self.comp_table.setItem(r, 3, QTableWidgetItem(f"{meta.triangle_count:,}"))
+            self.comp_table.setItem(r, 4, QTableWidgetItem(meta.articulation.articulation_type))
+            self.comp_table.setItem(r, 5, QTableWidgetItem(meta.provenance))
+
     def _selected_path(self) -> Path | None:
         row = self.table.currentRow()
         if 0 <= row < len(self._paths):
             return self._paths[row]
+        return None
+
+    def _selected_component(self) -> LibraryComponentMetadata | None:
+        row = self.comp_table.currentRow()
+        if 0 <= row < len(self._lib_entries):
+            return self._lib_entries[row]
         return None
 
     def _on_preview(self) -> None:
@@ -116,3 +192,31 @@ class AssetLibraryPage(QWidget):
         p = self._selected_path()
         if p:
             self.import_copy_requested.emit(str(p))
+
+    def _on_preview_component(self) -> None:
+        meta = self._selected_component()
+        if meta is None:
+            return
+        try:
+            mp = self._lib.resolve_mesh_path(meta.entry_id)
+            self.load_in_viewport_requested.emit(str(mp))
+        except Exception:
+            pass
+
+    def _on_insert_component(self) -> None:
+        meta = self._selected_component()
+        if meta is not None:
+            self.insert_library_component_requested.emit(meta.entry_id)
+
+    def _on_export_component(self) -> None:
+        meta = self._selected_component()
+        if meta is None:
+            return
+        dst, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Reusable Component",
+            str(Path(self.settings.default_export_dir) / f"{meta.name.replace(' ', '_')}.glb"),
+            "GLB Files (*.glb)",
+        )
+        if dst:
+            self.export_library_component_requested.emit(meta.entry_id, dst)

@@ -79,6 +79,9 @@ class AssetWorkflowConfig(BaseModel):
     run_id: str = ""
     asset_name: str = "ForgeAsset"
     asset_category: AssetCategory = AssetCategory.CUSTOM
+    generation_mode: Literal["standard", "hybrid", "modular"] = "standard"
+    enable_auto_component_detection: bool = True
+    component_overrides: list[dict[str, Any]] = Field(default_factory=list)
     art_style: str = "stylized_realistic"
     species_hint: str = "auto"
     quality_preset: GenerationQualityPreset = GenerationQualityPreset.BALANCED
@@ -127,6 +130,10 @@ class AssetWorkflowManifest(BaseModel):
     texturing_cache_key: str = ""
     reference_utilization: dict[str, Any] = Field(default_factory=dict)
     texture_quality_report: dict[str, Any] = Field(default_factory=dict)
+    modular_detection_report: dict[str, Any] = Field(default_factory=dict)
+    modular_assembly_summary: dict[str, Any] = Field(default_factory=dict)
+    modular_verification: dict[str, Any] = Field(default_factory=dict)
+    companion_metadata_path: str = ""
     godot_verification: dict[str, Any] = Field(default_factory=dict)
     completed: bool = False
     failed_stage: str = ""
@@ -832,6 +839,62 @@ class AssetWorkflowRunner:
                         logger.info("Texture QC auto-correction [%s]: %s (%.2f%%)", c_item.get("code"), c_item.get("description"), float(c_item.get("affected_pct", 0.0)))
                         _record_op("texture_qc_fix", "ok", f"[{c_item.get('code')}] {c_item.get('description')}")
                 _snap("after_bake_texture")
+                save_workflow_manifest(run_dir, manifest)
+
+            # --- Optional Hybrid / Modular Component Reconstruction ---
+            if config.generation_mode in ("hybrid", "modular"):
+                _check_cancel()
+                t_mod = time.perf_counter()
+                _emit("export", 0.88, f"Running {config.generation_mode} component identification & modular reconstruction…")
+                from forge3d.components.modular_reconstructor import run_modular_reconstruction
+
+                try:
+                    mod_res = run_modular_reconstruction(
+                        _ensure_blender(),
+                        manifest.active_working_glb,
+                        run_dir / "modular_assembly",
+                        asset_name=config.asset_name,
+                        asset_category=config.asset_category,
+                        generation_mode=config.generation_mode,
+                        target_triangles=int(config.target_triangles),
+                        project=project,
+                        user_overrides=config.component_overrides or None,
+                        force_stacked_split=(config.generation_mode == "modular"),
+                        progress_cb=lambda msg, p: _emit("export", 0.88 + 0.05 * float(p), msg),
+                    )
+                    manifest.modular_detection_report = dict(mod_res.get("detection_report") or {})
+                    if not mod_res.get("skipped_modular") and mod_res.get("modular_glb_path"):
+                        manifest.active_working_glb = str(mod_res["modular_glb_path"])
+                        if mod_res.get("editable_blend_path"):
+                            manifest.editable_blend = str(mod_res["editable_blend_path"])
+                        manifest.companion_metadata_path = str(mod_res.get("companion_metadata_path") or "")
+                        manifest.modular_verification = dict(mod_res.get("spatial_validation") or {})
+                        manifest.modular_assembly_summary = {
+                            "detected_archetype": mod_res.get("detected_archetype"),
+                            "assembly_id": mod_res.get("assembly_id"),
+                            "blender_report": mod_res.get("blender_report") or {},
+                            "elapsed_seconds": round(time.perf_counter() - t_mod, 2),
+                        }
+                        _record_op(
+                            "modular_reconstruct",
+                            "ok" if mod_res.get("ok") else "warning",
+                            f"{mod_res.get('detected_archetype')}: "
+                            f"{(mod_res.get('spatial_validation') or {}).get('mesh_node_count', 0)} nodes, "
+                            f"ok={mod_res.get('ok')}",
+                            time.perf_counter() - t_mod,
+                        )
+                    else:
+                        manifest.modular_assembly_summary = {
+                            "skipped_modular": True,
+                            "reason": mod_res.get("reason", ""),
+                        }
+                        _record_op("modular_reconstruct", "ok", f"Kept Standard: {mod_res.get('reason', '')}", time.perf_counter() - t_mod)
+                except Exception as exc:
+                    # Non-destructive guarantee: NEVER sacrifice a successful base mesh!
+                    logger.warning("Modular reconstruction failed; preserving Standard mesh: %s", exc)
+                    manifest.modular_assembly_summary = {"skipped_modular": True, "error": str(exc)}
+                    _record_op("modular_reconstruct", "warning", f"Preserved Standard mesh after error: {exc}", time.perf_counter() - t_mod)
+                _snap("after_modular_reconstruct")
                 save_workflow_manifest(run_dir, manifest)
 
             # --- Stage 7: Safe Non-Overwriting GLB Export ---

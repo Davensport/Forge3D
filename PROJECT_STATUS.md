@@ -370,4 +370,4 @@
 
 ## Next Gate
 
-**Consolidated R3 & Early Desktop App Workflow are complete.** Launch Forge3D with `.\launch_forge3d.ps1` to run a fresh project on a previously unseen reference asset, and review `H:\Forge3D\Evaluation\r3_consolidated_v01\sheets\*.png`, `H:\Forge3D\Evaluation\r3_consolidated_v01\r3_hero_movement_demo.gif`, and `H:\Forge3D\GodotShowcase_R3E\Launch_R3E_Showcase.bat`. Do **NOT** download unapproved models, install packages, extend frozen Phase 4/3E systems, or start R7 Texture Studio UI without approval.
+**Current Gate**: **Universal Modular Generation, Component Reconstruction, Assembly & Articulation Complete (2026-12-27)** — ready for user visual review (`H:\Forge3D\Evaluation\modular_v01\sheets\*.png`, `H:\Forge3D\GodotShowcase_Modular\Launch_Modular_Showcase.bat`). Launch Forge3D with `.\launch_forge3d.ps1` (`Pipeline` tab `Gen Mode: Hybrid` / `Modular`, `Components` tab, `Asset Library → Reusable Components`). Do **NOT** download unapproved models, install packages, extend frozen Phase 4/3E systems, or start R7 Texture Studio UI without approval.

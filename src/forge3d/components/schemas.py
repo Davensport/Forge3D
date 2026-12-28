@@ -42,6 +42,154 @@ RegionMetadataProvenance = Literal[
     "user_configured",
     "future_ai_segmentation",
 ]
+GenerationMode = Literal["standard", "hybrid", "modular"]
+ComponentGenerationMethod = Literal[
+    "ai_full_mesh",
+    "ai_regional_4view",
+    "procedural_parametric",
+    "geometric_fit",
+    "mesh_extraction",
+    "template_reconstruct",
+    "symmetric_instance",
+    "library_reuse",
+]
+IdentificationProvenance = Literal[
+    "automatic_detected",
+    "inferred",
+    "user_defined",
+    "project_metadata",
+    "procedural_generated",
+    "library_reused",
+    "developer_eval_override",
+]
+RelationshipKind = Literal[
+    "parent_child",
+    "static_attachment",
+    "rigid_socket",
+    "rotational_axle",
+    "hinge",
+    "linear_slide",
+    "removable",
+    "equipment_attachment",
+    "repeated_instance",
+    "symmetrical_counterpart",
+    "surface_supported",
+    "detachable",
+]
+
+
+class ArticulationSpec(BaseModel):
+    """Engine-agnostic articulation and detachment metadata (exported alongside GLB)."""
+
+    articulation_type: Literal[
+        "none",
+        "rotational_axle",
+        "hinge",
+        "linear_slide",
+        "removable",
+        "equipment_grip",
+    ] = "none"
+    axis_blender: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0], min_length=3, max_length=3)
+    pivot_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    rest_value: float = 0.0
+    min_limit: float = 0.0
+    max_limit: float = 0.0
+    continuous_rotation: bool = False
+    wheel_radius: float = Field(default=0.0, ge=0.0)
+    physics_detachable: bool = False
+    companion_notes: str = ""
+
+
+class ComponentMaterialProfile(BaseModel):
+    """Reusable per-component material profile (incl. glass, liquid, gem & emissive)."""
+
+    material_kind: Literal[
+        "auto_pbr",
+        "wood",
+        "forged_iron",
+        "brushed_steel",
+        "brass_gold",
+        "leather",
+        "stone",
+        "parchment",
+        "glass_transparent",
+        "liquid_colored",
+        "gemstone_faceted",
+        "emissive_flame",
+        "custom",
+    ] = "auto_pbr"
+    base_color_rgb: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    roughness: float | None = Field(default=None, ge=0.0, le=1.0)
+    metallic: float | None = Field(default=None, ge=0.0, le=1.0)
+    transmission: float = Field(default=0.0, ge=0.0, le=1.0)
+    alpha: float = Field(default=1.0, ge=0.0, le=1.0)
+    ior: float = Field(default=1.5, ge=1.0, le=3.0)
+    emission_rgb: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    emission_strength: float = Field(default=0.0, ge=0.0, le=50.0)
+    shared_material_id: str = ""
+
+
+class DetectedComponentCandidate(BaseModel):
+    """Logical component candidate produced by universal detection or user override."""
+
+    candidate_key: str
+    name: str
+    role_tag: str
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    provenance: IdentificationProvenance = "automatic_detected"
+    evidence: list[str] = Field(default_factory=list)
+    bounds_min_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    bounds_max_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    pivot_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    relationship_kind: RelationshipKind = "static_attachment"
+    parent_key: str = ""
+    articulation: ArticulationSpec = Field(default_factory=ArticulationSpec)
+    suggested_method: ComponentGenerationMethod = "mesh_extraction"
+    material_profile: ComponentMaterialProfile = Field(default_factory=ComponentMaterialProfile)
+    symmetry_pair_key: str = ""
+    extra_params: dict[str, Any] = Field(default_factory=dict)
+    selected_for_reconstruction: bool = True
+
+
+class ComponentDetectionReport(BaseModel):
+    """Summary of automatic + user-override component identification for one mesh."""
+
+    source_mesh_path: str
+    recommended_mode: GenerationMode = "standard"
+    recommendation_reason: str = ""
+    detected_archetype: str = "compact_static_prop"
+    mesh_bounds_min: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    mesh_bounds_max: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    connected_island_count: int = 1
+    bilateral_symmetry_score: float = 0.0
+    candidates: list[DetectedComponentCandidate] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    elapsed_seconds: float = 0.0
+
+
+class LibraryComponentMetadata(BaseModel):
+    """Metadata stored alongside an immutable reusable component in ComponentLibrary."""
+
+    entry_id: str = Field(default_factory=lambda: new_id("libcomp"))
+    name: str
+    category: str = AssetCategory.PROP.value
+    role_tag: str = "custom"
+    provenance: IdentificationProvenance = "procedural_generated"
+    dimensions_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    triangle_count: int = 0
+    vertex_count: int = 0
+    materials: list[str] = Field(default_factory=list)
+    attachment_points: list[dict[str, Any]] = Field(default_factory=list)
+    pivot_blender: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    compatible_relationships: list[RelationshipKind] = Field(default_factory=list)
+    articulation: ArticulationSpec = Field(default_factory=ArticulationSpec)
+    generation_params: dict[str, Any] = Field(default_factory=dict)
+    version: str = "1.0.0"
+    source_sha256: str = ""
+    mesh_rel_path: str = "component.glb"
+    thumbnail_rel_path: str = ""
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
 
 
 class RegionalGeometryBudget(BaseModel):
@@ -280,6 +428,16 @@ class ComponentNode(BaseModel):
     geometry_budget: RegionalGeometryBudget | None = None
     rigging_readiness: AnatomicalRiggingReadiness | None = None
     downstream_cache_version: str = ""
+    # Universal modular generation, articulation & library reuse metadata
+    generation_method: ComponentGenerationMethod | None = None
+    identification_provenance: IdentificationProvenance = "project_metadata"
+    confidence_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    relationship_kind: RelationshipKind = "static_attachment"
+    articulation: ArticulationSpec | None = None
+    material_profile: ComponentMaterialProfile | None = None
+    instance_of_component_id: str | None = None
+    library_source_id: str | None = None
+    triangle_budget_allocated: int | None = None
     variant_group: str | None = None
     active_variant_id: str | None = None
     visible: bool = True
@@ -461,5 +619,7 @@ class AssemblyGraph(BaseModel):
     assembled_master_rel_path: str | None = None
     assembled_master_sha256: str | None = None
     assembled_polygon_count: int = 0
+    generation_mode: GenerationMode = "standard"
+    detection_report: ComponentDetectionReport | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
