@@ -126,22 +126,124 @@ def _border_connected_foreground_mask(
     return fg
 
 
+def _exclude_interior_background_holes(
+    rgb: np.ndarray,
+    fg: np.ndarray,
+    bg_rgb: np.ndarray,
+    *,
+    lab_tol: float = 15.0,
+    rgb_tol: float = 24.0,
+    is_rgba_cutout: bool = False,
+) -> np.ndarray:
+    """Remove enclosed flat background holes (e.g. gaps between spokes/handles) inside `fg`.
+
+    Uses strict variance and boundary-contrast guards so legitimate bright object interiors
+    (parchment, painted white cloth, silver highlights, eyes, specular glints) are preserved.
+    """
+    if not fg.any():
+        return fg
+    h, w = fg.shape
+    fg_area = float(int(np.sum(fg)))
+    rgb_f = rgb.astype(np.float32) / 255.0
+    lab = cv2.cvtColor(rgb_f, cv2.COLOR_RGB2LAB)
+    bg_lab = cv2.cvtColor((np.asarray(bg_rgb, dtype=np.float32) / 255.0).reshape(1, 1, 3), cv2.COLOR_RGB2LAB)[0, 0]
+
+    lab_dist = np.linalg.norm(lab - bg_lab[None, None, :], axis=2)
+    rgb_dist = np.linalg.norm(rgb.astype(np.float32) - np.asarray(bg_rgb, dtype=np.float32)[None, None, :], axis=2)
+
+    if is_rgba_cutout:
+        # On RGBA cutouts, only strip pure flat opaque near-white background holes
+        cand = fg & (np.min(rgb, axis=2) >= 242) & (lab_dist <= min(lab_tol, 12.0))
+        max_std = 6.0
+        min_edge_de = 22.0
+    else:
+        cand = fg & (lab_dist <= float(lab_tol)) & (rgb_dist <= float(rgb_tol))
+        max_std = 10.5
+        min_edge_de = 18.0
+
+    if not cand.any():
+        return fg
+
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=4)
+    if n_cc <= 1:
+        return fg
+
+    out_fg = fg.copy()
+    ker_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    for ci in range(1, n_cc):
+        area = int(stats[ci, cv2.CC_STAT_AREA])
+        if area < 16 or area > fg_area * 0.45:
+            continue
+        x0 = int(stats[ci, cv2.CC_STAT_LEFT])
+        y0 = int(stats[ci, cv2.CC_STAT_TOP])
+        bw = int(stats[ci, cv2.CC_STAT_WIDTH])
+        bh = int(stats[ci, cv2.CC_STAT_HEIGHT])
+        # Skip components touching the outer image border (already handled by border flood fill)
+        if x0 <= 0 or y0 <= 0 or (x0 + bw) >= w or (y0 + bh) >= h:
+            continue
+        # Crop ROI with margin for fast per-component variance & ring contrast measurement
+        pad = 6
+        rx0, ry0 = max(0, x0 - pad), max(0, y0 - pad)
+        rx1, ry1 = min(w, x0 + bw + pad), min(h, y0 + bh + pad)
+        comp_roi = labels[ry0:ry1, rx0:rx1] == ci
+        rgb_roi = rgb[ry0:ry1, rx0:rx1]
+        comp_std = float(np.mean(np.std(rgb_roi[comp_roi].astype(np.float32), axis=0)))
+        if comp_std >= max_std:
+            continue
+        fg_roi = fg[ry0:ry1, rx0:rx1]
+        dil = cv2.dilate(comp_roi.astype(np.uint8), ker_ring, iterations=1) > 0
+        ring = dil & (~comp_roi) & fg_roi & (~cand[ry0:ry1, rx0:rx1])
+        if int(np.sum(ring)) < 12:
+            continue
+        lab_roi = lab[ry0:ry1, rx0:rx1]
+        ring_lab = np.median(lab_roi[ring], axis=0)
+        hole_lab = np.median(lab_roi[comp_roi], axis=0)
+        edge_de = float(np.linalg.norm(ring_lab - hole_lab))
+        if edge_de >= min_edge_de:
+            out_fg[ry0:ry1, rx0:rx1][comp_roi] = False
+    return out_fg
+
+
 def extract_reference_foreground(
     img_path: str | Path,
     *,
     erode_px: int = 3,
     alpha_threshold: int = 128,
+    exclude_interior_bg_holes: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (rgb_u8, fg_mask_bool, eroded_fg_mask_bool) supporting RGBA & border-flood RGB."""
+    """Return (rgb_u8, fg_mask_bool, eroded_fg_mask_bool) supporting RGBA & border-flood RGB.
+
+    By default (`exclude_interior_bg_holes=False`), preserves enclosed white interior details
+    (e.g., white decals, eyes, emblems). Callers handling perforated opaque RGB assets (e.g.,
+    spoked wheels, handles, grates, or MV-Adapter conditioning) can pass
+    `exclude_interior_bg_holes=True` to strip enclosed background openings before erosion.
+    """
     with Image.open(img_path) as im:
         rgba = np.asarray(im.convert("RGBA"))
     rgb = rgba[:, :, :3].copy()
     alpha = rgba[:, :, 3]
-    if int(alpha.min()) < 245:
+    h, w = rgb.shape[:2]
+    b = max(2, min(8, min(h, w) // 16))
+    border_samples = np.concatenate([
+        rgb[:b, :].reshape(-1, 3),
+        rgb[-b:, :].reshape(-1, 3),
+        rgb[:, :b].reshape(-1, 3),
+        rgb[:, -b:].reshape(-1, 3),
+    ], axis=0).astype(np.float32)
+    bg_rgb = np.median(border_samples, axis=0)
+
+    is_rgba_cutout = int(alpha.min()) < 245
+    if is_rgba_cutout:
         fg = alpha >= int(alpha_threshold)
+        if exclude_interior_bg_holes:
+            # Determine dominant transparent-adjacent/white background color safely
+            hole_bg = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+            fg = _exclude_interior_background_holes(rgb, fg, hole_bg, is_rgba_cutout=True)
     else:
         # Opaque RGB: border-connected Lab+RGB flood fill preserves white object interiors!
         fg = _border_connected_foreground_mask(rgb, lab_tol=16.0, rgb_tol=26.0)
+        if exclude_interior_bg_holes:
+            fg = _exclude_interior_background_holes(rgb, fg, bg_rgb, is_rgba_cutout=False)
 
     # Keep only meaningful foreground components (remove stray alpha/border specks)
     n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
@@ -708,6 +810,7 @@ def _project_domain_views(
         ref_rgb_raw, ref_fg, ref_eroded = extract_reference_foreground(
             vspec.image_path,
             erode_px=config.silhouette_erode_px,
+            exclude_interior_bg_holes=True,
         )
         ref_rgb_u8 = delight_reference_image(
             ref_rgb_raw,
@@ -876,7 +979,11 @@ def _project_domain_views(
             np.clip(np.round(rx_k).astype(np.int32), 0, rw - 1),
         ].astype(np.float32)
         ang_w = np.power(np.clip(ndotv[kept_px_idx], 0.0, 1.0), float(config.angle_power))
-        snap_w = np.where(use_snap, np.exp(-d_fg[keep_local] / 2.5) * 0.14, 1.0).astype(np.float32)
+        d_fg_kept = d_fg[keep_local]
+        snap_w = np.where(use_snap, np.exp(-d_fg_kept / 2.5) * 0.14, 1.0).astype(np.float32)
+        # Extra grazing-angle penalty near background / interior-hole rims (prevents spoke-side white bleed)
+        grazing_rim = use_snap & (ndotv[kept_px_idx] < 0.30)
+        snap_w = np.where(grazing_rim, snap_w * 0.15, snap_w).astype(np.float32)
         w_k = (ang_w * edge_w[kept_px_idx] * snap_w * float(vspec.weight_multiplier)).astype(np.float32)
         score_k = (
             np.clip(ndotv[kept_px_idx], 0.0, 1.0)

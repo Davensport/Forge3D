@@ -42,7 +42,21 @@ RegionMetadataProvenance = Literal[
     "user_configured",
     "future_ai_segmentation",
 ]
-GenerationMode = Literal["standard", "draft_modular", "hybrid", "modular"]
+GenerationMode = Literal["standard", "draft_modular", "hybrid", "modular", "autonomous_component_first"]
+ConstructionDetailLevel = Literal["basic", "functional", "detailed", "maximum"]
+QualityPriority = Literal["visual_fidelity", "balanced", "strict_budget"]
+ComponentStrategyKind = Literal[
+    "independent_ai",
+    "procedural_precision",
+    "parametric_component",
+    "reference_reconstruct",
+    "symmetry_replication",
+    "instanced_repetition",
+    "library_reuse",
+    "selective_extraction",
+    "hybrid_ai_procedural",
+    "user_replacement",
+]
 ReconstructionStrategy = Literal[
     "preserve",
     "extract_and_repair",
@@ -179,6 +193,97 @@ class ComponentDetectionReport(BaseModel):
     elapsed_seconds: float = 0.0
 
 
+class SegmentedMaskInfo(BaseModel):
+    """Semantic mask & isolated cutout metadata for a single component in one reference view."""
+
+    view_slot: str
+    mask_rel_path: str = ""
+    cutout_rel_path: str = ""
+    preview_overlay_rel_path: str = ""
+    bbox_norm: list[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0, 1.0], min_length=4, max_length=4)
+    foreground_px: int = 0
+    hole_px: int = 0
+    occlusion_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    observed_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    inferred_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    method: str = "3d_depth_grabcut"
+
+
+class GeometricConstraintCheck(BaseModel):
+    """Single deterministic geometric or mechanical validation check."""
+
+    constraint_name: str
+    passed: bool
+    measured_value: float | int | str | None = None
+    threshold: str = ""
+    detail: str = ""
+
+
+class MechanicalValidationReport(BaseModel):
+    """Validation report for circularity, rotation, spoke openings, drawer clearance, or parent cleanliness."""
+
+    component_key: str
+    checks: list[GeometricConstraintCheck] = Field(default_factory=list)
+    circularity_rms: float | None = None
+    hub_center_offset: float | None = None
+    spoke_count_measured: int | None = None
+    angular_spacing_err_deg: float | None = None
+    open_spoke_gaps_verified: bool | None = None
+    wobble_max: float | None = None
+    rotation_clearance_min: float | None = None
+    passed: bool = True
+
+
+class ComponentHierarchySpec(BaseModel):
+    """Recursive hierarchical component decomposition tree node (max depth bounded)."""
+
+    key: str
+    name: str
+    role_tag: str
+    parent_key: str = ""
+    depth: int = Field(default=0, ge=0, le=5)
+    detail_tier: ConstructionDetailLevel = "detailed"
+    strategy: ComponentStrategyKind = "selective_extraction"
+    strategy_reason: str = ""
+    alternative_strategy: str = ""
+    fallback_history: list[str] = Field(default_factory=list)
+    instance_group: str = ""
+    instance_count: int = Field(default=1, ge=1)
+    symmetry_pair_key: str = ""
+    dimensions_est: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    dimensions_is_inferred: bool = True
+    triangle_budget: int = 0
+    texture_resolution: int = 1024
+    articulation: ArticulationSpec = Field(default_factory=ArticulationSpec)
+    material_profile: ComponentMaterialProfile = Field(default_factory=ComponentMaterialProfile)
+    reference_evidence: list[str] = Field(default_factory=list)
+    segmented_masks: list[SegmentedMaskInfo] = Field(default_factory=list)
+    confidence: float = Field(default=0.75, ge=0.0, le=1.0)
+    provenance: IdentificationProvenance = "automatic_detected"
+    modeled_geometry: bool = True
+    extra_params: dict[str, Any] = Field(default_factory=dict)
+    children: list["ComponentHierarchySpec"] = Field(default_factory=list)
+
+
+class ObjectUnderstandingPlan(BaseModel):
+    """Complete autonomous local object understanding & assembly plan."""
+
+    object_class: str = "object"
+    description: str = ""
+    archetype: str = "general_multi_component"
+    construction_detail: ConstructionDetailLevel = "detailed"
+    vlm_used: bool = False
+    vlm_model_id: str = ""
+    vlm_raw_summary: str = ""
+    root_components: list[ComponentHierarchySpec] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    d12_attribution: dict[str, list[str]] = Field(default_factory=dict)
+    unique_triangle_budget: int = 0
+    rendered_triangle_budget: int = 0
+    elapsed_seconds: float = 0.0
+
+
 class LibraryComponentMetadata(BaseModel):
     """Metadata stored alongside an immutable reusable component in ComponentLibrary."""
 
@@ -200,6 +305,12 @@ class LibraryComponentMetadata(BaseModel):
     source_sha256: str = ""
     mesh_rel_path: str = "component.glb"
     thumbnail_rel_path: str = ""
+    tags: list[str] = Field(default_factory=list)
+    variant_of_id: str = ""
+    variant_label: str = ""
+    version_history: list[dict[str, Any]] = Field(default_factory=list)
+    compatible_attachment_types: list[str] = Field(default_factory=list)
+    preview_images: list[str] = Field(default_factory=list)
     notes: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
 
@@ -457,6 +568,17 @@ class ComponentNode(BaseModel):
     triangle_budget_allocated: int | None = None
     variant_group: str | None = None
     active_variant_id: str | None = None
+    detail_level_override: ConstructionDetailLevel | None = None
+    modeled_geometry: bool = True
+    dimensions_blender: list[float] | None = None
+    dimensions_inferred: bool = True
+    segmented_masks: list[SegmentedMaskInfo] = Field(default_factory=list)
+    alternative_strategy: str = ""
+    fallback_history: list[str] = Field(default_factory=list)
+    generation_time_seconds: float = 0.0
+    mechanical_validation: MechanicalValidationReport | None = None
+    is_unique_override: bool = False
+    shared_definition_id: str = ""
     visible: bool = True
     isolated: bool = False
     status: ComponentStatus = "draft"

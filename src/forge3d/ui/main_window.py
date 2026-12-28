@@ -597,6 +597,11 @@ class MainWindow(QMainWindow):
         cp.regenerate_component_requested.connect(self._on_regenerate_component)
         cp.rollback_component_requested.connect(self._on_rollback_component)
         cp.compare_before_after_requested.connect(self._on_compare_before_after_modular)
+        cp.inspect_masks_requested.connect(self._on_inspect_component_masks)
+        cp.make_unique_requested.connect(self._on_make_component_unique)
+        cp.replace_all_matching_requested.connect(self._on_replace_all_matching_components)
+        cp.export_single_component_requested.connect(self._on_export_single_component_node)
+        cp.inspect_component_godot_requested.connect(self._on_inspect_component_in_godot)
         self.viewport_panel.viewport.surface_point_picked.connect(self._on_viewport_surface_point_picked)
 
         bp = self.bottom_panel
@@ -3029,6 +3034,10 @@ class MainWindow(QMainWindow):
             self._refresh_project_tables()
             if manifest.final_exported_glb and Path(manifest.final_exported_glb).exists():
                 self._load_asset_path(manifest.final_exported_glb)
+                try:
+                    self._init_component_workspace_for(Path(manifest.final_exported_glb))
+                except Exception as exc:
+                    logger.warning("Failed to reload component hierarchy after workflow: %s", exc)
             self.statusBar().showMessage(summary, 6000)
 
         def _err(err_msg: str, tb: str) -> None:
@@ -3450,6 +3459,134 @@ class MainWindow(QMainWindow):
         from forge3d.components.library import ComponentLibraryManager
         dst = ComponentLibraryManager().export_component_standalone(entry_id, dest_path)
         self.statusBar().showMessage(f"Exported reusable component to {dst.name}.", 4000)
+
+    def _on_inspect_component_masks(self, component_id: str) -> None:
+        if self._assembly_graph is None or component_id not in self._assembly_graph.nodes:
+            return
+        node = self._assembly_graph.nodes[component_id]
+        masks = [m for m in node.segmented_masks if m.preview_overlay_rel_path and Path(m.preview_overlay_rel_path).exists()]
+        if not masks:
+            QMessageBox.information(
+                self,
+                "No Segmentation Masks",
+                f"Component '{node.name}' does not have saved segmentation mask previews yet.\n"
+                "Run Autonomous Component-First to generate hole-preserving component masks.",
+            )
+            return
+        from PySide6.QtGui import QPixmap
+        from PySide6.QtWidgets import QDialog, QGridLayout
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Segmentation Masks — {node.name}")
+        dlg.resize(860, 620)
+        grid = QGridLayout(dlg)
+        for idx, m in enumerate(masks[:4]):
+            r, c = divmod(idx, 2)
+            lbl = QLabel()
+            pm = QPixmap(m.preview_overlay_rel_path).scaled(390, 260, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            lbl.setPixmap(pm)
+            lbl.setToolTip(f"{m.view_slot}: conf={m.confidence:.2f}, occ={m.occlusion_ratio:.2f}, holes={m.hole_px}px ({m.method})")
+            cap = QLabel(f"{m.view_slot.title()} | conf={m.confidence:.2f} | occ={m.occlusion_ratio:.0%} | holes={m.hole_px}px")
+            cap.setObjectName("muted")
+            box = QVBoxLayout()
+            box.addWidget(lbl)
+            box.addWidget(cap)
+            grid.addLayout(box, r, c)
+        dlg.exec()
+
+    def _on_make_component_unique(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        from forge3d.components.library import ComponentLibraryManager
+        node = ComponentLibraryManager().make_instance_unique(self.project, self._assembly_graph, component_id)
+        self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=True)
+        self.statusBar().showMessage(f"Made '{node.name}' unique (independent from linked siblings).", 4000)
+
+    def _on_replace_all_matching_components(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None or component_id not in self._assembly_graph.nodes:
+            return
+        from forge3d.components.library import ComponentLibraryManager
+        node = self._assembly_graph.nodes[component_id]
+        lib = ComponentLibraryManager()
+        entries = lib.list_components()
+        if not entries:
+            QMessageBox.information(self, "Library Empty", "Save a component to the Component Library first.")
+            return
+        labels = [f"{e.name} [{e.role_tag}] ({e.entry_id})" for e in entries]
+        choice, ok = QInputDialog.getItem(self, f"Replace All '{node.role_tag}' Instances", "Select library component:", labels, 0, False)
+        if not ok or not choice:
+            return
+        entry = entries[labels.index(choice)]
+        ids = lib.replace_matching_instances(entry.entry_id, self.project, self._assembly_graph, role_tag=node.role_tag)
+        self.right_panel.components_panel.set_assembly(self._assembly_graph, original_intact=True)
+        self.statusBar().showMessage(f"Replaced {len(ids)} matching '{node.role_tag}' instance(s) from '{entry.name}'.", 4500)
+
+    def _on_export_single_component_node(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None or component_id not in self._assembly_graph.nodes:
+            return
+        node = self._assembly_graph.nodes[component_id]
+        src_mesh = Path(self.project.root_dir) / node.active_mesh_rel_path if node.active_mesh_rel_path else None
+        if src_mesh is None or not src_mesh.exists():
+            QMessageBox.information(self, "No Mesh", f"No mesh bound to '{node.name}'.")
+            return
+        dst, _ = QFileDialog.getSaveFileName(self, f"Export Component — {node.name}", str(self.project.root_dir / "exports" / f"{node.name.replace(' ', '_')}.glb"), "GLB Files (*.glb)")
+        if not dst:
+            return
+        def _work():
+            from forge3d.blender.bridge import BlenderBridge
+            br = BlenderBridge()
+            br.launch_and_connect(Path(self.settings.blender_executable), BlenderMode.BACKGROUND)
+            try:
+                return br.execute_tool("extract_single_component_glb", {
+                    "assembly_path": str(src_mesh),
+                    "node_name_query": node.name.replace(" ", "_"),
+                    "output_glb_path": str(dst),
+                    "include_children": True,
+                    "recenter_to_origin": True,
+                }, timeout=120.0)
+            finally:
+                br.disconnect(graceful=True)
+        self._run_background_task(
+            f"Exporting {node.name}",
+            _work,
+            on_success=lambda res: self.statusBar().showMessage(f"Exported {node.name} ({res.get('triangles', 0):,} tris) -> {Path(dst).name}", 4500),
+        )
+
+    def _on_inspect_component_in_godot(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None or component_id not in self._assembly_graph.nodes:
+            return
+        node = self._assembly_graph.nodes[component_id]
+        src_mesh = Path(self.project.root_dir) / node.active_mesh_rel_path if node.active_mesh_rel_path else None
+        if src_mesh is None or not src_mesh.exists():
+            QMessageBox.information(self, "No Mesh", f"No mesh bound to '{node.name}'.")
+            return
+        godot_exe = self.settings.godot_executable
+        if not godot_exe or not Path(godot_exe).exists():
+            QMessageBox.information(self, "Godot Not Configured", "Configure Godot 4.7.2 in Settings.")
+            return
+        def _work():
+            from forge3d.blender.bridge import BlenderBridge
+            from forge3d.pipeline.asset_workflow import create_project_godot_preview
+            part_dir = self.project.root_dir / "components" / "godot_inspect"
+            part_dir.mkdir(parents=True, exist_ok=True)
+            part_glb = part_dir / f"{node.name.replace(' ', '_')}.glb"
+            br = BlenderBridge()
+            br.launch_and_connect(Path(self.settings.blender_executable), BlenderMode.BACKGROUND)
+            try:
+                br.execute_tool("extract_single_component_glb", {
+                    "assembly_path": str(src_mesh),
+                    "node_name_query": node.name.replace(" ", "_"),
+                    "output_glb_path": str(part_glb),
+                    "include_children": True,
+                    "recenter_to_origin": True,
+                }, timeout=120.0)
+            finally:
+                br.disconnect(graceful=True)
+            return create_project_godot_preview(part_glb, part_dir / "preview_proj", godot_exe, title=f"Inspect — {node.name}", launch=True)
+        self._run_background_task(
+            f"Inspecting {node.name} in Godot",
+            _work,
+            on_success=lambda _r: self.statusBar().showMessage(f"Opened '{node.name}' in Godot 4.7.2 PBR Inspector.", 4500),
+        )
 
     def _show_error(self, title: str, exc: Exception, tb_text: str = "") -> None:
         logger.error("%s: %s\n%s", title, exc, tb_text or traceback.format_exc())

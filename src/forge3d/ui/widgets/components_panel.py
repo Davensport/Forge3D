@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -182,6 +183,11 @@ class ComponentsPanel(QWidget):
     regenerate_component_requested = Signal(str, str)    # component_id, strategy
     rollback_component_requested = Signal(str)           # component_id
     compare_before_after_requested = Signal()
+    inspect_masks_requested = Signal(str)                # component_id
+    make_unique_requested = Signal(str)                  # component_id
+    replace_all_matching_requested = Signal(str)         # component_id
+    export_single_component_requested = Signal(str)      # component_id
+    inspect_component_godot_requested = Signal(str)      # component_id
 
     def __init__(self, settings: AppSettings | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -227,9 +233,13 @@ class ComponentsPanel(QWidget):
         hv.setSpacing(5)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Part", "Mode", "Status"])
-        self.tree.setColumnWidth(0, 155)
-        self.tree.setColumnWidth(1, 70)
-        self.tree.setMaximumHeight(145)
+        self.tree.setIndentation(11)
+        self.tree.setColumnWidth(1, 56)
+        self.tree.setColumnWidth(2, 54)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.setMinimumHeight(145)
+        self.tree.setMaximumHeight(215)
         self.tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
         hv.addWidget(self.tree)
 
@@ -800,6 +810,23 @@ class ComponentsPanel(QWidget):
         lib_row.addWidget(self.replace_lib_btn, 1)
         mv.addLayout(lib_row)
 
+        cf_row = QHBoxLayout()
+        cf_row.setSpacing(3)
+        self.inspect_masks_btn = QPushButton("Masks…")
+        self.make_unique_btn = QPushButton("Make Unique")
+        self.replace_all_btn = QPushButton("Replace All")
+        self.export_part_btn = QPushButton("Export Part")
+        self.godot_part_btn = QPushButton("Godot PBR")
+        for b in (self.inspect_masks_btn, self.make_unique_btn, self.replace_all_btn, self.export_part_btn, self.godot_part_btn):
+            b.setStyleSheet("padding:2px 4px; font-size:7.3pt;")
+            cf_row.addWidget(b)
+        self.inspect_masks_btn.clicked.connect(lambda: self._emit_selected(self.inspect_masks_requested))
+        self.make_unique_btn.clicked.connect(lambda: self._emit_selected(self.make_unique_requested))
+        self.replace_all_btn.clicked.connect(lambda: self._emit_selected(self.replace_all_matching_requested))
+        self.export_part_btn.clicked.connect(lambda: self._emit_selected(self.export_single_component_requested))
+        self.godot_part_btn.clicked.connect(lambda: self._emit_selected(self.inspect_component_godot_requested))
+        mv.addLayout(cf_row)
+
         self.modular_prov_lbl = QLabel("Provenance: — | Relationship: —")
         self.modular_prov_lbl.setObjectName("muted")
         self.modular_prov_lbl.setWordWrap(True)
@@ -852,30 +879,38 @@ class ComponentsPanel(QWidget):
                     "padding:2px 8px; font-size:7.6pt; color:#E05252;"
                 )
 
+            # Two-pass recursive hierarchy construction (supports ANY nesting depth!)
             item_map: dict[str, QTreeWidgetItem] = {}
-            root_node = graph.nodes.get(graph.root_component_id)
-            if root_node is not None:
-                vis_mark = "" if root_node.visible else " [hidden]"
-                ri = QTreeWidgetItem([f"{root_node.name}{vis_mark}", "root", root_node.status])
-                ri.setData(0, Qt.ItemDataRole.UserRole, root_node.component_id)
-                self.tree.addTopLevelItem(ri)
-                item_map[root_node.component_id] = ri
-
             for cid, node in graph.nodes.items():
-                if cid == graph.root_component_id:
-                    continue
                 vis_mark = " [isolated]" if node.isolated else ("" if node.visible else " [hidden]")
-                mode_lbl = "socket" if node.assembly_mode == "rigid_socket" else "seam"
-                ti = QTreeWidgetItem([f"{node.name}{vis_mark}", mode_lbl, node.status])
+                geom_mark = "" if node.modeled_geometry else " [tex]"
+                uniq_mark = " [unique]" if node.is_unique_override else ""
+                mode_lbl = "root" if cid == graph.root_component_id else (
+                    "inst" if node.shared_definition_id and not node.is_unique_override else (
+                        "socket" if node.assembly_mode == "rigid_socket" else "seam"
+                    )
+                )
+                ti = QTreeWidgetItem([f"{node.name}{vis_mark}{geom_mark}{uniq_mark}", mode_lbl, node.status])
                 ti.setData(0, Qt.ItemDataRole.UserRole, cid)
-                parent_item = item_map.get(node.parent_component_id or "")
-                if parent_item is not None:
-                    parent_item.addChild(ti)
-                else:
-                    self.tree.addTopLevelItem(ti)
                 item_map[cid] = ti
 
-            self.tree.expandAll()
+            for cid, node in graph.nodes.items():
+                ti = item_map[cid]
+                pid = node.parent_component_id or ""
+                if cid != graph.root_component_id and pid in item_map and pid != cid:
+                    item_map[pid].addChild(ti)
+                else:
+                    self.tree.addTopLevelItem(ti)
+
+            # Expand top 2 levels by default so nested spokes/rivets remain clean & navigable
+            for i in range(self.tree.topLevelItemCount()):
+                top = self.tree.topLevelItem(i)
+                if top is not None:
+                    top.setExpanded(True)
+                    for j in range(top.childCount()):
+                        ch = top.child(j)
+                        if ch is not None and ch.childCount() <= 8:
+                            ch.setExpanded(True)
             target_id = self._selected_component_id if self._selected_component_id in graph.nodes else graph.root_component_id
             if target_id in item_map:
                 self.tree.setCurrentItem(item_map[target_id])
@@ -1375,6 +1410,10 @@ class ComponentsPanel(QWidget):
         if self._selected_component_id:
             mk = str(self.mat_kind_combo.currentData() or "auto_pbr")
             self.assign_material_profile_requested.emit(self._selected_component_id, mk)
+
+    def _emit_selected(self, sig) -> None:
+        if self._selected_component_id:
+            sig.emit(self._selected_component_id)
 
     def _on_save_to_library(self) -> None:
         if self._selected_component_id:

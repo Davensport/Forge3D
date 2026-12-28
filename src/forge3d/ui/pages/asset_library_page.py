@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -69,7 +70,7 @@ class AssetLibraryPage(QWidget):
             "External library folders (such as H:\\Blender Assets) are read-only here. "
             "Forge3D never overwrites existing user assets."
         )
-        note.setObjectName("muted")
+        note.setStyleSheet("color: #A8B3C2; font-size: 12px;")
         fv.addWidget(note)
 
         _table_qss = (
@@ -110,13 +111,20 @@ class AssetLibraryPage(QWidget):
             f"Shared reusable component store: {self._lib.root}  "
             "(Inserting deep-copies the mesh; originals remain immutable)."
         )
-        cnote.setObjectName("muted")
+        cnote.setStyleSheet("color: #A8B3C2; font-size: 12px;")
         cv.addWidget(cnote)
 
-        self.comp_table = QTableWidget(0, 6)
+        search_row = QHBoxLayout()
+        self.comp_search_edit = QLineEdit()
+        self.comp_search_edit.setPlaceholderText("Search components, roles, tags, variants…")
+        self.comp_search_edit.textChanged.connect(self._refresh_component_table)
+        search_row.addWidget(self.comp_search_edit, 1)
+        cv.addLayout(search_row)
+
+        self.comp_table = QTableWidget(0, 7)
         self.comp_table.setStyleSheet(_table_qss)
         self.comp_table.setHorizontalHeaderLabels(
-            ["Name", "Category", "Role", "Tris", "Articulation", "Provenance"]
+            ["Name", "Category", "Role", "Tris", "Articulation", "Version / Variant", "Provenance"]
         )
         self.comp_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.comp_table.verticalHeader().setVisible(False)
@@ -170,15 +178,21 @@ class AssetLibraryPage(QWidget):
             self.table.setItem(r, 3, item)
 
         # Refresh Reusable Components table
-        self._lib_entries = self._lib.list_components()
+        self._refresh_component_table()
+
+    def _refresh_component_table(self) -> None:
+        q = self.comp_search_edit.text().strip() if hasattr(self, "comp_search_edit") else ""
+        self._lib_entries = self._lib.search_components(q) if q else self._lib.list_components()
         self.comp_table.setRowCount(len(self._lib_entries))
         for r, meta in enumerate(self._lib_entries):
+            vv = f"v{meta.version}" + (f" ({meta.variant_label})" if meta.variant_label else "")
             self.comp_table.setItem(r, 0, QTableWidgetItem(meta.name))
             self.comp_table.setItem(r, 1, QTableWidgetItem(meta.category))
             self.comp_table.setItem(r, 2, QTableWidgetItem(meta.role_tag))
             self.comp_table.setItem(r, 3, QTableWidgetItem(f"{meta.triangle_count:,}"))
             self.comp_table.setItem(r, 4, QTableWidgetItem(meta.articulation.articulation_type))
-            self.comp_table.setItem(r, 5, QTableWidgetItem(meta.provenance))
+            self.comp_table.setItem(r, 5, QTableWidgetItem(vv))
+            self.comp_table.setItem(r, 6, QTableWidgetItem(meta.provenance))
 
     def _selected_path(self) -> Path | None:
         row = self.table.currentRow()

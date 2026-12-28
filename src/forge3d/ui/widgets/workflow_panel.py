@@ -195,16 +195,32 @@ class WorkflowPanel(QWidget):
         self.gen_mode_combo = QComboBox()
         self.gen_mode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.gen_mode_combo.addItem("Standard (Single Mesh)", "standard")
-        self.gen_mode_combo.addItem("Fidelity Hybrid — Recommended (Preserve Detail + Modular)", "hybrid")
+        self.gen_mode_combo.addItem("Autonomous Component-First (Full Hierarchical Assembly)", "autonomous_component_first")
+        self.gen_mode_combo.addItem("Fidelity Hybrid (Preserve Detail + Modular)", "hybrid")
         self.gen_mode_combo.addItem("Draft Modular (Fast Primitive Prototype)", "draft_modular")
-        self.gen_mode_combo.addItem("Detailed Modular (Full Independent Assembly)", "modular")
+        self.gen_mode_combo.addItem("Detailed Modular (Full Independent Separation)", "modular")
         self.gen_mode_combo.setToolTip(
-            "Standard preserves single-mesh workflow for simple props. "
-            "Fidelity Hybrid preserves original high-detail AI geometry & 2K/4K PBR materials while making key components independent & articulated. "
-            "Draft Modular builds fast simplified procedural prototypes. "
-            "Detailed Modular forces full independent component separation."
+            "Autonomous Component-First analyzes references locally (Qwen3-VL-8B + 3D CV), segments hole-preserving "
+            "component masks, decomposes nested subcomponents, builds clean empty parent structures, and assembles "
+            "instanced, editable, mechanically validated parts with harmonized 2K PBR."
         )
         f.addRow("Gen Mode:", self.gen_mode_combo)
+
+        self.detail_combo = QComboBox()
+        self.detail_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.detail_combo.addItem("Basic (Major Masses)", "basic")
+        self.detail_combo.addItem("Functional (Moving & Gameplay Parts)", "functional")
+        self.detail_combo.addItem("Detailed (Spokes, Rivets, Sub-Parts)", "detailed")
+        self.detail_combo.addItem("Maximum (Full Micro-Assembly)", "maximum")
+        self.detail_combo.setCurrentIndex(2)
+        f.addRow("Construction Detail:", self.detail_combo)
+
+        self.priority_combo = QComboBox()
+        self.priority_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.priority_combo.addItem("Balanced", "balanced")
+        self.priority_combo.addItem("Visual Fidelity", "visual_fidelity")
+        self.priority_combo.addItem("Strict Triangle Budget", "strict_budget")
+        f.addRow("Quality Priority:", self.priority_combo)
 
         self.style_combo = QComboBox()
         self.style_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -301,10 +317,28 @@ class WorkflowPanel(QWidget):
             self.chk_ai_tex.setChecked(True)
         self.chk_godot = QCheckBox("Verify Clean Godot 4.7.2 Import")
         self.chk_godot.setChecked(True)
+        self.chk_vlm_understand = QCheckBox("Auto Object Understanding (Local Qwen3-VL-8B)")
+        self.chk_vlm_understand.setChecked(True)
+        self.chk_seg_masks = QCheckBox("Semantic Segmentation & Component Mask Prep")
+        self.chk_seg_masks.setChecked(True)
+        self.chk_mat_harm = QCheckBox("Assembly-Wide Material Harmonization")
+        self.chk_mat_harm.setChecked(True)
+        self.chk_comp_reuse = QCheckBox("Instanced Component Reuse (Spokes/Rivets)")
+        self.chk_comp_reuse.setChecked(True)
+        self.chk_articulation = QCheckBox("Articulation Pivots & Sockets")
+        self.chk_articulation.setChecked(True)
+        self.chk_destruction = QCheckBox("Optional Destruction Readiness Metadata")
+        self.chk_destruction.setChecked(False)
         for cb in (
             self.chk_repair,
             self.chk_preserve_orig,
             self.chk_optimize,
+            self.chk_vlm_understand,
+            self.chk_seg_masks,
+            self.chk_mat_harm,
+            self.chk_comp_reuse,
+            self.chk_articulation,
+            self.chk_destruction,
             self.chk_facial,
             self.chk_extremities,
             self.chk_bake,
@@ -609,6 +643,14 @@ class WorkflowPanel(QWidget):
             asset_name=self.name_edit.text().strip() or "ForgeAsset",
             asset_category=cat,
             generation_mode=str(self.gen_mode_combo.currentData() or "standard"),  # type: ignore[arg-type]
+            construction_detail=str(self.detail_combo.currentData() or "detailed"),  # type: ignore[arg-type]
+            quality_priority=str(self.priority_combo.currentData() or "balanced"),  # type: ignore[arg-type]
+            enable_vlm_understanding=self.chk_vlm_understand.isChecked(),
+            enable_semantic_segmentation=self.chk_seg_masks.isChecked(),
+            enable_material_harmonization=self.chk_mat_harm.isChecked(),
+            enable_component_reuse=self.chk_comp_reuse.isChecked(),
+            enable_articulation=self.chk_articulation.isChecked(),
+            enable_destruction_readiness=self.chk_destruction.isChecked(),
             preserve_original_geometry=self.chk_preserve_orig.isChecked(),
             art_style=str(self.style_combo.currentData() or "stylized_realistic"),
             species_hint=str(self.species_combo.currentData() or "auto"),

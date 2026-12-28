@@ -185,7 +185,8 @@ def test_modular_ui_controls_offscreen(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     settings = AppSettings()
     wp = WorkflowPanel(settings)
-    assert wp.gen_mode_combo.count() == 4
+    assert wp.gen_mode_combo.count() == 5
+    assert wp.gen_mode_combo.findData("autonomous_component_first") >= 0
     assert wp.chk_preserve_orig.isChecked()
     assert wp.btn_open_components is not None
 
@@ -203,7 +204,7 @@ def test_modular_ui_controls_offscreen(tmp_path: Path) -> None:
 
     lp = AssetLibraryPage(settings)
     assert lp.tabs.count() == 2
-    assert lp.comp_table.columnCount() == 6
+    assert lp.comp_table.columnCount() == 7
     app.processEvents()
 
 

@@ -79,7 +79,15 @@ class AssetWorkflowConfig(BaseModel):
     run_id: str = ""
     asset_name: str = "ForgeAsset"
     asset_category: AssetCategory = AssetCategory.CUSTOM
-    generation_mode: Literal["standard", "draft_modular", "hybrid", "modular"] = "standard"
+    generation_mode: Literal["standard", "draft_modular", "hybrid", "modular", "autonomous_component_first"] = "standard"
+    construction_detail: Literal["basic", "functional", "detailed", "maximum"] = "detailed"
+    quality_priority: Literal["visual_fidelity", "balanced", "strict_budget"] = "balanced"
+    enable_vlm_understanding: bool = True
+    enable_semantic_segmentation: bool = True
+    enable_material_harmonization: bool = True
+    enable_component_reuse: bool = True
+    enable_articulation: bool = True
+    enable_destruction_readiness: bool = False
     preserve_original_geometry: bool = True
     enable_auto_component_detection: bool = True
     component_overrides: list[dict[str, Any]] = Field(default_factory=list)
@@ -135,6 +143,10 @@ class AssetWorkflowManifest(BaseModel):
     modular_assembly_summary: dict[str, Any] = Field(default_factory=dict)
     modular_verification: dict[str, Any] = Field(default_factory=dict)
     fidelity_validation: dict[str, Any] = Field(default_factory=dict)
+    understanding_plan: dict[str, Any] = Field(default_factory=dict)
+    segmentation_manifest_path: str = ""
+    empty_parent_glb_path: str = ""
+    mechanical_validation: dict[str, Any] = Field(default_factory=dict)
     companion_metadata_path: str = ""
     godot_verification: dict[str, Any] = Field(default_factory=dict)
     completed: bool = False
@@ -792,7 +804,7 @@ class AssetWorkflowRunner:
                     existing_audit: dict[str, Any] = {}
                     if (
                         config.preserve_original_geometry
-                        and config.generation_mode in ("hybrid", "modular", "draft_modular")
+                        and config.generation_mode in ("hybrid", "modular", "draft_modular", "autonomous_component_first")
                         and reuse_p is not None
                         and reuse_p.exists()
                         and reuse_p.suffix.lower() in (".glb", ".gltf")
@@ -872,8 +884,68 @@ class AssetWorkflowRunner:
                 _snap("after_bake_texture")
                 save_workflow_manifest(run_dir, manifest)
 
-            # --- Optional Hybrid / Draft Modular / Detailed Modular Component Reconstruction ---
-            if config.generation_mode in ("draft_modular", "hybrid", "modular"):
+            # --- Optional Autonomous Component-First OR Hybrid / Draft Modular / Detailed Modular ---
+            if config.generation_mode == "autonomous_component_first":
+                _check_cancel()
+                t_cf = time.perf_counter()
+                _emit("export", 0.87, "Running Autonomous Component-First understanding, segmentation & assembly…")
+                from forge3d.components.component_first_runner import run_autonomous_component_first
+
+                try:
+                    cf_res = run_autonomous_component_first(
+                        _ensure_blender(),
+                        manifest.active_working_glb,
+                        run_dir / "component_first_assembly",
+                        asset_name=config.asset_name,
+                        asset_category=config.asset_category,
+                        construction_detail=config.construction_detail,
+                        quality_priority=config.quality_priority,
+                        target_triangles=int(config.target_triangles),
+                        texture_resolution=int(config.texture_resolution),
+                        enable_vlm=bool(config.enable_vlm_understanding),
+                        enable_segmentation=bool(config.enable_semantic_segmentation),
+                        enable_material_harmonization=bool(config.enable_material_harmonization),
+                        models_dir=self.models_dir,
+                        gpu_manager=self.gpu_manager,
+                        project=project,
+                        user_overrides=config.component_overrides or None,
+                        progress_cb=lambda msg, p: _emit("export", 0.87 + 0.06 * float(p), msg),
+                    )
+                    manifest.understanding_plan = dict(cf_res.get("understanding_plan") or {})
+                    manifest.modular_detection_report = dict(cf_res.get("detection_report") or {})
+                    manifest.fidelity_validation = dict(cf_res.get("fidelity_validation") or {})
+                    manifest.mechanical_validation = dict(cf_res.get("mechanical_validation") or {})
+                    manifest.segmentation_manifest_path = str(cf_res.get("segmentation_manifest_path") or "")
+                    manifest.empty_parent_glb_path = str(cf_res.get("empty_parent_glb_path") or "")
+                    manifest.companion_metadata_path = str(cf_res.get("companion_metadata_path") or "")
+                    manifest.modular_verification = dict(cf_res.get("spatial_validation") or {})
+                    if cf_res.get("modular_glb_path"):
+                        manifest.active_working_glb = str(cf_res["modular_glb_path"])
+                    if cf_res.get("editable_blend_path"):
+                        manifest.editable_blend = str(cf_res["editable_blend_path"])
+                    manifest.modular_assembly_summary = {
+                        "detected_archetype": cf_res.get("detected_archetype"),
+                        "reconstruction_profile": "autonomous_component_first",
+                        "construction_detail": config.construction_detail,
+                        "assembly_id": cf_res.get("assembly_id"),
+                        "blender_report": cf_res.get("blender_report") or {},
+                        "elapsed_seconds": round(time.perf_counter() - t_cf, 2),
+                    }
+                    _record_op(
+                        "autonomous_component_first",
+                        "ok" if cf_res.get("ok") else "warning",
+                        f"{cf_res.get('detected_archetype')} ({config.construction_detail}): "
+                        f"{(cf_res.get('blender_report') or {}).get('mesh_object_count', 0)} parts, "
+                        f"mech_ok={(cf_res.get('mechanical_validation') or {}).get('passed', True)}",
+                        time.perf_counter() - t_cf,
+                    )
+                except Exception as exc:
+                    logger.warning("Autonomous Component-First failed; preserving base mesh: %s", exc)
+                    manifest.modular_assembly_summary = {"skipped_modular": True, "error": str(exc)}
+                    _record_op("autonomous_component_first", "warning", f"Preserved base mesh after error: {exc}", time.perf_counter() - t_cf)
+                _snap("after_component_first")
+                save_workflow_manifest(run_dir, manifest)
+            elif config.generation_mode in ("draft_modular", "hybrid", "modular"):
                 _check_cancel()
                 t_mod = time.perf_counter()
                 _emit("export", 0.88, f"Running {config.generation_mode} component identification & modular reconstruction…")

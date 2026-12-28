@@ -615,6 +615,54 @@ class AttachExtremitiesToCharacterBlendParams(BaseModel):
     skin_texture_paths: dict[str, str] | None = None
 
 
+class ComponentFirstReconstructParams(BaseModel):
+    archetype: str = "compact_static_prop"
+    source_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    output_blend_path: str = ""
+    asset_name: str = "Asset"
+    candidates: list[dict[str, Any]] | None = None
+    triangle_budgets: dict[str, int] | None = None
+    texture_library_dir: str = ""
+    detail_level: str = "detailed"
+    empty_parent_glb_path: str = ""
+    gem_variant: str = "emerald"
+
+
+class ExtractSingleComponentGlbParams(BaseModel):
+    assembly_path: str = Field(min_length=1)
+    node_name_query: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    include_children: bool = True
+    recenter_to_origin: bool = True
+
+
+class MakeComponentUniqueParams(BaseModel):
+    blend_path: str = Field(min_length=1)
+    node_name_query: str = Field(min_length=1)
+    output_blend_path: str = ""
+
+
+class ReplaceComponentInAssemblyParams(BaseModel):
+    assembly_blend_path: str = Field(min_length=1)
+    target_node_query: str = Field(min_length=1)
+    replacement_glb_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    output_blend_path: str = ""
+    replace_all_matching: bool = False
+    match_target_scale: bool = True
+    flip_x_for_right_side: bool = False
+
+
+class RenderComponentStatePreviewParams(BaseModel):
+    assembly_path: str = Field(min_length=1)
+    output_glb_path: str = Field(min_length=1)
+    explode_factor: float = 0.0
+    hide_tokens: list[str] | None = None
+    move_offsets: dict[str, list[float]] | None = None
+    rotate_euler_deg: dict[str, list[float]] | None = None
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default Forge3D tool registry with Phase 1 active tools and future schemas."""
     reg = ToolRegistry()
@@ -1076,6 +1124,41 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Export an exploded or articulated preview GLB from any modular multi-node GLB.",
             phase_target="Modular",
             params_model=ExportExplodedOrPosedPreviewParams,
+        ),
+        ToolDefinition(
+            name="reconstruct_component_first_assembly",
+            category=ToolCategory.GEOMETRY,
+            description="Autonomous Component-First hierarchical assembly builder with clean empty parent checkpoints and linked instanced subcomponents.",
+            phase_target="ComponentFirst",
+            params_model=ComponentFirstReconstructParams,
+        ),
+        ToolDefinition(
+            name="extract_single_component_glb",
+            category=ToolCategory.PROJECT,
+            description="Export any single component or sub-assembly node (e.g. Spoke_01, Tire_Rivet_01, Wheel_Left) as a standalone GLB.",
+            phase_target="ComponentFirst",
+            params_model=ExtractSingleComponentGlbParams,
+        ),
+        ToolDefinition(
+            name="make_component_unique_in_assembly",
+            category=ToolCategory.PROJECT,
+            description="Clone a shared mesh datablock on a single component instance so it can be edited independently.",
+            phase_target="ComponentFirst",
+            params_model=MakeComponentUniqueParams,
+        ),
+        ToolDefinition(
+            name="replace_component_in_assembly",
+            category=ToolCategory.GEOMETRY,
+            description="Replace one component node or all matching instances with a library GLB while preserving sockets and unrelated components.",
+            phase_target="ComponentFirst",
+            params_model=ReplaceComponentInAssemblyParams,
+        ),
+        ToolDefinition(
+            name="render_component_state_preview",
+            category=ToolCategory.INSPECTION,
+            description="Export an exploded, hidden, moved, or rotated state preview GLB directly from an assembly.",
+            phase_target="ComponentFirst",
+            params_model=RenderComponentStatePreviewParams,
         ),
     ]
     for t in active_tools:

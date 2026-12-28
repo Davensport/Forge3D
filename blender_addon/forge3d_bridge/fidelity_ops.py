@@ -121,18 +121,17 @@ def _cap_open_loops_with_mat(
     cap_mat_idx: int,
     uv_scale: float = 1.6,
     max_edges: int = 500,
-) -> int:
-    """Cap newly cut open boundary loops cleanly and assign planar box UVs onto cap material."""
+) -> list[bmesh.types.BMFace]:
+    """Cap newly cut open boundary loops cleanly, orient ONLY new cap faces, and assign planar box UVs."""
     bm.edges.ensure_lookup_table()
     open_edges = [e for e in bm.edges if e.is_boundary]
     if not open_edges:
-        return 0
+        return []
     before_faces = set(bm.faces)
     try:
         bmesh.ops.holes_fill(bm, edges=open_edges, sides=max_edges)
     except Exception:
         pass
-    # Also try contextual_create on any still-open short loops
     bm.edges.ensure_lookup_table()
     new_faces = [f for f in bm.faces if f not in before_faces and f.is_valid]
     if new_faces:
@@ -140,13 +139,26 @@ def _cap_open_loops_with_mat(
             bmesh.ops.triangulate(bm, faces=new_faces, quad_method="BEAUTY", ngon_method="BEAUTY")
         except Exception:
             pass
+    # Collect final valid cap faces after triangulation
+    cap_faces = [f for f in bm.faces if f not in before_faces and f.is_valid]
+    if not cap_faces:
+        return []
+    # Compute mesh centroid to orient cap faces consistently outward without touching preserved faces!
+    bm.verts.ensure_lookup_table()
+    mesh_center = Vector((0.0, 0.0, 0.0))
+    if bm.verts:
+        for v in bm.verts:
+            mesh_center += v.co
+        mesh_center /= float(len(bm.verts))
     uv_layer = bm.loops.layers.uv.active
-    capped = 0
-    for f in bm.faces:
-        if f in before_faces or not f.is_valid:
-            continue
+    for f in cap_faces:
         f.material_index = int(cap_mat_idx)
-        capped += 1
+        f.normal_update()
+        # Orient cap outward away from mesh centroid (never flips preserved original geometry!)
+        out_dir = f.calc_center_median() - mesh_center
+        if out_dir.length > 1e-6 and f.normal.dot(out_dir) < 0.0:
+            f.normal_flip()
+            f.normal_update()
         if uv_layer is not None:
             n = f.normal
             ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
@@ -158,7 +170,7 @@ def _cap_open_loops_with_mat(
                     loop[uv_layer].uv = (co.y * uv_scale + 0.5, co.z * uv_scale + 0.5)
                 else:
                     loop[uv_layer].uv = (co.x * uv_scale + 0.5, co.z * uv_scale + 0.5)
-    return capped
+    return cap_faces
 
 
 def _apply_planar_uv_bm(bm: bmesh.types.BMesh, uv_scale: float = 1.0) -> None:
@@ -228,7 +240,9 @@ def _extract_zone_object(
         if cap_mat is not None:
             me_dup.materials.append(cap_mat)
             _cap_open_loops_with_mat(bm, cap_mat_idx=cap_idx, uv_scale=uv_scale)
-        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        # CRITICAL: Do NOT call bmesh.ops.recalc_face_normals on preserved original faces!
+        # That flips outward normals inside-out on merged UV-split AI meshes, causing black blotches.
+        bm.normal_update()
         bm.to_mesh(me_dup)
         me_dup.update()
     finally:

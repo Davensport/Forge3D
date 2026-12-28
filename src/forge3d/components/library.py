@@ -123,6 +123,170 @@ class ComponentLibraryManager:
             results.append(meta)
         return results
 
+    def search_components(
+        self,
+        query: str = "",
+        *,
+        category: str | None = None,
+        role_tag: str | None = None,
+        tag: str | None = None,
+    ) -> list[LibraryComponentMetadata]:
+        """Filter library entries by free-text query, category, role tag, or tag."""
+        q = query.strip().lower()
+        t = (tag or "").strip().lower()
+        out: list[LibraryComponentMetadata] = []
+        for meta in self.list_components(category=category, role_tag=role_tag):
+            if t and not any(t in tg.lower() for tg in meta.tags):
+                continue
+            if q:
+                hay = " ".join([meta.name, meta.role_tag, meta.category, meta.variant_label, meta.notes, " ".join(meta.tags)]).lower()
+                if q not in hay:
+                    continue
+            out.append(meta)
+        return out
+
+    def create_variant(
+        self,
+        base_entry_id: str,
+        mesh_path: str | Path,
+        *,
+        variant_label: str,
+        notes: str = "",
+        tags: list[str] | None = None,
+    ) -> LibraryComponentMetadata:
+        """Save a new variant linked to an existing immutable library component."""
+        base = self.get_component(base_entry_id)
+        meta = base.model_copy(
+            update={
+                "entry_id": f"{_safe_slug(base.name)}_{_safe_slug(variant_label)}_{new_id('lv')[-5:]}",
+                "name": f"{base.name} ({variant_label})",
+                "variant_of_id": base.entry_id,
+                "variant_label": variant_label,
+                "version": "1.0.0",
+                "tags": list(dict.fromkeys(list(base.tags) + list(tags or []) + [variant_label.lower()])),
+                "notes": notes or f"Variant '{variant_label}' derived from {base.entry_id}.",
+                "created_at": utc_now_iso(),
+            }
+        )
+        return self.save_component(mesh_path, meta)
+
+    def list_variants(self, entry_id: str) -> list[LibraryComponentMetadata]:
+        return [m for m in self.list_components() if m.variant_of_id == entry_id]
+
+    def save_component_version(
+        self,
+        entry_id: str,
+        new_mesh_path: str | Path,
+        *,
+        version_label: str,
+        notes: str = "",
+    ) -> LibraryComponentMetadata:
+        """Archive the previous version immutably and record a new version on the library entry."""
+        meta = self.get_component(entry_id)
+        edir = self._entry_dir(entry_id)
+        old_mesh = edir / meta.mesh_rel_path
+        hist = list(meta.version_history)
+        ver_dir = edir / "versions"
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        if old_mesh.exists():
+            arch = ver_dir / f"v_{_safe_slug(meta.version)}_{old_mesh.name}"
+            if not arch.exists():
+                shutil.copy2(old_mesh, arch)
+            hist.append({
+                "version": meta.version,
+                "mesh_rel_path": f"versions/{arch.name}",
+                "sha256": meta.source_sha256,
+                "notes": "Archived prior version",
+                "created_at": utc_now_iso(),
+            })
+        src = Path(new_mesh_path).resolve()
+        dst = edir / f"{_safe_slug(meta.name)}{src.suffix.lower()}"
+        shutil.copy2(src, dst)
+        new_sha = compute_file_sha256(dst)
+        updated = meta.model_copy(
+            update={
+                "version": version_label,
+                "mesh_rel_path": dst.name,
+                "source_sha256": new_sha,
+                "version_history": hist,
+                "notes": notes or meta.notes,
+            }
+        )
+        atomic_write_text(edir / "metadata.json", json.dumps(updated.model_dump(mode="json"), indent=2), keep_backup=False)
+        return updated
+
+    def validate_replacement_compatibility(
+        self,
+        entry_id: str,
+        target_node: ComponentNode,
+    ) -> dict[str, Any]:
+        """Check attachment/role compatibility and dimension ratio before replacing a component."""
+        meta = self.get_component(entry_id)
+        issues: list[str] = []
+        role_ok = (meta.role_tag.lower() == target_node.role_tag.lower()) or (
+            meta.role_tag.lower() in ("custom", "other")
+        )
+        if not role_ok:
+            issues.append(f"Role mismatch: library '{meta.role_tag}' vs target '{target_node.role_tag}'.")
+        if meta.compatible_attachment_types and target_node.relationship_kind not in meta.compatible_attachment_types:
+            issues.append(
+                f"Attachment mode mismatch: '{target_node.relationship_kind}' not in {meta.compatible_attachment_types}."
+            )
+        dim_ratio = 1.0
+        if target_node.dimensions_blender and max(target_node.dimensions_blender) > 1e-4 and max(meta.dimensions_blender) > 1e-4:
+            dim_ratio = max(target_node.dimensions_blender) / max(meta.dimensions_blender)
+            if dim_ratio > 3.5 or dim_ratio < 0.28:
+                issues.append(f"Large dimension ratio ({dim_ratio:.2f}x); automatic rescaling will be applied.")
+        return {
+            "compatible": role_ok,
+            "warnings": issues,
+            "dimension_scale_factor": round(float(dim_ratio), 4),
+            "library_entry_id": entry_id,
+            "target_component_id": target_node.component_id,
+        }
+
+    def make_instance_unique(self, project: ProjectManager, graph: AssemblyGraph, component_id: str) -> ComponentNode:
+        """Mark one linked component instance unique so edits/replacements do not affect siblings."""
+        node = graph.nodes[component_id]
+        node.is_unique_override = True
+        node.instance_of_component_id = None
+        node.shared_definition_id = f"unique_{component_id}"
+        node.updated_at = utc_now_iso()
+        ComponentWorkspaceManager(project).save_assembly(graph)
+        return node
+
+    def replace_matching_instances(
+        self,
+        entry_id: str,
+        project: ProjectManager,
+        graph: AssemblyGraph,
+        *,
+        role_tag: str,
+        parent_component_id: str | None = None,
+    ) -> list[str]:
+        """Replace all compatible instances matching `role_tag` (optionally scoped to one parent subtree)."""
+        targets: list[str] = []
+        allowed_ids: set[str] | None = None
+        if parent_component_id:
+            allowed_ids = {parent_component_id}
+            changed = True
+            while changed:
+                changed = False
+                for nid, nd in graph.nodes.items():
+                    if nd.parent_component_id in allowed_ids and nid not in allowed_ids:
+                        allowed_ids.add(nid)
+                        changed = True
+        for nid, nd in graph.nodes.items():
+            if nd.role_tag.lower() != role_tag.lower():
+                continue
+            if nd.is_unique_override or nd.locked:
+                continue
+            if allowed_ids is not None and nid not in allowed_ids:
+                continue
+            self.instantiate_into_project(entry_id, project, graph, replace_component_id=nid)
+            targets.append(nid)
+        return targets
+
     def get_component(self, entry_id: str) -> LibraryComponentMetadata:
         mp = self._entry_dir(entry_id) / "metadata.json"
         if not mp.exists():

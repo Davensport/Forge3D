@@ -114,14 +114,31 @@ def _compute_ref_fg_luma_p90(ref_path: Path | None) -> float | None:
     if ref_path is None or not ref_path.exists():
         return None
     try:
-        rgb_u8, fg, _ = extract_reference_foreground(ref_path, erode_px=2)
+        rgb_u8, fg, _ = extract_reference_foreground(ref_path, erode_px=2, exclude_interior_bg_holes=True)
         if not fg.any():
             return None
         f = rgb_u8[fg].astype(np.float32) / 255.0
-        luma = 0.2126 * f[:, 0] + 0.7152 * f[:, 1] + 0.0722 * f[:, 2]
+        luma = 0.2126 * f[:, 0] + 0.7152 * f[:, 1] + 0.7152 * 0.0 + 0.0722 * f[:, 2]
         return float(np.percentile(luma, 90))
     except Exception:
         return None
+
+
+def _prepare_clean_mvadapter_front_ref(ref_path: Path, out_path: Path) -> Path:
+    """Composite foreground (excluding interior background holes!) onto neutral mid-gray (128,128,128).
+
+    Prevents MV-Adapter SDXL from treating enclosed white spoke/handle openings as white painted surfaces.
+    """
+    try:
+        rgb_u8, fg, _ = extract_reference_foreground(ref_path, erode_px=0, exclude_interior_bg_holes=True)
+        canvas = np.full_like(rgb_u8, 128, dtype=np.uint8)
+        canvas[fg] = rgb_u8[fg]
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(canvas).save(str(out_path))
+        return out_path
+    except Exception as exc:
+        logger.warning("Failed to clean MV-Adapter front reference (%s); using raw ref.", exc)
+        return ref_path
 
 
 def _default_preset_for_category(category: AssetCategory) -> str:
@@ -449,9 +466,13 @@ def run_desktop_texturing_stage(
         try:
             adapter.load()
             _check_cancel()
+            clean_front_ref = _prepare_clean_mvadapter_front_ref(
+                ref_by_view["front"],
+                mv_out_dir / "_mvadapter_clean_front.png",
+            )
             resp = adapter.synthesize_multiview(
                 MultiviewSynthRequest(
-                    master_reference_path=str(ref_by_view["front"]),
+                    master_reference_path=str(clean_front_ref),
                     output_dir=str(mv_out_dir),
                     position_condition_paths={v: cams[v]["pos_png_path"] for v in MV_VIEWS},
                     normal_condition_paths={v: cams[v]["normal_png_path"] for v in MV_VIEWS},

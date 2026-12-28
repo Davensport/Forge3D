@@ -181,9 +181,15 @@ def _estimate_spoke_count_from_ref(
     if im.ndim == 3 and im.shape[2] == 4:
         alpha = im[:, :, 3]
         bgr = im[:, :, :3]
-        # Background-removed refs sometimes keep pure-white enclosed holes opaque inside spokes!
-        is_white = (bgr[:, :, 0] > 236) & (bgr[:, :, 1] > 236) & (bgr[:, :, 2] > 236)
-        fg = (alpha > 40) & (~is_white)
+        is_white = (bgr[:, :, 0] > 234) & (bgr[:, :, 1] > 234) & (bgr[:, :, 2] > 234)
+        # Also remove interior holes that closely match the border color
+        if int(alpha.min()) < 245:
+            fg = (alpha > 40) & (~is_white)
+        else:
+            border = np.concatenate([bgr[0, :], bgr[-1, :], bgr[:, 0], bgr[:, -1]], axis=0)
+            bg = np.median(border, axis=0)
+            dist = np.linalg.norm(bgr.astype(np.float32) - bg[None, None, :], axis=2)
+            fg = (dist > 22.0) & (~is_white)
     else:
         bgr = im[:, :, :3] if im.ndim == 3 else cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
         # Foreground differs from border background color
@@ -204,6 +210,11 @@ def _estimate_spoke_count_from_ref(
     contours, hierarchy = cv2.findContours(fg_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if hierarchy is None:
         return 0, []
+    y_min_cut = (
+        ymn
+        if (geom_axle_center_norm is not None and geom_axle_center_norm[1] < 0.60)
+        else (ymn + 0.25 * (ymx - ymn))
+    )
     holes = []
     for idx, hier in enumerate(hierarchy[0]):
         if hier[3] != -1:  # interior hole
@@ -213,7 +224,7 @@ def _estimate_spoke_count_from_ref(
                 if M["m00"] > 0:
                     cx = M["m10"] / M["m00"]
                     cy = M["m01"] / M["m00"]
-                    if ymn + 0.25 * (ymx - ymn) <= cy <= ymx:
+                    if y_min_cut <= cy <= ymx:
                         holes.append((cx, cy, area))
     # Cluster holes around a wheel center by checking angular spacing (handles wheels whose top half overlaps the body!)
     if 3 <= len(holes) <= 20:
@@ -236,14 +247,17 @@ def _estimate_spoke_count_from_ref(
             wrap_gap = (angs[0] + 2.0 * math.pi) - angs[-1]
             all_gaps = np.append(diffs, wrap_gap)
             med_gap = float(np.median(all_gaps))
-            if n_good >= 6 and wr > 10.0 and wrms < 0.22 and wrap_gap < 1.8 * med_gap:
+            max_gap = float(np.max(all_gaps))
+            if n_good >= 6 and wr > 10.0 and wrms < 0.22 and max_gap < 1.75 * med_gap:
                 return n_good, [f"side_ref_full_ring_holes={n_good} (ring_rms={wrms:.3f})"]
             if 3 <= n_good <= 8 and med_gap > 0.25:
-                inferred_full = int(round((2.0 * math.pi) / float(np.median(diffs))))
+                regular_gaps = all_gaps[all_gaps < 1.65 * med_gap]
+                step = float(np.median(regular_gaps)) if len(regular_gaps) > 0 else med_gap
+                inferred_full = int(round((2.0 * math.pi) / step))
                 if 4 <= inferred_full <= 16:
                     return inferred_full, [
                         f"side_ref_arc_holes={n_good}",
-                        f"median_step_deg={math.degrees(float(np.median(diffs))):.1f}",
+                        f"median_step_deg={math.degrees(step):.1f}",
                         f"inferred_spoke_count={inferred_full}",
                     ]
     return 0, []
@@ -971,23 +985,174 @@ def _detect_workbench_with_props(
     if len(prop_blobs) < 3 and not has_three_tiers:
         return None
 
-    # Build workbench structural + inferred drawer + surface-supported prop candidates
-    table_half_x = float(0.5 * ext[0])
-    table_half_y = float(0.5 * ext[1])
-    table_y_front = float(mn[1])
-    ev = [
-        f"detected_decks={len(decks)}",
-        f"main_deck_z={main_deck_z:.3f}",
-        f"upper_deck_z={upper_deck_z:.3f}",
-        f"lower_deck_z={lower_deck_z:.3f}",
-        f"tabletop_blobs={len(prop_blobs)}",
-    ]
+    # Truly measure distinct 3D prop clusters resting on EACH horizontal deck!
+    # Exclude vertical structural posts/legs spanning across adjacent decks.
+    def _cluster_deck_props(z_lo: float, z_hi: float, deck_tag: str) -> list[dict[str, Any]]:
+        band_h = max(0.05, z_hi - z_lo)
+        # Keep only vertices inside the deck headroom (exclude thin floor slab & tall outer posts)
+        m = (
+            (verts[:, 2] >= z_lo + 0.025)
+            & (verts[:, 2] <= z_hi - 0.015)
+            & (verts[:, 0] >= mn[0] + 0.05 * ext[0])
+            & (verts[:, 0] <= mx[0] - 0.05 * ext[0])
+            & (verts[:, 1] >= mn[1] + 0.03 * ext[1])
+            & (verts[:, 1] <= mx[1] - 0.14 * ext[1])
+        )
+        pts_d = verts[m]
+        if len(pts_d) < 40:
+            return []
+        nx, ny = 84, 52
+        gx = np.clip(((pts_d[:, 0] - mn[0]) / max(ext[0], 1e-5) * (nx - 1)).astype(np.int32), 0, nx - 1)
+        gy = np.clip(((pts_d[:, 1] - mn[1]) / max(ext[1], 1e-5) * (ny - 1)).astype(np.int32), 0, ny - 1)
+        occ_d = np.zeros((ny, nx), dtype=np.uint8)
+        occ_d[gy, gx] = 1
+        occ_d = cv2.morphologyEx(occ_d, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
+        n_c, lbls, st, _ = cv2.connectedComponentsWithStats(occ_d, connectivity=8)
+        clusters: list[dict[str, Any]] = []
+        for ci in range(1, n_c):
+            area = int(st[ci, cv2.CC_STAT_AREA])
+            if area < 8 or area > int(nx * ny * 0.45):
+                continue
+            cell_mask = lbls[gy, gx] == ci
+            cp = pts_d[cell_mask]
+            if len(cp) < 25:
+                continue
+            cmn = cp.min(axis=0)
+            cmx = cp.max(axis=0)
+            cext = cmx - cmn
+            # Skip full-height structural uprights touching the ceiling of the deck band
+            if deck_tag == "main" and cext[2] >= 0.86 * band_h and (cmn[0] < mn[0] + 0.16 * ext[0] or cmx[0] > mx[0] - 0.16 * ext[0]):
+                continue
+            # Sample RGB from front ref if available
+            u_c = float(((0.5 * (cmn[0] + cmx[0])) - mn[0]) / max(ext[0], 1e-5))
+            v_hi = float(1.0 - (cmn[2] - mn[2]) / max(ext[2], 1e-5))
+            v_lo = float(1.0 - (cmx[2] - mn[2]) / max(ext[2], 1e-5))
+            rgb_s = _sample_ref_rgb_in_bbox(
+                ref_paths.get("front"),
+                max(0.0, u_c - 0.03), max(0.0, v_lo), min(1.0, u_c + 0.03), min(1.0, v_hi),
+            )
+            clusters.append({
+                "deck": deck_tag,
+                "z_base": round(float(z_lo), 5),
+                "min": [round(float(v), 5) for v in cmn],
+                "max": [round(float(v), 5) for v in cmx],
+                "ext": [round(float(v), 5) for v in cext],
+                "pivot": [round(float(0.5 * (cmn[0] + cmx[0])), 5), round(float(0.5 * (cmn[1] + cmx[1])), 5), round(float(z_lo), 5)],
+                "rgb": rgb_s or [0.55, 0.50, 0.45],
+                "area": area,
+            })
+        clusters.sort(key=lambda c: c["pivot"][0])
+        return clusters
 
-    drawer_w = ext[0] * 0.34
-    drawer_h = ext[2] * 0.105
-    drawer_d = ext[1] * 0.62
-    drawer_z = main_deck_z - drawer_h * 0.85
+    upper_clusters = _cluster_deck_props(upper_deck_z, float(mx[2]) + 0.05, "upper")
+    main_clusters = _cluster_deck_props(main_deck_z, upper_deck_z - 0.03, "main")
+    lower_clusters = _cluster_deck_props(lower_deck_z, main_deck_z - 0.14 * ext[2], "lower")
 
+    # Classify measured clusters generically by geometry aspect ratio, deck & color
+    def _classify_cluster(cl: dict[str, Any]) -> tuple[str, str, str, list[float]]:
+        ex, ey, ez = cl["ext"]
+        fp_max = max(ex, ey, 1e-4)
+        rgb = cl["rgb"]
+        r, g, b = float(rgb[0]), float(rgb[1]), float(rgb[2])
+        sat = max(r, g, b) - min(r, g, b)
+        if cl["deck"] == "upper":
+            if ez >= 0.72 * fp_max:
+                return "bottle", "glass_transparent", "tall_bottle" if ez > 1.7 * fp_max else "round_flask", rgb
+            return "bottle", "glass_transparent", "squat_jar", rgb
+        if cl["deck"] == "lower":
+            if ex > 0.22 * ext[0] and ez >= 0.09 * ext[2]:
+                return "chest", "wood", "box", rgb
+            return "book_stack", "leather", "stack", rgb
+        # Main tabletop deck
+        if ez <= 0.10 * ext[2] and ex >= 0.22 * ext[0]:
+            return "book", "parchment", "open_book", rgb
+        if ez <= 0.09 * ext[2] and ex > ey * 1.4:
+            return "scroll", "parchment", "scroll", rgb
+        if ez >= 0.16 * ext[2] and fp_max <= 0.16 * ext[0] and sat < 0.35:
+            return "candleholder", "brass_gold", "candle", rgb
+        if sat >= 0.16 and ez >= 0.11 * ext[2]:
+            return "bottle", "glass_transparent", "round_flask", rgb
+        if ez <= 0.18 * ext[2] and abs(ex - ey) / fp_max < 0.38:
+            return "mortar", "stone", "mortar", rgb
+        return "prop", "wood", "generic", rgb
+
+    measured_prop_candidates: list[DetectedComponentCandidate] = []
+    role_counts: dict[str, int] = {}
+    for cl in upper_clusters + main_clusters + lower_clusters:
+        role, mat_kind, shape, rgb = _classify_cluster(cl)
+        role_counts[role] = role_counts.get(role, 0) + 1
+        idx = role_counts[role]
+        # Friendly stable key matching builder semantics
+        if role == "bottle":
+            # Color name strictly from measured HSV
+            hsv_c = cv2.cvtColor(np.array([[rgb]], dtype=np.float32), cv2.COLOR_RGB2HSV)[0, 0]
+            hdeg = float(hsv_c[0])
+            if hsv_c[1] < 0.18:
+                cname = f"clear_{idx}"
+            elif 80 <= hdeg <= 165:
+                cname = "green"
+            elif 190 <= hdeg <= 255:
+                cname = "blue"
+            elif 255 < hdeg <= 325:
+                cname = "purple"
+            else:
+                cname = "red"
+            key = f"potion_{cname}" if f"potion_{cname}" not in {c.candidate_key for c in measured_prop_candidates} else f"potion_{cname}_{idx}"
+            disp = f"{cname.replace('_', ' ').title()} Potion Bottle"
+        elif role == "mortar":
+            key, disp = (f"mortar_and_pestle" if idx == 1 else f"mortar_{idx}"), "Mortar and Pestle"
+        elif role == "book":
+            key, disp = (f"open_spellbook" if idx == 1 else f"open_book_{idx}"), "Open Book"
+        elif role == "candleholder":
+            key, disp = (f"candleholder" if idx == 1 else f"candleholder_{idx}"), "Candlestick"
+        elif role == "scroll":
+            key, disp = (f"rolled_scroll" if idx == 1 else f"scroll_{idx}"), "Rolled Scroll"
+        elif role == "chest":
+            key, disp = (f"lower_chest" if idx == 1 else f"chest_{idx}"), "Lower Storage Chest"
+        elif role == "book_stack":
+            key, disp = (f"lower_books" if idx == 1 else f"book_stack_{idx}"), "Lower Book Stack"
+        else:
+            key, disp = f"deck_{cl['deck']}_prop_{idx}", f"Deck Prop {idx}"
+
+        measured_prop_candidates.append(
+            DetectedComponentCandidate(
+                candidate_key=key,
+                name=disp,
+                role_tag=role,
+                confidence=0.80,
+                provenance="automatic_detected",
+                evidence=[
+                    f"3d_deck_cluster={cl['deck']}",
+                    f"ext={[round(v, 3) for v in cl['ext']]}",
+                    f"sampled_rgb={[round(v, 2) for v in rgb]}",
+                ],
+                bounds_min_blender=cl["min"],
+                bounds_max_blender=cl["max"],
+                pivot_blender=cl["pivot"],
+                relationship_kind="surface_supported" if cl["deck"] == "lower" else "removable",
+                parent_key="workbench_frame",
+                articulation=ArticulationSpec(articulation_type="removable", physics_detachable=(role in ("bottle", "mortar", "candleholder", "scroll"))),
+                suggested_method="procedural_parametric",
+                reconstruction_strategy="procedural_precision",
+                strategy_justification=f"Measured 3D cluster on {cl['deck']} deck reconstructed cleanly with zero duplicate ghost geometry.",
+                material_profile=ComponentMaterialProfile(
+                    material_kind=mat_kind,  # type: ignore[arg-type]
+                    base_color_rgb=rgb,
+                ),
+                extra_params={"deck": cl["deck"], "shape": shape, "liquid_rgb": rgb, "z_base": cl["z_base"]},
+            )
+        )
+
+    # Derive front-apron drawer dimensions from measured bounds
+    apron_h = float(ext[2]) * 0.115
+    pocket_z_top = float(main_deck_z) - 0.055
+    drawer_w = float(ext[0]) * 0.34
+    drawer_h = apron_h * 0.90
+    drawer_d = float(ext[1]) * 0.58
+    drawer_z = pocket_z_top - 0.5 * apron_h
+    table_y_front = float(mn[1]) + 0.042
+
+    # Keep reliable baseline deck bounds in workbench_frame extra_params
     candidates: list[DetectedComponentCandidate] = [
         DetectedComponentCandidate(
             candidate_key="workbench_frame",
@@ -995,7 +1160,12 @@ def _detect_workbench_with_props(
             role_tag="structure",
             confidence=0.90,
             provenance="automatic_detected",
-            evidence=ev,
+            evidence=[
+                f"deck_planes_z=({lower_deck_z:.3f},{main_deck_z:.3f},{upper_deck_z:.3f})",
+                f"prop_blobs={len(prop_blobs)}",
+                f"three_tiers={has_three_tiers}",
+                f"measured_3d_clusters={len(measured_prop_candidates)}",
+            ],
             bounds_min_blender=[float(mn[0]), float(mn[1]), float(mn[2])],
             bounds_max_blender=[float(mx[0]), float(mx[1]), float(mx[2])],
             pivot_blender=[0.0, 0.0, float(mn[2])],
@@ -1003,7 +1173,7 @@ def _detect_workbench_with_props(
             parent_key="",
             suggested_method="mesh_extraction",
             reconstruction_strategy="extract_and_repair",
-            strategy_justification="Preserves original weathered wooden workbench frame, iron brackets, hutch & 2K PBR while patching exposed deck surfaces.",
+            strategy_justification="Preserves weathered wooden frame, legs, hutch & 2K PBR with clean empty tabletop/shelf reconstruction.",
             texture_preservation_mode="original_pbr",
             material_profile=ComponentMaterialProfile(material_kind="wood", shared_material_id="mat_bench_wood"),
             extra_params={
@@ -1022,7 +1192,7 @@ def _detect_workbench_with_props(
             candidate_key="drawer_left",
             name="Left Drawer",
             role_tag="drawer",
-            confidence=0.72,
+            confidence=0.76,
             provenance="inferred",
             evidence=["inferred symmetric left front-apron sliding drawer"],
             bounds_min_blender=[-drawer_w - 0.03, table_y_front + 0.02, drawer_z - drawer_h * 0.5],
@@ -1047,7 +1217,7 @@ def _detect_workbench_with_props(
             candidate_key="drawer_right",
             name="Right Drawer",
             role_tag="drawer",
-            confidence=0.72,
+            confidence=0.76,
             provenance="inferred",
             evidence=["inferred symmetric right front-apron sliding drawer"],
             bounds_min_blender=[0.03, table_y_front + 0.02, drawer_z - drawer_h * 0.5],
@@ -1068,174 +1238,10 @@ def _detect_workbench_with_props(
             material_profile=ComponentMaterialProfile(material_kind="wood", shared_material_id="mat_bench_wood"),
             symmetry_pair_key="drawer_left",
         ),
-        # Tabletop & shelf removable props (surface_supported + removable)
-        DetectedComponentCandidate(
-            candidate_key="potion_green",
-            name="Green Potion Bottle",
-            role_tag="bottle",
-            confidence=0.78,
-            provenance="inferred",
-            evidence=["glass bottle with colored liquid on main tabletop deck"],
-            bounds_min_blender=[-table_half_x * 0.52, -0.06, main_deck_z],
-            bounds_max_blender=[-table_half_x * 0.34, 0.14, main_deck_z + ext[2] * 0.24],
-            pivot_blender=[-table_half_x * 0.43, 0.04, main_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=True),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="glass_transparent", base_color_rgb=[0.78, 0.96, 0.82], transmission=0.82, alpha=0.30, ior=1.5),
-            extra_params={"liquid_rgb": [0.16, 0.72, 0.24], "shape": "round_flask"},
-        ),
-        DetectedComponentCandidate(
-            candidate_key="potion_blue",
-            name="Blue Potion Bottle",
-            role_tag="bottle",
-            confidence=0.74,
-            provenance="inferred",
-            evidence=["upper shelf tall glass bottle"],
-            bounds_min_blender=[-table_half_x * 0.56, 0.12, upper_deck_z],
-            bounds_max_blender=[-table_half_x * 0.42, 0.28, upper_deck_z + ext[2] * 0.22],
-            pivot_blender=[-table_half_x * 0.49, 0.20, upper_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=True),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="glass_transparent", base_color_rgb=[0.78, 0.88, 0.98], transmission=0.82, alpha=0.30, ior=1.5),
-            extra_params={"liquid_rgb": [0.14, 0.44, 0.88], "shape": "tall_bottle"},
-        ),
-        DetectedComponentCandidate(
-            candidate_key="potion_red",
-            name="Red Potion Bottle",
-            role_tag="bottle",
-            confidence=0.74,
-            provenance="inferred",
-            evidence=["upper shelf round glass flask"],
-            bounds_min_blender=[-table_half_x * 0.39, 0.12, upper_deck_z],
-            bounds_max_blender=[-table_half_x * 0.22, 0.28, upper_deck_z + ext[2] * 0.19],
-            pivot_blender=[-table_half_x * 0.30, 0.20, upper_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=True),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="glass_transparent", base_color_rgb=[0.98, 0.82, 0.82], transmission=0.82, alpha=0.30, ior=1.5),
-            extra_params={"liquid_rgb": [0.84, 0.16, 0.16], "shape": "round_flask"},
-        ),
-        DetectedComponentCandidate(
-            candidate_key="potion_purple",
-            name="Purple Potion Bottle",
-            role_tag="bottle",
-            confidence=0.74,
-            provenance="inferred",
-            evidence=["upper shelf squat glass jar"],
-            bounds_min_blender=[-table_half_x * 0.19, 0.12, upper_deck_z],
-            bounds_max_blender=[-table_half_x * 0.04, 0.28, upper_deck_z + ext[2] * 0.15],
-            pivot_blender=[-table_half_x * 0.11, 0.20, upper_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=True),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="glass_transparent", base_color_rgb=[0.90, 0.80, 0.98], transmission=0.82, alpha=0.30, ior=1.5),
-            extra_params={"liquid_rgb": [0.56, 0.20, 0.78], "shape": "squat_jar"},
-        ),
-        DetectedComponentCandidate(
-            candidate_key="mortar_and_pestle",
-            name="Mortar and Pestle",
-            role_tag="mortar",
-            confidence=0.76,
-            provenance="inferred",
-            evidence=["stone bowl on tabletop left"],
-            bounds_min_blender=[-table_half_x * 0.86, -0.22, main_deck_z],
-            bounds_max_blender=[-table_half_x * 0.56, 0.08, main_deck_z + ext[2] * 0.16],
-            pivot_blender=[-table_half_x * 0.71, -0.07, main_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=True),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="stone", base_color_rgb=[0.36, 0.37, 0.39]),
-        ),
-        DetectedComponentCandidate(
-            candidate_key="open_spellbook",
-            name="Open Spellbook",
-            role_tag="book",
-            confidence=0.80,
-            provenance="inferred",
-            evidence=["flat wide rectangular object on tabletop center"],
-            bounds_min_blender=[-table_half_x * 0.30, -0.26, main_deck_z],
-            bounds_max_blender=[table_half_x * 0.32, 0.16, main_deck_z + ext[2] * 0.08],
-            pivot_blender=[0.01, -0.05, main_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=False),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="parchment", base_color_rgb=[0.88, 0.82, 0.68]),
-        ),
-        DetectedComponentCandidate(
-            candidate_key="candleholder",
-            name="Candleholder",
-            role_tag="candleholder",
-            confidence=0.74,
-            provenance="inferred",
-            evidence=["vertical warm brass object with emissive flame"],
-            bounds_min_blender=[table_half_x * 0.42, -0.08, main_deck_z],
-            bounds_max_blender=[table_half_x * 0.62, 0.14, main_deck_z + ext[2] * 0.25],
-            pivot_blender=[table_half_x * 0.50, 0.03, main_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=True),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="brass_gold", base_color_rgb=[0.78, 0.60, 0.24]),
-        ),
-        DetectedComponentCandidate(
-            candidate_key="rolled_scroll",
-            name="Rolled Scroll",
-            role_tag="scroll",
-            confidence=0.70,
-            provenance="inferred",
-            evidence=["horizontal cylindrical parchment prop on tabletop right"],
-            bounds_min_blender=[table_half_x * 0.46, -table_half_y * 0.55, main_deck_z],
-            bounds_max_blender=[table_half_x * 0.86, -table_half_y * 0.18, main_deck_z + ext[2] * 0.07],
-            pivot_blender=[table_half_x * 0.66, -table_half_y * 0.36, main_deck_z],
-            relationship_kind="removable",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=True),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="parchment", base_color_rgb=[0.86, 0.78, 0.62]),
-        ),
-        DetectedComponentCandidate(
-            candidate_key="lower_chest",
-            name="Lower Storage Chest",
-            role_tag="chest",
-            confidence=0.74,
-            provenance="inferred",
-            evidence=["rectangular box resting on lower slatted shelf"],
-            bounds_min_blender=[-table_half_x * 0.62, -table_half_y * 0.36, lower_deck_z],
-            bounds_max_blender=[-table_half_x * 0.14, table_half_y * 0.22, lower_deck_z + ext[2] * 0.18],
-            pivot_blender=[-table_half_x * 0.38, -table_half_y * 0.07, lower_deck_z],
-            relationship_kind="surface_supported",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=False),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="wood", shared_material_id="mat_bench_wood"),
-        ),
-        DetectedComponentCandidate(
-            candidate_key="lower_books",
-            name="Lower Book Stack",
-            role_tag="book_stack",
-            confidence=0.70,
-            provenance="inferred",
-            evidence=["flat stacked rectangles on lower shelf right"],
-            bounds_min_blender=[table_half_x * 0.18, -table_half_y * 0.30, lower_deck_z],
-            bounds_max_blender=[table_half_x * 0.66, table_half_y * 0.26, lower_deck_z + ext[2] * 0.12],
-            pivot_blender=[table_half_x * 0.42, -table_half_y * 0.02, lower_deck_z],
-            relationship_kind="surface_supported",
-            parent_key="workbench_frame",
-            articulation=ArticulationSpec(articulation_type="removable", physics_detachable=False),
-            suggested_method="procedural_parametric",
-            material_profile=ComponentMaterialProfile(material_kind="leather", base_color_rgb=[0.38, 0.22, 0.12]),
-        ),
     ]
+    candidates.extend(measured_prop_candidates)
     warnings = [
-        "Small tabletop props and recessed drawer interiors were inferred from horizontal deck geometry & silhouette clusters; verify placement/scale in Components tab.",
+        f"Measured {len(measured_prop_candidates)} distinct 3D deck prop clusters across 3 tiers; drawer interiors inferred from front apron geometry.",
     ]
     return candidates, warnings
 

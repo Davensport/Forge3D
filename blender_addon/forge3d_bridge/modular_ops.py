@@ -396,6 +396,7 @@ def _export_modular_scene(
         export_yup=True,
         export_texcoords=True,
         export_normals=True,
+        export_tangents=True,
         export_materials="EXPORT",
         export_extras=True,
         export_image_format="AUTO",
@@ -1378,13 +1379,49 @@ def build_reused_wheel_secondary_assembly(
     mat_wood = _make_pbr_mat("Mat_Sec_Wood", (0.56, 0.40, 0.24), roughness=0.76)
 
     # Import saved reusable library wheel (ZERO AI generation!)
+    before_objs = set(bpy.data.objects)
     geometry_ops.import_model(str(Path(wheel_glb_path).resolve()), merge_vertices=False, import_shading="NORMALS")
-    imported = geometry_ops.get_mesh_objects()
+    imported = [o for o in bpy.data.objects if o not in before_objs and o.type == "MESH"]
+    empties = [o for o in bpy.data.objects if o not in before_objs and o.type == "EMPTY"]
     if not imported:
         raise ValueError(f"Library wheel GLB contained no mesh: {wheel_glb_path}")
-    wheel_mesh = imported[0].data
-    for o in list(imported):
-        bpy.data.objects.remove(o, do_unlink=True)
+    # Join multi-part hierarchical wheel GLBs (rim, tire, spokes, hub, rivets) into one reusable wheel mesh!
+    geometry_ops.deselect_all()
+    for o in imported:
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = imported[0]
+    if len(imported) > 1:
+        bpy.ops.object.join()
+    joined = bpy.context.view_layer.objects.active
+    joined.parent = None
+    bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+    pts = [Vector(c) for c in joined.bound_box]
+    rc = Vector((
+        0.5 * (min(p.x for p in pts) + max(p.x for p in pts)),
+        0.5 * (min(p.y for p in pts) + max(p.y for p in pts)),
+        0.5 * (min(p.z for p in pts) + max(p.z for p in pts)),
+    ))
+    ext = Vector((
+        max(p.x for p in pts) - min(p.x for p in pts),
+        max(p.y for p in pts) - min(p.y for p in pts),
+        max(p.z for p in pts) - min(p.z for p in pts),
+    ))
+    for v in joined.data.vertices:
+        v.co -= rc
+    # Align wheel rotation axis (thinnest axis) to X if needed
+    min_ax = min(range(3), key=lambda i: ext[i])
+    if min_ax == 1:
+        joined.rotation_euler = Euler((0.0, 0.0, math.pi * 0.5), "XYZ")
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+    elif min_ax == 2:
+        joined.rotation_euler = Euler((0.0, math.pi * 0.5, 0.0), "XYZ")
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+    joined.data.update()
+    wheel_mesh = joined.data
+    bpy.data.objects.remove(joined, do_unlink=True)
+    for em in empties:
+        if em.name in bpy.data.objects:
+            bpy.data.objects.remove(em, do_unlink=True)
 
     # Measure wheel bounds to fit axle & clearance automatically
     mn_x = min(v.co.x for v in wheel_mesh.vertices) * wheel_scale

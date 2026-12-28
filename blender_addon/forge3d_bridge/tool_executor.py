@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 import bpy
 
-from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_ops, deform_ops, extremity_ops, geometry_ops, inspection_render, modular_ops, potion_bottle, repair_ops, texture_ops, topology_ops
+from . import anatomy_ops, assembly_ops_bl, asymmetric_test_asset, component_first_ops, component_ops, deform_ops, extremity_ops, geometry_ops, inspection_render, modular_ops, potion_bottle, repair_ops, texture_ops, topology_ops
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
@@ -529,6 +529,49 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p["output_glb_path"],
         explode_factor=float(p.get("explode_factor", 0.0)),
         articulation_value=float(p.get("articulation_value", 0.0)),
+    ),
+    "reconstruct_component_first_assembly": lambda p: component_first_ops.reconstruct_component_first_assembly(
+        str(p.get("archetype", "compact_static_prop")),
+        p["source_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        asset_name=str(p.get("asset_name", "Asset")),
+        candidates=p.get("candidates"),
+        triangle_budgets=p.get("triangle_budgets"),
+        texture_library_dir=str(p.get("texture_library_dir", "")),
+        detail_level=str(p.get("detail_level", "detailed")),
+        empty_parent_glb_path=str(p.get("empty_parent_glb_path", "")),
+        gem_variant=str(p.get("gem_variant", "emerald")),
+    ),
+    "extract_single_component_glb": lambda p: component_first_ops.extract_single_component_glb(
+        p["assembly_path"],
+        p["node_name_query"],
+        p["output_glb_path"],
+        include_children=bool(p.get("include_children", True)),
+        recenter_to_origin=bool(p.get("recenter_to_origin", True)),
+    ),
+    "make_component_unique_in_assembly": lambda p: component_first_ops.make_component_unique_in_assembly(
+        p["blend_path"],
+        p["node_name_query"],
+        p.get("output_blend_path", ""),
+    ),
+    "replace_component_in_assembly": lambda p: component_first_ops.replace_component_in_assembly(
+        p["assembly_blend_path"],
+        p["target_node_query"],
+        p["replacement_glb_path"],
+        p["output_glb_path"],
+        p.get("output_blend_path", ""),
+        replace_all_matching=bool(p.get("replace_all_matching", False)),
+        match_target_scale=bool(p.get("match_target_scale", True)),
+        flip_x_for_right_side=bool(p.get("flip_x_for_right_side", False)),
+    ),
+    "render_component_state_preview": lambda p: component_first_ops.render_component_state_preview(
+        p["assembly_path"],
+        p["output_glb_path"],
+        explode_factor=float(p.get("explode_factor", 0.0)),
+        hide_tokens=p.get("hide_tokens"),
+        move_offsets=p.get("move_offsets"),
+        rotate_euler_deg=p.get("rotate_euler_deg"),
     ),
     "shutdown": _handle_shutdown,
 }
