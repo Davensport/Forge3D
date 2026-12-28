@@ -480,6 +480,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         candidates=p.get("candidates"),
         triangle_budgets=p.get("triangle_budgets"),
         texture_library_dir=str(p.get("texture_library_dir", "")),
+        reconstruction_profile=str(p.get("reconstruction_profile", "fidelity_hybrid")),
+        harmonized_textures_dir=str(p.get("harmonized_textures_dir", "")),
+        gem_variant=str(p.get("gem_variant", "emerald")),
     ),
     "reconstruct_workbench_assembly": lambda p: modular_ops.reconstruct_workbench_assembly(
         p["source_glb_path"],
@@ -489,6 +492,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         candidates=p.get("candidates"),
         triangle_budgets=p.get("triangle_budgets"),
         texture_library_dir=str(p.get("texture_library_dir", "")),
+        reconstruction_profile=str(p.get("reconstruction_profile", "fidelity_hybrid")),
+        harmonized_textures_dir=str(p.get("harmonized_textures_dir", "")),
+        gem_variant=str(p.get("gem_variant", "emerald")),
     ),
     "reconstruct_weapon_assembly": lambda p: modular_ops.reconstruct_weapon_assembly(
         p["source_glb_path"],
@@ -498,6 +504,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         candidates=p.get("candidates"),
         triangle_budgets=p.get("triangle_budgets"),
         texture_library_dir=str(p.get("texture_library_dir", "")),
+        reconstruction_profile=str(p.get("reconstruction_profile", "fidelity_hybrid")),
+        harmonized_textures_dir=str(p.get("harmonized_textures_dir", "")),
+        gem_variant=str(p.get("gem_variant", "emerald")),
     ),
     "reconstruct_stacked_prop_assembly": lambda p: modular_ops.reconstruct_stacked_prop_assembly(
         p["source_glb_path"],
@@ -513,6 +522,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         p.get("output_blend_path", ""),
         asset_name=str(p.get("asset_name", "Secondary_Rack_Cart")),
         wheel_scale=float(p.get("wheel_scale", 0.85)),
+        texture_library_dir=str(p.get("texture_library_dir", "")),
     ),
     "export_exploded_or_posed_preview": lambda p: modular_ops.export_exploded_or_posed_preview(
         p["input_glb_path"],

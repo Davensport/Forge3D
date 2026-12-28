@@ -42,7 +42,15 @@ RegionMetadataProvenance = Literal[
     "user_configured",
     "future_ai_segmentation",
 ]
-GenerationMode = Literal["standard", "hybrid", "modular"]
+GenerationMode = Literal["standard", "draft_modular", "hybrid", "modular"]
+ReconstructionStrategy = Literal[
+    "preserve",
+    "extract_and_repair",
+    "independent_ai",
+    "procedural_precision",
+    "hybrid_reconstruct",
+    "library_reuse",
+]
 ComponentGenerationMethod = Literal[
     "ai_full_mesh",
     "ai_regional_4view",
@@ -145,6 +153,10 @@ class DetectedComponentCandidate(BaseModel):
     parent_key: str = ""
     articulation: ArticulationSpec = Field(default_factory=ArticulationSpec)
     suggested_method: ComponentGenerationMethod = "mesh_extraction"
+    reconstruction_strategy: ReconstructionStrategy = "extract_and_repair"
+    strategy_justification: str = ""
+    geometry_retention_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    texture_preservation_mode: str = "original_pbr"
     material_profile: ComponentMaterialProfile = Field(default_factory=ComponentMaterialProfile)
     symmetry_pair_key: str = ""
     extra_params: dict[str, Any] = Field(default_factory=dict)
@@ -430,6 +442,11 @@ class ComponentNode(BaseModel):
     downstream_cache_version: str = ""
     # Universal modular generation, articulation & library reuse metadata
     generation_method: ComponentGenerationMethod | None = None
+    reconstruction_strategy: ReconstructionStrategy = "extract_and_repair"
+    strategy_justification: str = ""
+    geometry_retention_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    texture_preservation_mode: str = "original_pbr"
+    previous_mesh_rel_path: str = ""
     identification_provenance: IdentificationProvenance = "project_metadata"
     confidence_score: float = Field(default=1.0, ge=0.0, le=1.0)
     relationship_kind: RelationshipKind = "static_attachment"

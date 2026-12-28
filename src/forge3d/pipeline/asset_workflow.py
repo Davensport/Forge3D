@@ -79,7 +79,8 @@ class AssetWorkflowConfig(BaseModel):
     run_id: str = ""
     asset_name: str = "ForgeAsset"
     asset_category: AssetCategory = AssetCategory.CUSTOM
-    generation_mode: Literal["standard", "hybrid", "modular"] = "standard"
+    generation_mode: Literal["standard", "draft_modular", "hybrid", "modular"] = "standard"
+    preserve_original_geometry: bool = True
     enable_auto_component_detection: bool = True
     component_overrides: list[dict[str, Any]] = Field(default_factory=list)
     art_style: str = "stylized_realistic"
@@ -133,6 +134,7 @@ class AssetWorkflowManifest(BaseModel):
     modular_detection_report: dict[str, Any] = Field(default_factory=dict)
     modular_assembly_summary: dict[str, Any] = Field(default_factory=dict)
     modular_verification: dict[str, Any] = Field(default_factory=dict)
+    fidelity_validation: dict[str, Any] = Field(default_factory=dict)
     companion_metadata_path: str = ""
     godot_verification: dict[str, Any] = Field(default_factory=dict)
     completed: bool = False
@@ -783,66 +785,95 @@ class AssetWorkflowRunner:
                     st.message = "Disabled by user."
                     _record_op("bake_texture", "ok", "Skipped (disabled by user).")
                 else:
-                    t0 = time.perf_counter()
-                    st.status = "running"
-                    _emit("bake_texture", 0.72, f"Starting UV unwrap & {config.texture_resolution}px PBR texturing…")
-                    from forge3d.texturing.desktop_texturing import run_desktop_texturing_stage
+                    # Fast existing-master modular conversion path:
+                    # Preserve embedded 2K/4K PBR textures directly when reusing an already-textured GLB!
+                    reuse_p = Path(config.reuse_existing_mesh_path) if config.reuse_existing_mesh_path else None
+                    preserve_existing_tex = False
+                    existing_audit: dict[str, Any] = {}
+                    if (
+                        config.preserve_original_geometry
+                        and config.generation_mode in ("hybrid", "modular", "draft_modular")
+                        and reuse_p is not None
+                        and reuse_p.exists()
+                        and reuse_p.suffix.lower() in (".glb", ".gltf")
+                    ):
+                        from forge3d.components.fidelity_texturing import audit_glb_textures
 
-                    safe_static_tex, _, _ = filter_static_geometry_references(
-                        project.metadata.references,
-                        project.metadata.functional_references,
-                    )
-                    tex_res = run_desktop_texturing_stage(
-                        None,
-                        get_bridge=_ensure_blender,
-                        release_blender=_release_blender,
-                        project=project,
-                        asset_name=config.asset_name,
-                        asset_category=config.asset_category,
-                        art_style=config.art_style,
-                        highres_glb_path=manifest.highres_source_glb or manifest.active_working_glb,
-                        working_proxy_glb_path=manifest.active_working_glb,
-                        output_dir=run_dir / "stage6_texturing",
-                        static_refs=safe_static_tex,
-                        requested_resolution=int(config.texture_resolution),
-                        enable_ai_texturing=bool(config.enable_ai_texturing),
-                        texture_worker_python=self.texture_worker_python,
-                        models_dir=self.models_dir,
-                        gpu_manager=self.gpu_manager,
-                        cancel_event=cancel_event,
-                        progress_cb=lambda msg, p: _emit("bake_texture", 0.72 + 0.16 * float(p), msg),
-                    )
-                    manifest.active_working_glb = str(tex_res["textured_glb"])
-                    manifest.texture_maps = dict(tex_res["maps"])
-                    manifest.texturing_mode = str(tex_res["texturing_mode"])
-                    manifest.texturing_cache_key = str(tex_res.get("texturing_cache_key") or "")
-                    manifest.reference_utilization = dict(tex_res.get("reference_utilization") or {})
-                    manifest.texture_quality_report = dict(tex_res.get("quality_report") or {})
-                    st.output_path = str(tex_res["textured_glb"])
-                    st.status = "done"
-                    st.elapsed_seconds = round(time.perf_counter() - t0, 2)
-                    ga = tex_res["glb_audit"]
-                    qc_warns = list((manifest.texture_quality_report or {}).get("warnings") or [])
-                    qc_fixes = list((manifest.texture_quality_report or {}).get("auto_corrections") or [])
-                    qc_tag = ""
-                    if qc_warns or qc_fixes:
-                        qc_tag = f" | QC: {len(qc_warns)} warn, {len(qc_fixes)} auto-fix"
-                    st.message = (
-                        f"{tex_res['texturing_mode']} @ {tex_res['effective_resolution']}px "
-                        f"({ga['materials']} mat, {ga['images']} img, {tex_res['uv_method']}){qc_tag}{tex_res.get('note', '')}"
-                    )
-                    _record_op("bake_texture", "ok", st.message, st.elapsed_seconds)
-                    for w_item in qc_warns:
-                        logger.warning("Texture QC [%s]: %s", w_item.get("code"), w_item.get("message"))
-                        _record_op("texture_qc", "warning", f"[{w_item.get('code')}] {w_item.get('message')}")
-                    for c_item in qc_fixes:
-                        logger.info("Texture QC auto-correction [%s]: %s (%.2f%%)", c_item.get("code"), c_item.get("description"), float(c_item.get("affected_pct", 0.0)))
-                        _record_op("texture_qc_fix", "ok", f"[{c_item.get('code')}] {c_item.get('description')}")
+                        existing_audit = audit_glb_textures(manifest.active_working_glb)
+                        if existing_audit.get("images", 0) >= 2 and existing_audit.get("has_uv0"):
+                            preserve_existing_tex = True
+
+                    if preserve_existing_tex:
+                        st.status = "done"
+                        st.output_path = manifest.active_working_glb
+                        st.elapsed_seconds = 0.0
+                        manifest.texturing_mode = "preserved_existing_master_pbr"
+                        st.message = (
+                            f"Preserved existing master PBR ({existing_audit.get('images')} img, "
+                            f"max {existing_audit.get('max_res')}px) — skipped redundant re-bake."
+                        )
+                        _record_op("bake_texture", "ok", st.message, 0.0)
+                    else:
+                        t0 = time.perf_counter()
+                        st.status = "running"
+                        _emit("bake_texture", 0.72, f"Starting UV unwrap & {config.texture_resolution}px PBR texturing…")
+                        from forge3d.texturing.desktop_texturing import run_desktop_texturing_stage
+
+                        safe_static_tex, _, _ = filter_static_geometry_references(
+                            project.metadata.references,
+                            project.metadata.functional_references,
+                        )
+                        tex_res = run_desktop_texturing_stage(
+                            None,
+                            get_bridge=_ensure_blender,
+                            release_blender=_release_blender,
+                            project=project,
+                            asset_name=config.asset_name,
+                            asset_category=config.asset_category,
+                            art_style=config.art_style,
+                            highres_glb_path=manifest.highres_source_glb or manifest.active_working_glb,
+                            working_proxy_glb_path=manifest.active_working_glb,
+                            output_dir=run_dir / "stage6_texturing",
+                            static_refs=safe_static_tex,
+                            requested_resolution=int(config.texture_resolution),
+                            enable_ai_texturing=bool(config.enable_ai_texturing),
+                            texture_worker_python=self.texture_worker_python,
+                            models_dir=self.models_dir,
+                            gpu_manager=self.gpu_manager,
+                            cancel_event=cancel_event,
+                            progress_cb=lambda msg, p: _emit("bake_texture", 0.72 + 0.16 * float(p), msg),
+                        )
+                        manifest.active_working_glb = str(tex_res["textured_glb"])
+                        manifest.texture_maps = dict(tex_res["maps"])
+                        manifest.texturing_mode = str(tex_res["texturing_mode"])
+                        manifest.texturing_cache_key = str(tex_res.get("texturing_cache_key") or "")
+                        manifest.reference_utilization = dict(tex_res.get("reference_utilization") or {})
+                        manifest.texture_quality_report = dict(tex_res.get("quality_report") or {})
+                        st.output_path = str(tex_res["textured_glb"])
+                        st.status = "done"
+                        st.elapsed_seconds = round(time.perf_counter() - t0, 2)
+                        ga = tex_res["glb_audit"]
+                        qc_warns = list((manifest.texture_quality_report or {}).get("warnings") or [])
+                        qc_fixes = list((manifest.texture_quality_report or {}).get("auto_corrections") or [])
+                        qc_tag = ""
+                        if qc_warns or qc_fixes:
+                            qc_tag = f" | QC: {len(qc_warns)} warn, {len(qc_fixes)} auto-fix"
+                        st.message = (
+                            f"{tex_res['texturing_mode']} @ {tex_res['effective_resolution']}px "
+                            f"({ga['materials']} mat, {ga['images']} img, {tex_res['uv_method']}){qc_tag}{tex_res.get('note', '')}"
+                        )
+                        _record_op("bake_texture", "ok", st.message, st.elapsed_seconds)
+                        for w_item in qc_warns:
+                            logger.warning("Texture QC [%s]: %s", w_item.get("code"), w_item.get("message"))
+                            _record_op("texture_qc", "warning", f"[{w_item.get('code')}] {w_item.get('message')}")
+                        for c_item in qc_fixes:
+                            logger.info("Texture QC auto-correction [%s]: %s (%.2f%%)", c_item.get("code"), c_item.get("description"), float(c_item.get("affected_pct", 0.0)))
+                            _record_op("texture_qc_fix", "ok", f"[{c_item.get('code')}] {c_item.get('description')}")
                 _snap("after_bake_texture")
                 save_workflow_manifest(run_dir, manifest)
 
-            # --- Optional Hybrid / Modular Component Reconstruction ---
-            if config.generation_mode in ("hybrid", "modular"):
+            # --- Optional Hybrid / Draft Modular / Detailed Modular Component Reconstruction ---
+            if config.generation_mode in ("draft_modular", "hybrid", "modular"):
                 _check_cancel()
                 t_mod = time.perf_counter()
                 _emit("export", 0.88, f"Running {config.generation_mode} component identification & modular reconstruction…")
@@ -857,12 +888,14 @@ class AssetWorkflowRunner:
                         asset_category=config.asset_category,
                         generation_mode=config.generation_mode,
                         target_triangles=int(config.target_triangles),
+                        texture_resolution=int(config.texture_resolution),
                         project=project,
                         user_overrides=config.component_overrides or None,
                         force_stacked_split=(config.generation_mode == "modular"),
                         progress_cb=lambda msg, p: _emit("export", 0.88 + 0.05 * float(p), msg),
                     )
                     manifest.modular_detection_report = dict(mod_res.get("detection_report") or {})
+                    manifest.fidelity_validation = dict(mod_res.get("fidelity_validation") or {})
                     if not mod_res.get("skipped_modular") and mod_res.get("modular_glb_path"):
                         manifest.active_working_glb = str(mod_res["modular_glb_path"])
                         if mod_res.get("editable_blend_path"):
@@ -871,6 +904,7 @@ class AssetWorkflowRunner:
                         manifest.modular_verification = dict(mod_res.get("spatial_validation") or {})
                         manifest.modular_assembly_summary = {
                             "detected_archetype": mod_res.get("detected_archetype"),
+                            "reconstruction_profile": mod_res.get("reconstruction_profile"),
                             "assembly_id": mod_res.get("assembly_id"),
                             "blender_report": mod_res.get("blender_report") or {},
                             "elapsed_seconds": round(time.perf_counter() - t_mod, 2),

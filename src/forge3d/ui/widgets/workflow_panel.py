@@ -195,12 +195,14 @@ class WorkflowPanel(QWidget):
         self.gen_mode_combo = QComboBox()
         self.gen_mode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.gen_mode_combo.addItem("Standard (Single Mesh)", "standard")
-        self.gen_mode_combo.addItem("Hybrid (Auto-Detect & Reconstruct Parts)", "hybrid")
-        self.gen_mode_combo.addItem("Modular (Independent Component Assembly)", "modular")
+        self.gen_mode_combo.addItem("Fidelity Hybrid — Recommended (Preserve Detail + Modular)", "hybrid")
+        self.gen_mode_combo.addItem("Draft Modular (Fast Primitive Prototype)", "draft_modular")
+        self.gen_mode_combo.addItem("Detailed Modular (Full Independent Assembly)", "modular")
         self.gen_mode_combo.setToolTip(
             "Standard preserves single-mesh workflow for simple props. "
-            "Hybrid detects complex articulated/removable parts and reconstructs them cleanly. "
-            "Modular forces independent multi-component separation."
+            "Fidelity Hybrid preserves original high-detail AI geometry & 2K/4K PBR materials while making key components independent & articulated. "
+            "Draft Modular builds fast simplified procedural prototypes. "
+            "Detailed Modular forces full independent component separation."
         )
         f.addRow("Gen Mode:", self.gen_mode_combo)
 
@@ -271,6 +273,8 @@ class WorkflowPanel(QWidget):
         ov.setSpacing(4)
         self.chk_repair = QCheckBox("Safe Boundary Repair (preserves intentional openings)")
         self.chk_repair.setChecked(True)
+        self.chk_preserve_orig = QCheckBox("Preserve Original Geometry & 2K/4K Materials (Modular)")
+        self.chk_preserve_orig.setChecked(True)
         self.chk_optimize = QCheckBox("Optimize Regional Triangle Budget")
         self.chk_optimize.setChecked(True)
         self.chk_facial = QCheckBox("Reconstruct Functional Facial Anatomy (eyes/lids/jaw)")
@@ -299,6 +303,7 @@ class WorkflowPanel(QWidget):
         self.chk_godot.setChecked(True)
         for cb in (
             self.chk_repair,
+            self.chk_preserve_orig,
             self.chk_optimize,
             self.chk_facial,
             self.chk_extremities,
@@ -556,11 +561,16 @@ class WorkflowPanel(QWidget):
             parts.append("QC OK")
             self.qc_summary_lbl.setStyleSheet(f"color: {ACCENT_EMERALD};")
         mv = manifest.modular_verification or {}
+        fv = manifest.fidelity_validation or {}
         if mv:
             parts.append(
                 f"Modular: {mv.get('mesh_node_count', 0)} parts, {mv.get('material_count', 0)} mats, "
                 f"ok={mv.get('ok', False)}"
             )
+            if fv:
+                parts.append(
+                    f"Fidelity: {fv.get('status', '?')} ({fv.get('geometry_retention_pct', 0.0):.0f}% orig retained)"
+                )
         elif (manifest.modular_assembly_summary or {}).get("skipped_modular"):
             parts.append("Modular: kept Standard")
         self.qc_summary_lbl.setText(" | ".join(parts))
@@ -599,6 +609,7 @@ class WorkflowPanel(QWidget):
             asset_name=self.name_edit.text().strip() or "ForgeAsset",
             asset_category=cat,
             generation_mode=str(self.gen_mode_combo.currentData() or "standard"),  # type: ignore[arg-type]
+            preserve_original_geometry=self.chk_preserve_orig.isChecked(),
             art_style=str(self.style_combo.currentData() or "stylized_realistic"),
             species_hint=str(self.species_combo.currentData() or "auto"),
             quality_preset=self.preset_combo.currentData() or GenerationQualityPreset.BALANCED,

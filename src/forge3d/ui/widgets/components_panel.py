@@ -178,6 +178,10 @@ class ComponentsPanel(QWidget):
     save_component_library_requested = Signal(str)       # component_id
     replace_from_library_requested = Signal(str)         # component_id
     assign_material_profile_requested = Signal(str, str) # component_id, material_kind
+    assign_strategy_requested = Signal(str, str)         # component_id, reconstruction_strategy
+    regenerate_component_requested = Signal(str, str)    # component_id, strategy
+    rollback_component_requested = Signal(str)           # component_id
+    compare_before_after_requested = Signal()
 
     def __init__(self, settings: AppSettings | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -754,6 +758,39 @@ class ComponentsPanel(QWidget):
         mat_row.addWidget(self.mat_assign_btn)
         mv.addLayout(mat_row)
 
+        strat_row = QHBoxLayout()
+        strat_row.addWidget(QLabel("Strategy:"))
+        self.strategy_combo = QComboBox()
+        for s_lbl, s_id in (
+            ("Preserve Original", "preserve"),
+            ("Extract & Repair", "extract_and_repair"),
+            ("Hybrid Reconstruct", "hybrid_reconstruct"),
+            ("Procedural Precision", "procedural_precision"),
+            ("Independent AI (4-View)", "independent_ai"),
+            ("Library Reuse", "library_reuse"),
+        ):
+            self.strategy_combo.addItem(s_lbl, s_id)
+        self.strategy_combo.currentIndexChanged.connect(self._on_strategy_changed)
+        strat_row.addWidget(self.strategy_combo, 1)
+        mv.addLayout(strat_row)
+
+        sact_row = QHBoxLayout()
+        self.regen_comp_btn = QPushButton("Regenerate")
+        self.rollback_comp_btn = QPushButton("Rollback")
+        self.compare_ba_btn = QPushButton("Before / After")
+        for b in (self.regen_comp_btn, self.rollback_comp_btn, self.compare_ba_btn):
+            b.setStyleSheet("padding:2px 6px; font-size:7.6pt;")
+            sact_row.addWidget(b, 1)
+        self.regen_comp_btn.clicked.connect(self._on_regenerate_component_clicked)
+        self.rollback_comp_btn.clicked.connect(self._on_rollback_component_clicked)
+        self.compare_ba_btn.clicked.connect(self.compare_before_after_requested.emit)
+        mv.addLayout(sact_row)
+
+        self.strategy_just_lbl = QLabel("Strategy: —")
+        self.strategy_just_lbl.setObjectName("muted")
+        self.strategy_just_lbl.setWordWrap(True)
+        mv.addWidget(self.strategy_just_lbl)
+
         lib_row = QHBoxLayout()
         self.save_lib_btn = QPushButton("Save to Library…")
         self.replace_lib_btn = QPushButton("Replace from Library…")
@@ -922,6 +959,15 @@ class ComponentsPanel(QWidget):
                 mk_idx = self.mat_kind_combo.findData(node.material_profile.material_kind)
                 if mk_idx >= 0:
                     self.mat_kind_combo.setCurrentIndex(mk_idx)
+            if hasattr(self, "strategy_combo"):
+                st_idx = self.strategy_combo.findData(node.reconstruction_strategy)
+                if st_idx >= 0:
+                    self.strategy_combo.setCurrentIndex(st_idx)
+            if hasattr(self, "strategy_just_lbl"):
+                just = node.strategy_justification or f"{node.reconstruction_strategy} ({node.texture_preservation_mode})"
+                self.strategy_just_lbl.setText(f"Strategy: {just}")
+            if hasattr(self, "rollback_comp_btn"):
+                self.rollback_comp_btn.setEnabled(bool(node.previous_mesh_rel_path))
 
             # Sync pivot angle
             self.pivot_spin.setValue(float(node.pivot_angle_deg))
@@ -1337,3 +1383,19 @@ class ComponentsPanel(QWidget):
     def _on_replace_from_library(self) -> None:
         if self._selected_component_id:
             self.replace_from_library_requested.emit(self._selected_component_id)
+
+    def _on_strategy_changed(self) -> None:
+        if self._updating_controls or not self._selected_component_id:
+            return
+        st = str(self.strategy_combo.currentData() or "extract_and_repair")
+        self.assign_strategy_requested.emit(self._selected_component_id, st)
+
+    def _on_regenerate_component_clicked(self) -> None:
+        if not self._selected_component_id:
+            return
+        st = str(self.strategy_combo.currentData() or "extract_and_repair")
+        self.regenerate_component_requested.emit(self._selected_component_id, st)
+
+    def _on_rollback_component_clicked(self) -> None:
+        if self._selected_component_id:
+            self.rollback_component_requested.emit(self._selected_component_id)

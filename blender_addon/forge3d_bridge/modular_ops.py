@@ -544,8 +544,23 @@ def reconstruct_wheeled_assembly(
     candidates: list[dict[str, Any]] | None = None,
     triangle_budgets: dict[str, int] | None = None,
     texture_library_dir: str = "",
+    reconstruction_profile: str = "fidelity_hybrid",
+    harmonized_textures_dir: str = "",
+    gem_variant: str = "emerald",
 ) -> dict[str, Any]:
     """Separate/reconstruct wheeled vehicle into Cargo Body, Frame, Axle, Handles & Instanced Wheels."""
+    if reconstruction_profile != "draft_primitive":
+        from . import fidelity_ops
+
+        return fidelity_ops.reconstruct_wheeled_assembly_fidelity(
+            source_glb_path,
+            output_glb_path,
+            output_blend_path,
+            asset_name=asset_name,
+            candidates=candidates,
+            triangle_budgets=triangle_budgets,
+            texture_library_dir=harmonized_textures_dir or texture_library_dir,
+        )
     t0 = time.perf_counter()
     geometry_ops.reset_scene()
     cands = candidates or []
@@ -816,8 +831,23 @@ def reconstruct_workbench_assembly(
     candidates: list[dict[str, Any]] | None = None,
     triangle_budgets: dict[str, int] | None = None,
     texture_library_dir: str = "",
+    reconstruction_profile: str = "fidelity_hybrid",
+    harmonized_textures_dir: str = "",
+    gem_variant: str = "emerald",
 ) -> dict[str, Any]:
     """Reconstruct workbench structure with hollow drawer bays, sliding drawers & removable props."""
+    if reconstruction_profile != "draft_primitive":
+        from . import fidelity_ops
+
+        return fidelity_ops.reconstruct_workbench_assembly_fidelity(
+            source_glb_path,
+            output_glb_path,
+            output_blend_path,
+            asset_name=asset_name,
+            candidates=candidates,
+            triangle_budgets=triangle_budgets,
+            texture_library_dir=harmonized_textures_dir or texture_library_dir,
+        )
     t0 = time.perf_counter()
     geometry_ops.reset_scene()
     cands = candidates or []
@@ -1070,8 +1100,24 @@ def reconstruct_weapon_assembly(
     candidates: list[dict[str, Any]] | None = None,
     triangle_budgets: dict[str, int] | None = None,
     texture_library_dir: str = "",
+    reconstruction_profile: str = "fidelity_hybrid",
+    harmonized_textures_dir: str = "",
+    gem_variant: str = "emerald",
 ) -> dict[str, Any]:
     """Reconstruct crisp symmetrical sword components with equipment grip socket & faceted gemstone."""
+    if reconstruction_profile != "draft_primitive":
+        from . import fidelity_ops
+
+        return fidelity_ops.reconstruct_weapon_assembly_fidelity(
+            source_glb_path,
+            output_glb_path,
+            output_blend_path,
+            asset_name=asset_name,
+            candidates=candidates,
+            triangle_budgets=triangle_budgets,
+            texture_library_dir=harmonized_textures_dir or texture_library_dir,
+            gem_variant=gem_variant,
+        )
     t0 = time.perf_counter()
     geometry_ops.reset_scene()
     cands = candidates or []
@@ -1289,7 +1335,14 @@ def reconstruct_stacked_prop_assembly(
     bpy.data.objects.remove(src_obj, do_unlink=True)
     sock = _make_socket("upper_mount", (0.0, 0.0, z_split), parent=obj_base, collection=col, extras={"relationship": "static_attachment"})
     exp = _export_modular_scene(output_glb_path, output_blend_path, objs_to_export=[obj_base, obj_top, sock])
-    return {**exp, "z_split": round(z_split, 5), "elapsed_seconds": round(time.perf_counter() - t0, 2)}
+    return {
+        **exp,
+        "z_split": round(z_split, 5),
+        "original_triangles": int(exp.get("total_triangles", 0)),
+        "preserved_original_triangles": int(exp.get("total_triangles", 0)),
+        "geometry_retention_pct": 100.0,
+        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1304,8 +1357,20 @@ def build_reused_wheel_secondary_assembly(
     *,
     asset_name: str = "Secondary_Rack_Cart",
     wheel_scale: float = 0.85,
+    texture_library_dir: str = "",
 ) -> dict[str, Any]:
     """Build a completely different secondary 2-wheel hand-truck reusing a saved library wheel GLB."""
+    if texture_library_dir:
+        from . import fidelity_ops
+
+        return fidelity_ops.build_reused_wheel_secondary_fidelity(
+            wheel_glb_path,
+            output_glb_path,
+            output_blend_path,
+            asset_name=asset_name,
+            wheel_scale=wheel_scale,
+            texture_library_dir=texture_library_dir,
+        )
     t0 = time.perf_counter()
     geometry_ops.reset_scene()
     col = _make_collection(f"Forge3D_Reuse_{asset_name}")

@@ -341,6 +341,9 @@ class ModularReconstructParams(BaseModel):
     candidates: list[dict[str, Any]] | None = None
     triangle_budgets: dict[str, int] | None = None
     texture_library_dir: str = ""
+    reconstruction_profile: Literal["fidelity_hybrid", "draft_primitive"] = "fidelity_hybrid"
+    harmonized_textures_dir: str = ""
+    gem_variant: str = "emerald"
 
 
 class BuildReusedWheelSecondaryParams(BaseModel):
@@ -349,6 +352,7 @@ class BuildReusedWheelSecondaryParams(BaseModel):
     output_blend_path: str = ""
     asset_name: str = "Secondary_Rack_Cart"
     wheel_scale: float = Field(default=0.85, gt=0.1, le=5.0)
+    texture_library_dir: str = ""
 
 
 class ExportExplodedOrPosedPreviewParams(BaseModel):

@@ -31,12 +31,13 @@ var dragging := false
 var hud: Label
 
 var active_scene := 1
-var compare_mode := 2   # 0=Original, 1=Modular, 2=Side-by-Side
+var compare_mode := 3   # Scene 1: 0=Original, 1=Draft Modular, 2=Fidelity Hybrid, 3=3-Way Lineup; Others: 0=Orig, 1=Mod, 2=Side-by-Side
 var exploded := false
 var wireframe := false
 
 # Cart state
 var cart_orig: Node3D
+var cart_draft: Node3D
 var cart_mod: Node3D
 var cart_wheel_l: Node3D
 var cart_wheel_r: Node3D
@@ -224,12 +225,14 @@ func _load_assets():
 		add_child(r)
 		scene_roots[i] = r
 
-	# [1] Medieval Cart
+	# [1] Medieval Cart (3-Way: Original V3 vs Draft Modular 7f01b47 vs Fidelity Hybrid NEW)
 	var r1: Node3D = scene_roots[1]
 	cart_orig = _spawn("res://assets/cart_orig.glb", r1)
+	cart_draft = _spawn("res://assets/cart_draft.glb", r1)
 	cart_mod = _spawn("res://assets/cart_mod.glb", r1)
-	cart_orig.position = Vector3(-1.35, 0.0, 0.0)
-	cart_mod.position = Vector3(1.35, 0.0, 0.0)
+	cart_orig.position = Vector3(-2.35, 0.0, 0.0)
+	cart_draft.position = Vector3(0.0, 0.0, 0.0)
+	cart_mod.position = Vector3(2.35, 0.0, 0.0)
 	cart_mod_rest = cart_mod.transform
 	cart_wheel_l = _find_part(cart_mod, "wheel_left")
 	cart_wheel_r = _find_part(cart_mod, "wheel_right")
@@ -301,24 +304,37 @@ func _record_rest_positions(root: Node, prefix: String):
 		exp_rest[prefix + str(n.get_path())] = n.position
 
 func _apply_compare_visibility():
-	var show_o := (compare_mode == 0 or compare_mode == 2)
-	var show_m := (compare_mode == 1 or compare_mode == 2)
 	if active_scene == 1:
-		cart_orig.visible = show_o; cart_mod.visible = show_m
-		cart_orig.position.x = 0.0 if compare_mode == 0 else -1.35
-		cart_mod.position.x = 0.0 if compare_mode == 1 else 1.35
-	elif active_scene == 2:
+		var m := compare_mode % 4
+		cart_orig.visible = (m == 0 or m == 3)
+		cart_draft.visible = (m == 1 or m == 3)
+		cart_mod.visible = (m == 2 or m == 3)
+		if m == 0:
+			cart_orig.position.x = 0.0
+		elif m == 1:
+			cart_draft.position.x = 0.0
+		elif m == 2:
+			cart_mod.position.x = 0.0
+		else:
+			cart_orig.position.x = -2.35
+			cart_draft.position.x = 0.0
+			cart_mod.position.x = 2.35
+		return
+	var mm := compare_mode % 3
+	var show_o := (mm == 0 or mm == 2)
+	var show_m := (mm == 1 or mm == 2)
+	if active_scene == 2:
 		wb_orig.visible = show_o; wb_mod.visible = show_m
-		wb_orig.position.x = 0.0 if compare_mode == 0 else -1.45
-		wb_mod.position.x = 0.0 if compare_mode == 1 else 1.45
+		wb_orig.position.x = 0.0 if mm == 0 else -1.45
+		wb_mod.position.x = 0.0 if mm == 1 else 1.45
 	elif active_scene == 3:
 		sw_orig.visible = show_o; sw_mod.visible = show_m
-		sw_orig.position.x = 0.0 if compare_mode == 0 else -0.75
-		sw_mod.position.x = 0.0 if compare_mode == 1 else 0.75
+		sw_orig.position.x = 0.0 if mm == 0 else -0.75
+		sw_mod.position.x = 0.0 if mm == 1 else 0.75
 	elif active_scene == 4:
 		av_orig.visible = show_o; av_mod.visible = show_m
-		av_orig.position.x = 0.0 if compare_mode == 0 else -1.35
-		av_mod.position.x = 0.0 if compare_mode == 1 else 1.35
+		av_orig.position.x = 0.0 if mm == 0 else -1.35
+		av_mod.position.x = 0.0 if mm == 1 else 1.35
 
 func _switch_scene(idx: int):
 	active_scene = idx
@@ -327,7 +343,7 @@ func _switch_scene(idx: int):
 		scene_roots[k].visible = (k == idx)
 	exploded = false
 	_apply_compare_visibility()
-	if idx == 1: target = Vector3(0.0, 0.0, 0.0); dist = 4.6; yaw = 0.55; pitch = 0.24
+	if idx == 1: target = Vector3(0.0, 0.0, 0.0); dist = 6.2; yaw = 0.44; pitch = 0.22
 	elif idx == 2: target = Vector3(0.0, 0.44, 0.0); dist = 4.9; yaw = 0.35; pitch = 0.22
 	elif idx == 3: target = Vector3(0.0, 0.45, 0.0); dist = 2.9; yaw = 0.22; pitch = 0.12
 	elif idx == 4: target = Vector3(0.0, 0.38, 0.0); dist = 4.2; yaw = 0.48; pitch = 0.24
@@ -431,10 +447,11 @@ func _update_hud():
 	var names: Array = ["", "1: Medieval Cart", "2: Alchemy Workbench", "3: Fantasy Sword", "4: Anvil V2", "5: Library Wheel Reuse"]
 	var sname: String = str(names[active_scene])
 	var mode_tag: String = "MODE: GODOT PHYSICS" if phys_active else "MODE: AUTHORED ARTICULATION"
-	var l1: String = "Forge3D Modular Showcase | " + sname + " | " + mode_tag + " | Keys [1-5] Scene | [M] Orig/Mod/Both | [E] Explode | [F] Wire"
+	var l1: String = "Forge3D Modular Showcase (Fidelity v2) | " + sname + " | " + mode_tag + " | Keys [1-5] Scene | [M] Compare/Lineup | [E] Explode | [F] Wire"
 	var l2: String = ""
 	if active_scene == 1:
-		l2 = "[W] Wheel Spin: " + str(cart_spin) + " | [T] Roll Travel: " + str(cart_roll) + " | [L] Left Wheel Detach | [R] Right Wheel Detach | [P] Physics Drop Wheel"
+		var cm_labels: Array = ["Original V3", "Draft Modular (7f01b47)", "Fidelity Hybrid (NEW)", "3-Way Lineup (Orig | Draft | Fidelity)"]
+		l2 = "[M] View: " + str(cm_labels[compare_mode % 4]) + " | [W] Spin | [T] Roll | [L/R] Detach Wheels | [P] Physics Drop"
 	elif active_scene == 2:
 		l2 = "[D] Left Drawer | [G] Right Drawer | [B] Lift Green Bottle | [K] Move Mortar"
 	elif active_scene == 3:
@@ -457,7 +474,10 @@ func _unhandled_input(ev):
 			KEY_3: _switch_scene(3)
 			KEY_4: _switch_scene(4)
 			KEY_5: _switch_scene(5)
-			KEY_M: compare_mode = (compare_mode + 1) % 3; _apply_compare_visibility()
+			KEY_M:
+				if active_scene == 1: compare_mode = (compare_mode + 1) % 4
+				else: compare_mode = (compare_mode + 1) % 3
+				_apply_compare_visibility(); _update_hud()
 			KEY_E: _toggle_explode()
 			KEY_F: _toggle_wireframe()
 			KEY_W:

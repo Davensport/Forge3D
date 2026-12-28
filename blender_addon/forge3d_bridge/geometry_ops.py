@@ -231,6 +231,25 @@ def inspect_scene_mesh_stats() -> dict[str, Any]:
     }
 
 
+def purge_stale_gltf_node_groups() -> int:
+    """Remove stale glTF helper node groups so Blender 5.2 re-imports PBR GLBs cleanly.
+
+    Blender's `export_scene.gltf` / `texture_ops.export_textured_pbr_glb` can leave a
+    legacy `"glTF Settings"` or `"glTF Material Output"` node group inside the persistent
+    session. Re-importing a textured GLB later in the same session can then crash inside
+    `io_scene_gltf2` with `KeyError: 'Iridescence Factor'`.
+    """
+    removed = 0
+    for grp in list(bpy.data.node_groups):
+        if grp.name.startswith("glTF Material Output") or grp.name.startswith("glTF Settings") or grp.users == 0:
+            try:
+                bpy.data.node_groups.remove(grp, do_unlink=True)
+                removed += 1
+            except Exception:
+                pass
+    return removed
+
+
 def reset_scene() -> dict[str, Any]:
     ensure_object_mode()
     for obj in list(bpy.data.objects):
@@ -250,6 +269,7 @@ def reset_scene() -> dict[str, Any]:
     for lt in list(bpy.data.lights):
         if lt.users == 0:
             bpy.data.lights.remove(lt)
+    purge_stale_gltf_node_groups()
     return {"cleared": True, **inspect_scene_mesh_stats()}
 
 
@@ -348,6 +368,7 @@ def import_model(path: str, merge_vertices: bool = False, import_shading: str = 
     ext = src.suffix.lower()
     ensure_object_mode()
     if ext in (".glb", ".gltf"):
+        purge_stale_gltf_node_groups()
         shading = str(import_shading).upper()
         if shading not in ("NORMALS", "FLAT", "SMOOTH"):
             shading = "NORMALS"
@@ -385,6 +406,7 @@ def import_generated_asset(
     before_objs = set(bpy.data.objects)
     ext = src.suffix.lower()
     if ext in (".glb", ".gltf"):
+        purge_stale_gltf_node_groups()
         bpy.ops.import_scene.gltf(filepath=str(src))
     elif ext == ".obj":
         bpy.ops.wm.obj_import(filepath=str(src))
@@ -565,6 +587,7 @@ def sync_refined_collection(
     before_objs = set(bpy.data.objects)
     ext = src.suffix.lower()
     if ext in (".glb", ".gltf"):
+        purge_stale_gltf_node_groups()
         bpy.ops.import_scene.gltf(filepath=str(src), merge_vertices=True, import_shading="NORMALS")
     elif ext == ".obj":
         bpy.ops.wm.obj_import(filepath=str(src))

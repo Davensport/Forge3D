@@ -41,6 +41,7 @@ def test_blender_modular_cart_and_library_wheel_reuse_and_godot(tmp_path: Path) 
                 "output_glb_path": str(out_glb),
                 "output_blend_path": str(out_blend),
                 "asset_name": "TestCart",
+                "reconstruction_profile": "draft_primitive",
                 "candidates": [
                     {
                         "candidate_key": "wheel_left",
@@ -119,7 +120,7 @@ def test_blender_modular_workbench_and_weapon(tmp_path: Path) -> None:
         br.launch_and_connect(BLENDER_EXE, BlenderMode.BACKGROUND)
         res_wb = br.execute_tool(
             "reconstruct_workbench_assembly",
-            {"source_glb_path": str(src), "output_glb_path": str(wb_glb), "asset_name": "Bench"},
+            {"source_glb_path": str(src), "output_glb_path": str(wb_glb), "asset_name": "Bench", "reconstruction_profile": "draft_primitive"},
             timeout=120.0,
         )
         assert wb_glb.exists()
@@ -130,7 +131,7 @@ def test_blender_modular_workbench_and_weapon(tmp_path: Path) -> None:
 
         res_sw = br.execute_tool(
             "reconstruct_weapon_assembly",
-            {"source_glb_path": str(src), "output_glb_path": str(sw_glb), "asset_name": "Sword"},
+            {"source_glb_path": str(src), "output_glb_path": str(sw_glb), "asset_name": "Sword", "reconstruction_profile": "draft_primitive"},
             timeout=120.0,
         )
         assert sw_glb.exists()
@@ -141,3 +142,37 @@ def test_blender_modular_workbench_and_weapon(tmp_path: Path) -> None:
         assert "Socket_equipment_grip" in val_sw["socket_names"]
     finally:
         br.disconnect(graceful=True)
+
+
+@pytest.mark.blender
+def test_blender_stale_gltf_node_group_purge_regression() -> None:
+    """Ensure importing a textured GLB never crashes on stale legacy glTF Settings node groups."""
+    import subprocess
+    import tempfile
+
+    cart_glb = Path(r"H:\Forge3D\Projects\Medieval Cart V3\exports\Medieval_Cart_V3_wf_20261227_163716.glb")
+    if not BLENDER_EXE.exists() or not cart_glb.exists():
+        pytest.skip("Blender 5.2 or baseline Cart GLB not available.")
+
+    script = f"""
+import sys, bpy
+sys.path.insert(0, r"D:\\Forge3D\\blender_addon")
+from forge3d_bridge import geometry_ops
+geometry_ops.reset_scene()
+ng = bpy.data.node_groups.new("glTF Settings", "ShaderNodeTree")
+ng.interface.new_socket("Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+res = geometry_ops.import_model(r"{cart_glb}")
+imgs = [im.name for im in bpy.data.images if im.size[0] >= 1024]
+assert res["stats"]["triangle_count"] >= 50000
+assert len(imgs) >= 3, f"Expected >=3 packed hi-res images, got {{imgs}}"
+print("PURGE_REGRESSION_OK", len(imgs), res["stats"]["triangle_count"])
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as fh:
+        fh.write(script)
+        sp = Path(fh.name)
+    try:
+        r = subprocess.run([str(BLENDER_EXE), "--background", "--factory-startup", "--python", str(sp)], capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stderr[-600:]
+        assert "PURGE_REGRESSION_OK" in r.stdout, r.stdout[-600:]
+    finally:
+        sp.unlink(missing_ok=True)

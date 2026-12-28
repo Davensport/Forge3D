@@ -593,6 +593,10 @@ class MainWindow(QMainWindow):
         cp.save_component_library_requested.connect(self._on_save_component_to_library)
         cp.replace_from_library_requested.connect(self._on_replace_component_from_library)
         cp.assign_material_profile_requested.connect(self._on_assign_component_material_profile)
+        cp.assign_strategy_requested.connect(self._on_assign_component_strategy)
+        cp.regenerate_component_requested.connect(self._on_regenerate_component)
+        cp.rollback_component_requested.connect(self._on_rollback_component)
+        cp.compare_before_after_requested.connect(self._on_compare_before_after_modular)
         self.viewport_panel.viewport.surface_point_picked.connect(self._on_viewport_surface_point_picked)
 
         bp = self.bottom_panel
@@ -3316,6 +3320,70 @@ class MainWindow(QMainWindow):
         ComponentWorkspaceManager(self.project).save_assembly(self._assembly_graph)
         self.right_panel.components_panel._refresh_selected_component_details(node)
         self.statusBar().showMessage(f"Assigned material '{material_kind}' to '{node.name}'.", 3000)
+
+    def _on_assign_component_strategy(self, component_id: str, strategy: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        from forge3d.components.assembly_graph import ComponentWorkspaceManager
+
+        node.reconstruction_strategy = strategy  # type: ignore[assignment]
+        ComponentWorkspaceManager(self.project).save_assembly(self._assembly_graph)
+        self.statusBar().showMessage(f"Strategy for '{node.name}' set to '{strategy}'.", 3000)
+
+    def _on_regenerate_component(self, component_id: str, strategy: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None:
+            return
+        if strategy == "independent_ai":
+            # Delegate to existing async component regional generation flow using component refs!
+            self._on_component_generate(component_id, {"octree_resolution": 380, "num_inference_steps": 35, "seed": 42, "candidate_count": 1})
+            return
+        if strategy == "library_reuse":
+            self._on_replace_component_from_library(component_id)
+            return
+        # Run a full fidelity-preserving modular rebuild respecting updated strategy override!
+        self._on_auto_detect_components()
+
+    def _on_rollback_component(self, component_id: str) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        node = self._assembly_graph.nodes.get(component_id)
+        if node is None or not node.previous_mesh_rel_path:
+            QMessageBox.information(self, "No Previous Version", "No previous mesh snapshot is saved for rollback.")
+            return
+        prev = self.project.root_dir / node.previous_mesh_rel_path
+        if not prev.exists():
+            QMessageBox.warning(self, "Rollback Missing", f"Previous mesh not found: {prev}")
+            return
+        from forge3d.components.assembly_graph import ComponentWorkspaceManager
+        from forge3d.refinement.sandbox import compute_file_sha256
+
+        node.active_mesh_rel_path = node.previous_mesh_rel_path
+        node.active_sha256 = compute_file_sha256(prev)
+        node.previous_mesh_rel_path = ""
+        ComponentWorkspaceManager(self.project).save_assembly(self._assembly_graph)
+        self.right_panel.components_panel._refresh_selected_component_details(node)
+        self.viewport_panel.viewport.load_model_async(str(prev))
+        self.statusBar().showMessage(f"Rolled back '{node.name}' to previous mesh.", 4000)
+
+    def _on_compare_before_after_modular(self) -> None:
+        if self.project is None or self._assembly_graph is None:
+            return
+        orig_rel = self._assembly_graph.original_source_rel_path
+        mod_rel = self._assembly_graph.assembled_master_rel_path
+        orig_p = (self.project.root_dir / orig_rel) if orig_rel else None
+        mod_p = (self.project.root_dir / mod_rel) if mod_rel else None
+        if orig_p and orig_p.exists() and mod_p and mod_p.exists():
+            self.viewport_panel.viewport.load_model_async(str(mod_p))
+            self.viewport_panel.viewport.load_compare_model_async(str(orig_p))
+            self.statusBar().showMessage("Comparing Modular (active) vs Original Master (compare).", 5000)
+        else:
+            QMessageBox.information(self, "Compare Unavailable", "Both Original and Modular GLBs are needed for Before/After compare.")
 
     def _on_save_component_to_library(self, component_id: str) -> None:
         if self.project is None or self._assembly_graph is None:

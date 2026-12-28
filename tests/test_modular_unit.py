@@ -185,7 +185,8 @@ def test_modular_ui_controls_offscreen(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     settings = AppSettings()
     wp = WorkflowPanel(settings)
-    assert wp.gen_mode_combo.count() == 3
+    assert wp.gen_mode_combo.count() == 4
+    assert wp.chk_preserve_orig.isChecked()
     assert wp.btn_open_components is not None
 
     cp = ComponentsPanel(settings)
@@ -194,9 +195,38 @@ def test_modular_ui_controls_offscreen(tmp_path: Path) -> None:
     assert cp.articulate_slider is not None
     assert cp.save_lib_btn is not None
     assert cp.replace_lib_btn is not None
+    assert cp.strategy_combo.count() == 6
+    assert cp.regen_comp_btn is not None
+    assert cp.rollback_comp_btn is not None
+    assert cp.compare_ba_btn is not None
     assert cp.mat_kind_combo.count() >= 10
 
     lp = AssetLibraryPage(settings)
     assert lp.tabs.count() == 2
     assert lp.comp_table.columnCount() == 6
     app.processEvents()
+
+
+def test_fidelity_validation_catches_texture_loss_and_passes_preserved(tmp_path: Path) -> None:
+    from forge3d.components.fidelity_validator import evaluate_modular_fidelity
+
+    a = tmp_path / "orig.glb"
+    b = tmp_path / "der.glb"
+    trimesh.creation.box(extents=[1.0, 1.0, 1.0]).export(str(a))
+    trimesh.creation.box(extents=[1.02, 1.0, 1.0]).export(str(b))
+
+    rep = evaluate_modular_fidelity(
+        a,
+        b,
+        reconstruction_profile="fidelity_hybrid",
+        blender_report={"preserved_original_triangles": 12, "geometry_retention_pct": 100.0},
+        target_triangle_budget=100,
+    )
+    # Synthetic box lacks UV0 -> fidelity_hybrid flags missing TEXCOORD_0 for rollback!
+    assert rep.status == "regression_detected"
+    assert rep.should_rollback is True
+    assert any("TEXCOORD_0" in r for r in rep.regression_reasons)
+
+    # Draft primitive profile allows untextured prototype without triggering rollback
+    rep_draft = evaluate_modular_fidelity(a, b, reconstruction_profile="draft_primitive", target_triangle_budget=100)
+    assert rep_draft.should_rollback is False

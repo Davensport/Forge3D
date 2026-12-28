@@ -72,7 +72,15 @@ class AssetLibraryPage(QWidget):
         note.setObjectName("muted")
         fv.addWidget(note)
 
+        _table_qss = (
+            "QTableWidget { background-color: #16191F; alternate-background-color: #1D2129; "
+            "color: #E2E8F0; gridline-color: #2E343D; border: 1px solid #2E343D; selection-background-color: #2B5B84; }"
+            "QTableWidget::item { padding: 4px 6px; }"
+            "QHeaderView::section { background-color: #23272D; color: #CBD5E1; padding: 5px; border: 1px solid #2E343D; font-weight: 600; }"
+            "QTableCornerButton::section { background-color: #23272D; border: 1px solid #2E343D; }"
+        )
         self.table = QTableWidget(0, 4)
+        self.table.setStyleSheet(_table_qss)
         self.table.setHorizontalHeaderLabels(["File", "Source", "Size", "Path"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
@@ -106,6 +114,7 @@ class AssetLibraryPage(QWidget):
         cv.addWidget(cnote)
 
         self.comp_table = QTableWidget(0, 6)
+        self.comp_table.setStyleSheet(_table_qss)
         self.comp_table.setHorizontalHeaderLabels(
             ["Name", "Category", "Role", "Tris", "Articulation", "Provenance"]
         )
