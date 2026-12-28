@@ -624,6 +624,226 @@ def _extract_scaffold_region_obj(
     return obj, (p_vec.x, p_vec.y, p_vec.z)
 
 
+def _shift_obj_pivot(obj: bpy.types.Object, pivot_world: Vector) -> tuple[float, float, float]:
+    for v in obj.data.vertices:
+        v.co -= pivot_world
+    obj.data.update()
+    return (float(pivot_world.x), float(pivot_world.y), float(pivot_world.z))
+
+
+def _extract_donor_landmarks(specs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Gather shared 3D-scaffold landmarks across capability specs for clean gap-free partitioning."""
+    lm: dict[str, Any] = {
+        "cx": 0.0, "cy": 0.0, "z_bottom": -1.0, "z_rim": -0.35, "outer_r": 0.58, "inner_r": 0.42,
+        "post_x": 0.52, "post_w": 0.12, "eave_z": 0.35, "ridge_z": 0.95,
+        "shaft_z": 0.05, "drum_r": 0.09, "crank_side": 1.0,
+        "has_susp": False, "susp_r_top": 0.16, "susp_z_bot": -0.40, "susp_bail_z": -0.05,
+    }
+    for sp in specs:
+        cap = str(sp.get("capability_family") or "")
+        mp = sp.get("measured_params") or {}
+        if cap in ("hollow_container", "cylindrical_assembly"):
+            cxy = mp.get("center_xy") or [0.0, 0.0]
+            lm["cx"], lm["cy"] = float(cxy[0]), float(cxy[1])
+            lm["z_bottom"] = float(mp.get("z_bottom", lm["z_bottom"]))
+            lm["z_rim"] = float(mp.get("z_rim", lm["z_rim"]))
+            lm["outer_r"] = float(mp.get("outer_radius", lm["outer_r"]))
+            lm["inner_r"] = float(mp.get("inner_radius", lm["inner_r"]))
+        elif cap == "timber_framework":
+            lm["post_x"] = float(mp.get("post_x_abs", lm["post_x"]))
+            lm["post_w"] = float(mp.get("post_width", lm["post_w"]))
+            lm["shaft_z"] = float(mp.get("shaft_z", lm["shaft_z"]))
+        elif cap == "pitched_roof_or_canopy":
+            lm["eave_z"] = float(mp.get("eave_z", lm["eave_z"]))
+            lm["ridge_z"] = float(mp.get("ridge_z", lm["ridge_z"]))
+        elif cap == "rotating_shaft_assembly":
+            cxyz = mp.get("center_xyz") or [lm["cx"], lm["cy"], lm["shaft_z"]]
+            lm["shaft_z"] = float(cxyz[2])
+            lm["drum_r"] = float(mp.get("drum_radius", lm["drum_r"]))
+        elif cap == "pivoting_crank_or_handle":
+            lm["crank_side"] = float(mp.get("side_sign_x", lm["crank_side"]))
+        elif cap == "suspended_container":
+            lm["has_susp"] = True
+            lm["susp_r_top"] = float(mp.get("r_top", lm["susp_r_top"]))
+            lm["susp_z_bot"] = float(mp.get("z_bottom", lm["susp_z_bot"]))
+            lm["susp_bail_z"] = float(mp.get("bail_top_z", lm["susp_bail_z"]))
+    return lm
+
+
+def _build_fidelity_first_component(
+    obj_name: str,
+    cap: str,
+    sp: dict[str, Any],
+    master_src: bpy.types.Object,
+    lm: dict[str, Any],
+    mats: dict[str, bpy.types.Material],
+    col: bpy.types.Collection,
+) -> tuple[bpy.types.Object, tuple[float, float, float], dict[str, Any]]:
+    """Preserve sculpted AI donor geometry & 2K/4K PBR textures per capability zone.
+
+    Falls back to the matching procedural builder ONLY for `flexible_connector` (avoids
+    stray thin horizontal AI filaments) or when a donor zone contains < 30 triangles.
+    """
+    cx, cy = lm["cx"], lm["cy"]
+    z_bot, z_rim, eave_z = lm["z_bottom"], lm["z_rim"], lm["eave_z"]
+    post_x, post_w = lm["post_x"], lm["post_w"]
+    shaft_z, drum_r = lm["shaft_z"], lm["drum_r"]
+    crank_side = lm["crank_side"]
+    inner_r = lm["inner_r"]
+    cap_mat = _pick_mat(mats, str(sp.get("material_kind") or "wood"))
+
+    # Flexible connector: build clean braided vertical rope using master-harmonized rope PBR
+    if cap == "flexible_connector":
+        obj, wloc = _build_flexible_connector_obj(obj_name, sp, mats, col)
+        return obj, wloc, {
+            "geometry_source": "procedural_clean_connector",
+            "texture_source": "master_harmonized_rope_pbr",
+            "reason": "Avoids thin stray horizontal filaments common in AI-generated cords/ropes.",
+        }
+
+    keep_fn = None
+    bisect_planes: list[tuple[Vector, Vector]] = []
+    pivot_world = Vector((cx, cy, z_bot))
+    keep_largest = False
+    min_isl = 16
+
+    if cap in ("hollow_container", "cylindrical_assembly"):
+        bisect_planes = [(Vector((0.0, 0.0, z_rim + 0.015)), Vector((0.0, 0.0, 1.0)))]
+        susp_cut_r = lm["susp_r_top"] * 1.18
+        susp_cut_z = lm["susp_z_bot"] - 0.03
+        has_susp = bool(lm["has_susp"])
+
+        def keep_fn(f: bmesh.types.BMFace) -> bool:
+            c = f.calc_center_median()
+            if c.z > z_rim + 0.015:
+                return False
+            if has_susp and c.z >= susp_cut_z:
+                if math.hypot(c.x - cx, c.y - cy) <= susp_cut_r:
+                    return False
+            return True
+
+        pivot_world = Vector((cx, cy, z_bot))
+        min_isl = 24
+    elif cap == "timber_framework":
+        x_in = max(inner_r * 0.85, post_x - post_w * 0.90)
+        x_out = post_x + post_w * 0.85
+        bisect_planes = [
+            (Vector((0.0, 0.0, z_rim - 0.008)), Vector((0.0, 0.0, 1.0))),
+            (Vector((0.0, 0.0, eave_z + 0.015)), Vector((0.0, 0.0, 1.0))),
+            (Vector((cx - x_in, 0.0, 0.0)), Vector((1.0, 0.0, 0.0))),
+            (Vector((cx + x_in, 0.0, 0.0)), Vector((1.0, 0.0, 0.0))),
+            (Vector((cx - x_out, 0.0, 0.0)), Vector((1.0, 0.0, 0.0))),
+            (Vector((cx + x_out, 0.0, 0.0)), Vector((1.0, 0.0, 0.0))),
+        ]
+
+        def keep_fn(f: bmesh.types.BMFace) -> bool:
+            c = f.calc_center_median()
+            if not (z_rim - 0.008 <= c.z <= eave_z + 0.015):
+                return False
+            ax = abs(c.x - cx)
+            return x_in <= ax <= x_out
+
+        pivot_world = Vector((cx, cy, z_bot))
+        min_isl = 18
+    elif cap in ("pitched_roof_or_canopy", "planar_structure"):
+        bisect_planes = [(Vector((0.0, 0.0, eave_z - 0.015)), Vector((0.0, 0.0, 1.0)))]
+
+        def keep_fn(f: bmesh.types.BMFace) -> bool:
+            return f.calc_center_median().z >= eave_z - 0.015
+
+        pivot_world = Vector((cx, cy, eave_z))
+        min_isl = 24
+    elif cap == "rotating_shaft_assembly":
+        x_lim = max(0.20, post_x - post_w * 0.45)
+        r_lim = max(0.09, drum_r * 1.52)
+        z_floor = max(z_rim + 0.08, shaft_z - r_lim * 0.88)
+        bisect_planes = [
+            (Vector((cx - x_lim, 0.0, 0.0)), Vector((1.0, 0.0, 0.0))),
+            (Vector((cx + x_lim, 0.0, 0.0)), Vector((1.0, 0.0, 0.0))),
+        ]
+
+        def keep_fn(f: bmesh.types.BMFace) -> bool:
+            c = f.calc_center_median()
+            if abs(c.x - cx) > x_lim:
+                return False
+            if c.z < z_floor:
+                return False
+            return math.hypot(c.y - cy, c.z - shaft_z) <= r_lim
+
+        pivot_world = Vector((cx, cy, shaft_z))
+        min_isl = 12
+    elif cap == "pivoting_crank_or_handle":
+        x_cut = post_x + post_w * 0.72
+        bisect_planes = [(Vector((cx + crank_side * x_cut, 0.0, 0.0)), Vector((1.0, 0.0, 0.0)))]
+
+        def keep_fn(f: bmesh.types.BMFace) -> bool:
+            c = f.calc_center_median()
+            return (crank_side * (c.x - cx) >= x_cut) and (z_rim - 0.03 <= c.z <= eave_z)
+
+        # Coaxial with rotating shaft so shaft + crank spin smoothly together!
+        pivot_world = Vector((cx, cy, shaft_z))
+        keep_largest = True
+    elif cap == "suspended_container":
+        r_lim = min(inner_r * 0.80, max(0.14, lm["susp_r_top"] * 1.45))
+        z_lo = max(z_bot + 0.14, lm["susp_z_bot"] - 0.08)
+        z_hi = shaft_z - drum_r * 1.05
+
+        def keep_fn(f: bmesh.types.BMFace) -> bool:
+            c = f.calc_center_median()
+            if not (z_lo <= c.z <= z_hi):
+                return False
+            return math.hypot(c.x - cx, c.y - cy) <= r_lim
+
+        pivot_world = Vector((cx, cy, lm["susp_bail_z"]))
+        keep_largest = True
+    else:
+        obj, wloc = _extract_scaffold_region_obj(obj_name, master_src, sp, mats, col)
+        return obj, wloc, {
+            "geometry_source": "extracted_ai_donor",
+            "texture_source": "original_donor_pbr",
+        }
+
+    obj, tris = fo._extract_zone_object(
+        master_src,
+        obj_name,
+        keep_fn,
+        bisect_planes=bisect_planes,
+        cap_mat=cap_mat,
+        keep_largest_only=keep_largest,
+        min_island_faces=min_isl,
+        collection=col,
+    )
+    if tris >= 30:
+        wloc = _shift_obj_pivot(obj, pivot_world)
+        return obj, wloc, {
+            "geometry_source": "extracted_ai_donor",
+            "texture_source": "original_donor_pbr",
+            "triangles": int(tris),
+        }
+
+    # Missing-part safety fallback: ONLY rebuild this missing component procedurally
+    bpy.data.objects.remove(obj, do_unlink=True)
+    if cap in ("hollow_container", "cylindrical_assembly"):
+        fb, wloc = _build_hollow_container_obj(obj_name, sp, mats, col)
+    elif cap == "timber_framework":
+        fb, wloc = _build_timber_framework_obj(obj_name, sp, mats, col)
+    elif cap == "pitched_roof_or_canopy":
+        fb, wloc = _build_pitched_roof_obj(obj_name, sp, mats, col)
+    elif cap == "rotating_shaft_assembly":
+        fb, wloc = _build_rotating_shaft_obj(obj_name, sp, mats, col)
+    elif cap == "pivoting_crank_or_handle":
+        fb, wloc = _build_pivoting_crank_obj(obj_name, sp, mats, col)
+    elif cap == "suspended_container":
+        fb, wloc = _build_suspended_container_obj(obj_name, sp, mats, col)
+    else:
+        fb, wloc = _extract_scaffold_region_obj(obj_name, master_src, sp, mats, col)
+    return fb, wloc, {
+        "geometry_source": "fallback_procedural_missing_donor",
+        "texture_source": "master_harmonized_pbr",
+        "reason": f"Donor zone yielded only {tris} triangles (<30).",
+    }
+
+
 def reconstruct_universal_component_assembly(
     source_glb_path: str,
     output_glb_path: str,
@@ -634,15 +854,27 @@ def reconstruct_universal_component_assembly(
     linked_motion_drivers: list[dict[str, Any]] | None = None,
     texture_library_dir: str = "",
     detail_level: str = "detailed",
+    reconstruction_mode: str = "fidelity_first_hybrid",
     empty_parent_glb_path: str = "",
     isolated_components_dir: str = "",
 ) -> dict[str, Any]:
-    """Build a genuine hierarchical modular asset purely from transferable capability specs."""
+    """Build a genuine hierarchical modular asset purely from transferable capability specs.
+
+    Modes:
+      - `fidelity_first_hybrid` (default): preserves sculpted AI donor geometry, UV0 & 2K/4K PBR
+        textures via generalized zone partitioning; rebuilds only thin flexible connectors or
+        missing donor zones.
+      - `procedural_precision`: replaces all parts with clean procedural capability builders.
+    """
     t0 = time.perf_counter()
     geometry_ops.reset_scene()
     specs = list(universal_components or [])
     if not specs:
         raise ValueError("universal_components list is empty.")
+
+    eff_mode = str(reconstruction_mode or "fidelity_first_hybrid").strip().lower()
+    if eff_mode not in ("fidelity_first_hybrid", "procedural_precision"):
+        eff_mode = "fidelity_first_hybrid"
 
     col = mo._make_collection(f"Forge3D_Universal_{asset_name}")
     tlib = mo._load_tex_manifest(texture_library_dir)
@@ -650,35 +882,63 @@ def reconstruct_universal_component_assembly(
 
     master_src, _ = fo._import_source_glb_preserving_materials(source_glb_path)
     orig_tris = fo._count_tris(master_src)
+    landmarks = _extract_donor_landmarks(specs)
 
     built_objs: dict[str, list[bpy.types.Object]] = {}
     root_objs: dict[str, bpy.types.Object] = {}
     world_locs: dict[str, tuple[float, float, float]] = {}
     all_export_objs: list[bpy.types.Object] = []
     node_map: dict[str, dict[str, Any]] = {}
+    component_provenance: dict[str, dict[str, Any]] = {}
+    preserved_ai_tris = 0
+    procedural_tris = 0
 
     for sp in specs:
         key = str(sp["key"])
         cap = str(sp.get("capability_family") or "extract_and_repair")
         obj_name = f"{asset_name}_{key.title()}"
         if cap == "fasteners":
+            if eff_mode == "fidelity_first_hybrid":
+                component_provenance[key] = {
+                    "capability_family": cap,
+                    "geometry_source": "preserved_on_donor_parent",
+                    "texture_source": "original_donor_pbr",
+                    "skipped_duplicate_procedural": True,
+                }
             continue
-        elif cap in ("hollow_container", "cylindrical_assembly"):
-            obj, wloc = _build_hollow_container_obj(obj_name, sp, mats, col)
-        elif cap == "timber_framework":
-            obj, wloc = _build_timber_framework_obj(obj_name, sp, mats, col)
-        elif cap == "pitched_roof_or_canopy":
-            obj, wloc = _build_pitched_roof_obj(obj_name, sp, mats, col)
-        elif cap == "rotating_shaft_assembly":
-            obj, wloc = _build_rotating_shaft_obj(obj_name, sp, mats, col)
-        elif cap == "pivoting_crank_or_handle":
-            obj, wloc = _build_pivoting_crank_obj(obj_name, sp, mats, col)
-        elif cap == "suspended_container":
-            obj, wloc = _build_suspended_container_obj(obj_name, sp, mats, col)
-        elif cap == "flexible_connector":
-            obj, wloc = _build_flexible_connector_obj(obj_name, sp, mats, col)
+
+        if eff_mode == "fidelity_first_hybrid":
+            obj, wloc, prov = _build_fidelity_first_component(obj_name, cap, sp, master_src, landmarks, mats, col)
         else:
-            obj, wloc = _extract_scaffold_region_obj(obj_name, master_src, sp, mats, col)
+            if cap in ("hollow_container", "cylindrical_assembly"):
+                obj, wloc = _build_hollow_container_obj(obj_name, sp, mats, col)
+            elif cap == "timber_framework":
+                obj, wloc = _build_timber_framework_obj(obj_name, sp, mats, col)
+            elif cap == "pitched_roof_or_canopy":
+                obj, wloc = _build_pitched_roof_obj(obj_name, sp, mats, col)
+            elif cap == "rotating_shaft_assembly":
+                obj, wloc = _build_rotating_shaft_obj(obj_name, sp, mats, col)
+            elif cap == "pivoting_crank_or_handle":
+                obj, wloc = _build_pivoting_crank_obj(obj_name, sp, mats, col)
+            elif cap == "suspended_container":
+                obj, wloc = _build_suspended_container_obj(obj_name, sp, mats, col)
+            elif cap == "flexible_connector":
+                obj, wloc = _build_flexible_connector_obj(obj_name, sp, mats, col)
+            else:
+                obj, wloc = _extract_scaffold_region_obj(obj_name, master_src, sp, mats, col)
+            prov = {
+                "geometry_source": "procedural_precision" if cap != "extract_and_repair" else "extracted_ai_donor",
+                "texture_source": "master_harmonized_pbr" if cap != "extract_and_repair" else "original_donor_pbr",
+            }
+
+        t_cnt = fo._count_tris(obj)
+        prov["capability_family"] = cap
+        prov["triangles"] = int(t_cnt)
+        component_provenance[key] = prov
+        if prov["geometry_source"] == "extracted_ai_donor":
+            preserved_ai_tris += int(t_cnt)
+        else:
+            procedural_tris += int(t_cnt)
 
         joint = sp.get("joint") or {}
         obj["forge3d_capability"] = cap
@@ -697,7 +957,7 @@ def reconstruct_universal_component_assembly(
 
     bpy.data.objects.remove(master_src, do_unlink=True)
 
-    root_key = next((sp["key"] for sp in specs if not sp.get("parent_key")), specs[0]["key"])
+    root_key = next((sp["key"] for sp in specs if not sp.get("parent_key") and sp["key"] in root_objs), next(iter(root_objs.keys())))
     root_objs[root_key].location = Vector(world_locs[root_key])
 
     for sp in specs:
@@ -713,22 +973,31 @@ def reconstruct_universal_component_assembly(
         sock = cfo._make_empty_group(f"Socket_{key}", (rel.x, rel.y, rel.z), parent=p_obj, collection=col)
         all_export_objs.append(sock)
 
-    for sp in specs:
-        if str(sp.get("capability_family")) != "fasteners":
-            continue
-        key = str(sp["key"])
-        pk = str(sp.get("parent_key") or root_key)
-        p_obj = root_objs.get(pk) or root_objs[root_key]
-        f_objs = _build_fastener_instances(
-            f"{asset_name}_{key.title()}",
-            sp,
-            mats,
-            col,
-            p_obj,
-            parent_world_loc=world_locs.get(pk, world_locs[root_key]),
-        )
-        built_objs[key] = f_objs
-        all_export_objs.extend(f_objs)
+    if eff_mode != "fidelity_first_hybrid":
+        for sp in specs:
+            if str(sp.get("capability_family")) != "fasteners":
+                continue
+            key = str(sp["key"])
+            pk = str(sp.get("parent_key") or root_key)
+            p_obj = root_objs.get(pk) or root_objs[root_key]
+            f_objs = _build_fastener_instances(
+                f"{asset_name}_{key.title()}",
+                sp,
+                mats,
+                col,
+                p_obj,
+                parent_world_loc=world_locs.get(pk, world_locs[root_key]),
+            )
+            ft = sum(fo._count_tris(fo_obj) for fo_obj in f_objs)
+            procedural_tris += int(ft)
+            component_provenance[key] = {
+                "capability_family": "fasteners",
+                "geometry_source": "procedural_instanced",
+                "texture_source": "master_harmonized_pbr",
+                "triangles": int(ft),
+            }
+            built_objs[key] = f_objs
+            all_export_objs.extend(f_objs)
 
     bpy.context.view_layer.update()
 
@@ -804,14 +1073,20 @@ def reconstruct_universal_component_assembly(
             seen_me.add(o.data.name)
             unique_tris += fo._count_tris(o)
 
+    ret_pct = round(100.0 * preserved_ai_tris / max(1, orig_tris), 1)
     exp = mo._export_modular_scene(output_glb_path, output_blend_path, objs_to_export=all_export_objs)
     return {
         **exp,
-        "reconstruction_profile": "universal_semantic_assembly",
+        "reconstruction_profile": f"universal_{eff_mode}",
+        "reconstruction_mode": eff_mode,
         "detail_level": detail_level,
         "original_triangles": int(orig_tris),
+        "preserved_original_triangles": int(preserved_ai_tris),
+        "procedural_triangles": int(procedural_tris),
+        "geometry_retention_pct": float(ret_pct),
         "unique_triangles": int(unique_tris),
         "rendered_triangles": int(rendered_tris),
+        "component_provenance": component_provenance,
         "node_map": node_map,
         "empty_parent_glb_path": str(empty_parent_glb_path) if empty_parent_glb_path else "",
         "elapsed_seconds": round(time.perf_counter() - t0, 2),

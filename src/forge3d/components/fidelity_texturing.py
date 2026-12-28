@@ -185,6 +185,8 @@ def extract_master_material_swatches(
         "steel_rough": 0.24,
         "steel_metal": 0.92,
         "stone_rgb": [0.38, 0.37, 0.35],
+        "stone_rough": 0.84,
+        "rope_rgb": [0.56, 0.44, 0.28],
         "source_notes": [],
     }
 
@@ -246,7 +248,24 @@ def extract_master_material_swatches(
         swatches["steel_metal"] = float(np.clip(max(np.median(metal[steel_mask]), 0.85), 0.82, 0.96))
         swatches["source_notes"].append(f"steel_from_master_px={int(np.sum(steel_mask))}")
 
-    # Optional subtle harmonization with side/front reference wood warmth (when available)
+    # 3b. Natural weathered stone/masonry cluster (low saturation mid-value dielectrics, excludes metals & deep gutters)
+    stone_mask = non_gutter & (metal < 0.25) & (sat <= 0.24) & (val >= 0.16) & (val <= 0.72)
+    if int(np.sum(stone_mask)) >= 80:
+        stp = bc_s[stone_mask]
+        st_luma = 0.2126 * stp[:, 0] + 0.7152 * stp[:, 1] + 0.0722 * stp[:, 2]
+        slo, shi = np.percentile(st_luma, [25, 80])
+        mid_st = stp[(st_luma >= slo) & (st_luma <= shi)]
+        swatches["stone_rgb"] = _median_rgb_or(mid_st, (0.38, 0.37, 0.35)).tolist()
+        swatches["stone_rough"] = float(np.clip(np.median(rough[stone_mask]), 0.68, 0.96))
+        swatches["source_notes"].append(f"stone_from_master_px={int(np.sum(stone_mask))}")
+
+    # 3c. Warm matte cord/rope/straw cluster (warm yellow-tan hue 26..58 deg, mid-sat, non-metallic)
+    rope_mask = non_gutter & (metal < 0.20) & (hue >= 26.0) & (hue <= 58.0) & (sat >= 0.18) & (sat <= 0.68) & (val >= 0.28) & (val <= 0.80)
+    if int(np.sum(rope_mask)) >= 48:
+        swatches["rope_rgb"] = _median_rgb_or(bc_s[rope_mask], (0.56, 0.44, 0.28)).tolist()
+        swatches["source_notes"].append(f"rope_from_master_px={int(np.sum(rope_mask))}")
+
+    # Optional subtle harmonization with side/front reference wood & stone warmth (when available)
     if reference_paths:
         for slot in ("left", "right", "front"):
             rp = reference_paths.get(slot)
@@ -261,11 +280,22 @@ def extract_master_material_swatches(
                         rw = fg & (rh >= 10.0) & (rh <= 54.0) & (rs >= 0.18) & (rv >= 0.14) & (rv <= 0.80)
                         if int(np.sum(rw)) >= 100:
                             ref_wood = _median_rgb_or(rgb_u8[rw], tuple(swatches["wood_rgb"]))
-                            # Blend conservatively (75% master GLB, 25% ref) to stay matched to preserved body!
                             blended = 0.75 * np.array(swatches["wood_rgb"], dtype=np.float32) + 0.25 * ref_wood
                             swatches["wood_rgb"] = np.clip(blended, 0.10, 0.85).tolist()
                             swatches["source_notes"].append(f"wood_ref_blend={slot}")
-                            break
+                        rst = fg & (rs <= 0.24) & (rv >= 0.16) & (rv <= 0.74)
+                        if int(np.sum(rst)) >= 120:
+                            ref_st = _median_rgb_or(rgb_u8[rst], tuple(swatches["stone_rgb"]))
+                            blended_st = 0.72 * np.array(swatches["stone_rgb"], dtype=np.float32) + 0.28 * ref_st
+                            swatches["stone_rgb"] = np.clip(blended_st, 0.12, 0.78).tolist()
+                            swatches["source_notes"].append(f"stone_ref_blend={slot}")
+                        rrp = fg & (rh >= 26.0) & (rh <= 58.0) & (rs >= 0.20) & (rs <= 0.68) & (rv >= 0.30) & (rv <= 0.82)
+                        if int(np.sum(rrp)) >= 64:
+                            ref_rp = _median_rgb_or(rgb_u8[rrp], tuple(swatches["rope_rgb"]))
+                            blended_rp = 0.65 * np.array(swatches["rope_rgb"], dtype=np.float32) + 0.35 * ref_rp
+                            swatches["rope_rgb"] = np.clip(blended_rp, 0.18, 0.82).tolist()
+                            swatches["source_notes"].append(f"rope_ref_blend={slot}")
+                        break
                 except Exception:
                     pass
 
@@ -379,6 +409,8 @@ def generate_harmonized_component_textures(
     steel_r = float(sw["steel_rough"])
     steel_m = float(sw["steel_metal"])
     stone_b = np.array(sw["stone_rgb"], dtype=np.float32)
+    stone_r = float(sw.get("stone_rough", 0.84))
+    rope_b = np.array(sw.get("rope_rgb", [0.56, 0.44, 0.28]), dtype=np.float32)
 
     manifest: dict[str, dict[str, str]] = {}
 
@@ -428,17 +460,21 @@ def generate_harmonized_component_textures(
     bs_ao = np.clip(0.90 + 0.10 * bs_h, 0.75, 1.0)
     manifest["brushed_steel"] = _save_pbr_set(d, "brushed_steel", bs_col, bs_h, bs_r, bs_m, bs_ao, normal_strength=1.6)
 
-    # 6. Neutral carved granite stone (strictly isolated from colored potion bleed!)
+    # 6. Master-harmonized weathered stone (preserves natural RGB tint + crevice/moss variation!)
     st_macro = _tileable_fbm(res, 10, 10, octaves=5, seed=601)
     st_speck = _tileable_fbm(res, 36, 36, octaves=3, seed=613)
-    st_h = np.clip(0.62 * st_macro + 0.38 * st_speck, 0.0, 1.0)
-    st_base = np.array([float(np.mean(stone_b)) * 0.96, float(np.mean(stone_b)) * 0.96, float(np.mean(stone_b)) * 1.00], dtype=np.float32)
-    st_base = np.clip(st_base, 0.28, 0.56)
-    st_col = np.clip(st_base[None, None, :] * (0.72 + 0.52 * st_h[:, :, None]), 0.0, 1.0)
-    st_r = np.clip(0.74 + 0.18 * (1.0 - st_h), 0.66, 0.96)
+    st_moss = _tileable_fbm(res, 6, 6, octaves=4, seed=629)
+    st_h = np.clip(0.58 * st_macro + 0.42 * st_speck, 0.0, 1.0)
+    st_base = np.clip(stone_b, 0.16, 0.68)
+    moss_m = np.clip((st_moss - 0.60) / 0.22, 0.0, 1.0) * np.clip((0.58 - st_h) / 0.30, 0.0, 1.0)
+    moss_col = np.array([0.24, 0.29, 0.17], dtype=np.float32)
+    st_col = st_base[None, None, :] * (0.64 + 0.64 * st_h[:, :, None])
+    st_col = st_col * (1.0 - 0.42 * moss_m[:, :, None]) + moss_col[None, None, :] * (0.42 * moss_m[:, :, None])
+    st_col = np.clip(st_col, 0.0, 1.0)
+    st_r = np.clip(stone_r + 0.18 * (0.6 - st_h) + 0.08 * moss_m, 0.64, 0.97)
     st_m = np.zeros((res, res), dtype=np.float32)
-    st_ao = np.clip(0.72 + 0.28 * st_h, 0.50, 1.0)
-    manifest["stone"] = _save_pbr_set(d, "stone", st_col, st_h, st_r, st_m, st_ao, normal_strength=4.2)
+    st_ao = np.clip(0.66 + 0.34 * st_h, 0.44, 1.0)
+    manifest["stone"] = _save_pbr_set(d, "stone", st_col, st_h, st_r, st_m, st_ao, normal_strength=4.8)
 
     # 7. Antique brass / leather / parchment at harmonized resolution (512 or 1024)
     br_h = _tileable_fbm(res, 8, 8, octaves=4, seed=701)
@@ -458,8 +494,8 @@ def generate_harmonized_component_textures(
     rp_twist = 0.5 + 0.5 * np.sin((xx_r * 26.0 + yy_r * 14.0) * 2.0 * math.pi)
     rp_fib = _tileable_fbm(res, 32, 8, octaves=3, seed=1001)
     rp_h = np.clip(0.55 * rp_twist + 0.45 * rp_fib, 0.0, 1.0)
-    rp_base = np.array([0.56, 0.44, 0.28], dtype=np.float32)
-    rp_col = np.clip(rp_base[None, None, :] * (0.68 + 0.56 * rp_h[:, :, None]), 0.0, 1.0)
+    rp_base = np.clip(rope_b, 0.24, 0.78)
+    rp_col = np.clip(rp_base[None, None, :] * (0.64 + 0.60 * rp_h[:, :, None]), 0.0, 1.0)
     manifest["rope"] = _save_pbr_set(d, "rope", rp_col, rp_h, np.clip(0.86 + 0.10 * (1.0 - rp_h), 0.80, 0.97), np.zeros((res, res), dtype=np.float32), np.clip(0.72 + 0.28 * rp_h, 0.46, 1.0), normal_strength=4.6)
 
     # 9. Woven matte fabric, painted wood/enamel & mossy organic surfaces

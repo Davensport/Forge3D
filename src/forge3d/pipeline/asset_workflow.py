@@ -80,6 +80,7 @@ class AssetWorkflowConfig(BaseModel):
     asset_name: str = "ForgeAsset"
     asset_category: AssetCategory = AssetCategory.CUSTOM
     generation_mode: Literal["standard", "draft_modular", "hybrid", "modular", "autonomous_component_first"] = "standard"
+    universal_reconstruction_mode: Literal["fidelity_first_hybrid", "procedural_precision"] = "fidelity_first_hybrid"
     construction_detail: Literal["basic", "functional", "detailed", "maximum"] = "detailed"
     quality_priority: Literal["visual_fidelity", "balanced", "strict_budget"] = "balanced"
     enable_vlm_understanding: bool = True
@@ -1030,6 +1031,7 @@ class AssetWorkflowRunner:
                         asset_category=config.asset_category,
                         construction_detail=config.construction_detail,
                         quality_priority=config.quality_priority,
+                        reconstruction_mode=config.universal_reconstruction_mode,
                         target_triangles=int(config.target_triangles),
                         texture_resolution=int(config.texture_resolution),
                         enable_vlm=bool(config.enable_vlm_understanding),

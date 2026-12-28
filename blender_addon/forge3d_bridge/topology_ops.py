@@ -209,7 +209,7 @@ def optimize_regional_topology(
     if before_tris > int(target_triangles):
         dec = obj.modifiers.new(name="RegionDecimate", type="DECIMATE")
         dec.decimate_type = "COLLAPSE"
-        dec.ratio = max(0.02, min(1.0, float(target_triangles) / float(before_tris)))
+        dec.ratio = max(0.002, min(1.0, float(target_triangles) / float(before_tris)))
         dec.vertex_group = vg.name
         dec.vertex_group_factor = 0.62
         dec.invert_vertex_group = True

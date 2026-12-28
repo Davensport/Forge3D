@@ -672,6 +672,7 @@ class ReconstructUniversalComponentAssemblyParams(BaseModel):
     linked_motion_drivers: list[dict[str, Any]] | None = None
     texture_library_dir: str = ""
     detail_level: str = "detailed"
+    reconstruction_mode: str = "fidelity_first_hybrid"
     empty_parent_glb_path: str = ""
     isolated_components_dir: str = ""
 

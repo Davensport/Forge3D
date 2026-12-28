@@ -43,6 +43,7 @@ RegionMetadataProvenance = Literal[
     "future_ai_segmentation",
 ]
 GenerationMode = Literal["standard", "draft_modular", "hybrid", "modular", "autonomous_component_first"]
+UniversalReconstructionMode = Literal["fidelity_first_hybrid", "procedural_precision"]
 ConstructionDetailLevel = Literal["basic", "functional", "detailed", "maximum"]
 QualityPriority = Literal["visual_fidelity", "balanced", "strict_budget"]
 ComponentStrategyKind = Literal[

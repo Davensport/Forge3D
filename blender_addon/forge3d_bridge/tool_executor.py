@@ -582,6 +582,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         linked_motion_drivers=p.get("linked_motion_drivers"),
         texture_library_dir=str(p.get("texture_library_dir", "")),
         detail_level=str(p.get("detail_level", "detailed")),
+        reconstruction_mode=str(p.get("reconstruction_mode", "fidelity_first_hybrid")),
         empty_parent_glb_path=str(p.get("empty_parent_glb_path", "")),
         isolated_components_dir=str(p.get("isolated_components_dir", "")),
     ),
