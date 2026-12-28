@@ -576,3 +576,104 @@ class ComponentWorkspaceManager:
             node.isolated = False
             node.updated_at = utc_now_iso()
         self.save_assembly(graph)
+
+
+def _norm_tokens(text: str) -> set[str]:
+    cleaned = "".join(ch.lower() if ch.isalnum() else " " for ch in str(text or ""))
+    stop = {"the", "and", "of", "part", "mesh", "node", "comp", "component", "obj"}
+    return {t for t in cleaned.split() if t and t not in stop}
+
+
+def _collect_descendants(graph: AssemblyGraph, component_id: str) -> list[str]:
+    out = [component_id]
+    stack = [component_id]
+    seen = {component_id}
+    while stack:
+        cur = stack.pop()
+        for cid, node in graph.nodes.items():
+            if cid not in seen and node.parent_component_id == cur:
+                seen.add(cid)
+                out.append(cid)
+                stack.append(cid)
+    return out
+
+
+def resolve_component_glb_nodes(
+    graph: AssemblyGraph,
+    component_id: str,
+    available_submesh_names: list[str] | set[str],
+    *,
+    include_descendants: bool = False,
+) -> set[str]:
+    """Map an AssemblyGraph component (and optional descendants) to exact GLB submesh node names.
+
+    Uses explicit `node.glb_node_names` when populated; falls back deterministically to token
+    matching against `available_submesh_names` for legacy assemblies (e.g. pre-D13 JSONs).
+    """
+    avail = list(available_submesh_names)
+    avail_set = set(avail)
+    cids = _collect_descendants(graph, component_id) if include_descendants else [component_id]
+    matched: set[str] = set()
+
+    for cid in cids:
+        node = graph.nodes.get(cid)
+        if node is None:
+            continue
+        if node.glb_node_names:
+            explicit = {n for n in node.glb_node_names if n in avail_set}
+            if explicit:
+                matched.update(explicit)
+                continue
+        # Legacy deterministic token match
+        name_slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in node.name).strip("_")
+        role_slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in node.role_tag).strip("_")
+        name_toks = _norm_tokens(node.name)
+        role_toks = _norm_tokens(node.role_tag)
+        best_score = 0
+        best_names: list[str] = []
+        for sname in avail:
+            sl = sname.lower()
+            stoks = _norm_tokens(sname)
+            score = 0
+            if name_slug and (sl == name_slug or sl.endswith("_" + name_slug)):
+                score = 100
+            elif role_slug and (sl == role_slug or sl.endswith("_" + role_slug)):
+                score = 80
+            elif name_toks and name_toks.issubset(stoks):
+                score = 60 + len(name_toks)
+            elif name_toks and stoks:
+                inter = len(name_toks & stoks)
+                if inter > 0:
+                    score = 20 + inter * 5
+            elif role_toks and stoks:
+                inter = len(role_toks & stoks)
+                if inter > 0:
+                    score = 10 + inter * 5
+            if score > best_score:
+                best_score = score
+                best_names = [sname]
+            elif score > 0 and score == best_score:
+                best_names.append(sname)
+        if best_score >= 20:
+            matched.update(best_names)
+    return matched
+
+
+def resolve_component_for_glb_node(
+    graph: AssemblyGraph,
+    glb_node_name: str,
+    available_submesh_names: list[str] | set[str],
+) -> str | None:
+    """Inverse lookup: return the ComponentNode ID owning `glb_node_name`, if any."""
+    target = str(glb_node_name)
+    for cid, node in graph.nodes.items():
+        if node.glb_node_names and target in node.glb_node_names:
+            return cid
+    best_cid: str | None = None
+    best_count = 10**9
+    for cid in graph.nodes:
+        owned = resolve_component_glb_nodes(graph, cid, available_submesh_names, include_descendants=False)
+        if target in owned and len(owned) < best_count:
+            best_count = len(owned)
+            best_cid = cid
+    return best_cid

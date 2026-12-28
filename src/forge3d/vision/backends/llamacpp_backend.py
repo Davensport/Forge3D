@@ -39,11 +39,16 @@ def _find_free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _encode_image_data_uri(path: Path, bg_rgb: tuple[int, int, int] = (128, 128, 128)) -> str:
-    """Encode an image as a PNG data URI, compositing any alpha channel onto neutral mid-gray.
+def _encode_image_data_uri(
+    path: Path,
+    bg_rgb: tuple[int, int, int] = (128, 128, 128),
+    max_dim: int = 768,
+) -> str:
+    """Encode an image as a PNG data URI, downscaling large inputs safely & compositing alpha onto mid-gray.
 
-    llama.cpp's image decoder otherwise composites transparent RGBA pixels onto black (0,0,0),
-    which harms contrast around silhouettes and small floating artifacts. Original files are untouched.
+    llama.cpp otherwise composites transparent RGBA pixels onto black (0,0,0) and overflows
+    its context window when multiple 2048px+ reference images are attached unscaled.
+    Original files on disk are NEVER modified.
     """
     with Image.open(path) as im:
         has_alpha = im.mode in ("RGBA", "LA", "PA") or (
@@ -60,6 +65,13 @@ def _encode_image_data_uri(path: Path, bg_rgb: tuple[int, int, int] = (128, 128,
         else:
             rgb = im.convert("RGB")
         try:
+            if max_dim > 0 and max(rgb.width, rgb.height) > max_dim:
+                scale = max_dim / float(max(rgb.width, rgb.height))
+                nw = max(1, int(round(rgb.width * scale)))
+                nh = max(1, int(round(rgb.height * scale)))
+                resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+                rgb.close()
+                rgb = resized
             buf = io.BytesIO()
             rgb.save(buf, format="PNG")
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -72,6 +84,8 @@ def build_multimodal_messages(
     labeled_images: list[tuple[str, Path]],
     system_prompt: str,
     user_prompt: str,
+    *,
+    max_image_dim: int = 768,
 ) -> list[dict[str, Any]]:
     """Interleave short text labels between images; use plain string content for text-only calls."""
     if not labeled_images:
@@ -82,7 +96,7 @@ def build_multimodal_messages(
     content: list[dict[str, Any]] = []
     for idx, (label, path) in enumerate(labeled_images, start=1):
         content.append({"type": "text", "text": f"[Image {idx}: {label}]"})
-        content.append({"type": "image_url", "image_url": {"url": _encode_image_data_uri(path)}})
+        content.append({"type": "image_url", "image_url": {"url": _encode_image_data_uri(path, max_dim=max_image_dim)}})
     content.append({"type": "text", "text": user_prompt})
     return [
         {"role": "system", "content": system_prompt},
@@ -418,8 +432,14 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         max_tokens: int = 2048,
         temperature: float = 0.1,
         presence_penalty: float = 0.0,
+        max_image_dim: int = 768,
     ) -> dict[str, Any]:
-        messages = build_multimodal_messages(labeled_images, system_prompt, user_prompt)
+        messages = build_multimodal_messages(
+            labeled_images,
+            system_prompt,
+            user_prompt,
+            max_image_dim=max_image_dim,
+        )
         body: dict[str, Any] = {
             "model": self._loaded_model or "local-vlm",
             "messages": messages,
@@ -445,6 +465,7 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         max_tokens: int = 2048,
         temperature: float = 0.1,
         presence_penalty: float = 0.0,
+        max_image_dim: int = 768,
         cancel_event: threading.Event | None = None,
     ) -> str:
         if not self.is_running():
@@ -464,6 +485,7 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "grammar_fallback_used": False,
+            "max_image_dim_used": int(max_image_dim),
         }
 
         body = self.build_chat_payload(
@@ -474,6 +496,7 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             max_tokens=max_tokens,
             temperature=temperature,
             presence_penalty=presence_penalty,
+            max_image_dim=max_image_dim,
         )
 
         try:
@@ -481,6 +504,20 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         except urllib.error.HTTPError as exc:
             err_txt = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
             low = err_txt.lower()
+            if "exceed_context_size_error" in low and max_image_dim > 512:
+                logger.warning("llama-server context exceeded at max_image_dim=%d; retrying at 512px.", max_image_dim)
+                retry_body = self.build_chat_payload(
+                    labeled_images,
+                    system_prompt,
+                    user_prompt,
+                    json_schema=json_schema,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    presence_penalty=presence_penalty,
+                    max_image_dim=512,
+                )
+                self.last_usage["max_image_dim_used"] = 512
+                return self._post_chat(retry_body, cancel_event=cancel_event)
             if json_schema is not None and exc.code in (400, 422, 500) and (
                 "grammar" in low or "schema" in low or "response_format" in low
             ):

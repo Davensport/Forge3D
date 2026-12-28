@@ -115,7 +115,7 @@ def run_vlm_object_understanding(
     if resolved is None:
         return {"ok": False, "reason": "Qwen3-VL-8B-Instruct-GGUF not installed locally."}
     entry, mdir = resolved
-    backend = LlamaCppVisionBackend(server_executable=llama_server_path, context_size=8192)
+    backend = LlamaCppVisionBackend(server_executable=llama_server_path, context_size=16384)
     exe = backend._resolve_server_exe(mdir)
     if exe is None:
         return {"ok": False, "reason": "llama-server.exe not found locally."}
@@ -136,7 +136,7 @@ def run_vlm_object_understanding(
     t0 = time.perf_counter()
     try:
         gm.ensure_capacity_for("vision", float(entry.estimated_vram_gb) * 1024.0)
-        load_res = backend.load_model(entry, mdir, context_size=8192, startup_timeout=150.0)
+        load_res = backend.load_model(entry, mdir, context_size=16384, startup_timeout=150.0)
         gm.mark_loaded(
             "vision",
             entry.model_id,
@@ -152,7 +152,8 @@ def run_vlm_object_understanding(
                 _SYSTEM_PROMPT,
                 _USER_PROMPT_TEMPLATE,
                 temperature=0.05 if attempt == 0 else 0.0,
-                max_tokens=1024,
+                max_tokens=1536,
+                max_image_dim=768,
             )
             parsed = _strip_think_and_parse_json(raw_reply)
             if parsed is not None and isinstance(parsed.get("components"), list):
@@ -169,6 +170,7 @@ def run_vlm_object_understanding(
             "model_id": entry.model_id,
             "parsed": parsed,
             "views_analyzed": [lbl for lbl, _ in labeled],
+            "usage": dict(backend.last_usage),
             "elapsed_seconds": round(time.perf_counter() - t0, 2),
         }
     except Exception as exc:

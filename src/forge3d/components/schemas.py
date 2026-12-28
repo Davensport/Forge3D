@@ -579,6 +579,14 @@ class ComponentNode(BaseModel):
     mechanical_validation: MechanicalValidationReport | None = None
     is_unique_override: bool = False
     shared_definition_id: str = ""
+    # D13 explicit GLB node ownership & geometry stats (prevents false full-mesh isolation)
+    glb_node_names: list[str] = Field(default_factory=list)
+    mesh_datablock_name: str = ""
+    vertex_count: int = 0
+    triangle_count: int = 0
+    bounds_min_blender: list[float] = Field(default_factory=list)
+    bounds_max_blender: list[float] = Field(default_factory=list)
+    isolated_mesh_rel_path: str = ""
     visible: bool = True
     isolated: bool = False
     status: ComponentStatus = "draft"

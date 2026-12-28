@@ -93,8 +93,20 @@ class AssetWorkflowConfig(BaseModel):
     component_overrides: list[dict[str, Any]] = Field(default_factory=list)
     art_style: str = "stylized_realistic"
     species_hint: str = "auto"
-    quality_preset: GenerationQualityPreset = GenerationQualityPreset.BALANCED
+    quality_preset: GenerationQualityPreset = GenerationQualityPreset.STANDARD
     seed: int = 42
+    # D13 Phase 2 explicit advanced generation settings (None = inherit quality_preset)
+    num_inference_steps: int | None = Field(default=None, ge=5, le=120)
+    octree_resolution: int | None = Field(default=None, ge=128, le=768)
+    guidance_scale: float | None = Field(default=None, ge=1.0, le=15.0)
+    input_resolution: int = Field(default=512, ge=256, le=1024)
+    candidate_count: int = Field(default=1, ge=1, le=5)
+    keep_all_candidates: bool = True
+    use_flashvdm_decoder: bool = False
+    background_mode: Literal["auto", "preserve_alpha", "grabcut"] = "auto"
+    source_triangle_budget: int = Field(default=0, ge=0, le=5000000)  # 0 = keep full raw/repaired high-res source
+    mvadapter_steps: int = Field(default=25, ge=10, le=50)
+    mvadapter_resolution: int = Field(default=768, ge=512, le=1024)
     reuse_existing_mesh_path: str = ""
     target_triangles: int = Field(default=60000, ge=1000, le=350000)
     texture_resolution: Literal[1024, 2048, 4096] = 2048
@@ -149,6 +161,9 @@ class AssetWorkflowManifest(BaseModel):
     mechanical_validation: dict[str, Any] = Field(default_factory=dict)
     companion_metadata_path: str = ""
     godot_verification: dict[str, Any] = Field(default_factory=dict)
+    runtime_parameters_log: dict[str, Any] = Field(default_factory=dict)
+    candidate_scores: list[dict[str, Any]] = Field(default_factory=list)
+    fallbacks_triggered: list[str] = Field(default_factory=list)
     completed: bool = False
     failed_stage: str = ""
     error_message: str = ""
@@ -540,8 +555,10 @@ class AssetWorkflowRunner:
                     if self.models_dir is None:
                         raise RuntimeError("Models directory not configured.")
 
-                    from forge3d.generation.backends.base import GenerationCancelledError
+                    from forge3d.core.models import BackgroundIsolationMode
+                    from forge3d.generation.backends.base import GenerationCancelledError, GenerationOOMError
                     from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
+                    from forge3d.generation.candidate_evaluator import evaluate_and_rank_candidates
                     from forge3d.generation.preprocessor import prepare_references_for_generation
                     from forge3d.generation.schemas import GenerationParams, QUALITY_PRESETS
                     from forge3d.models.manager import ModelManagerService
@@ -551,18 +568,47 @@ class AssetWorkflowRunner:
                     if not installed:
                         raise RuntimeError("No local geometry AI model installed. Install Hunyuan3D-2mv in Model Manager.")
                     entry = installed[0]
-                    preset_cfg = QUALITY_PRESETS.get(config.quality_preset) or {}
+                    preset_cfg = QUALITY_PRESETS.get(config.quality_preset) or QUALITY_PRESETS[GenerationQualityPreset.STANDARD]
+                    eff_steps = int(config.num_inference_steps) if config.num_inference_steps is not None else int(preset_cfg.get("num_inference_steps", 30))
+                    eff_octree = int(config.octree_resolution) if config.octree_resolution is not None else int(preset_cfg.get("octree_resolution", 380))
+                    eff_cfg = float(config.guidance_scale) if config.guidance_scale is not None else float(preset_cfg.get("guidance_scale", 5.0))
+                    eff_chunks = int(preset_cfg.get("num_chunks", 16000))
+                    if eff_octree >= 640:
+                        eff_chunks = min(eff_chunks, 6000)
+                    elif eff_octree >= 512:
+                        eff_chunks = min(eff_chunks, 8000)
+                    bg_enum = BackgroundIsolationMode(config.background_mode)
+                    n_cands = max(1, min(5, int(config.candidate_count)))
                     gen_params = GenerationParams(
                         model_id=entry.model_id,
                         asset_category=config.asset_category,
                         quality_preset=config.quality_preset,
-                        num_inference_steps=int(preset_cfg.get("num_inference_steps", 30)),
-                        guidance_scale=float(preset_cfg.get("guidance_scale", 5.0)),
-                        octree_resolution=int(preset_cfg.get("octree_resolution", 256)),
-                        num_chunks=int(preset_cfg.get("num_chunks", 10000)),
+                        num_inference_steps=eff_steps,
+                        guidance_scale=eff_cfg,
+                        octree_resolution=eff_octree,
+                        num_chunks=eff_chunks,
+                        input_resolution=int(config.input_resolution),
+                        candidate_count=n_cands,
+                        background_mode=bg_enum,
+                        use_flashvdm_decoder=bool(config.use_flashvdm_decoder),
                         seed=config.seed,
                         input_mode="multiview" if len(safe_static) > 1 else "single",
                     )
+                    manifest.runtime_parameters_log["generation_requested"] = {
+                        "model_id": entry.model_id,
+                        "checkpoint_rel_path": entry.checkpoint_rel_path,
+                        "is_turbo": not entry.supports_guidance_scale,
+                        "quality_preset": config.quality_preset.value,
+                        "num_inference_steps": eff_steps,
+                        "octree_resolution": eff_octree,
+                        "guidance_scale": eff_cfg if entry.supports_guidance_scale else None,
+                        "num_chunks": eff_chunks,
+                        "input_resolution": int(config.input_resolution),
+                        "background_mode": config.background_mode,
+                        "candidate_count": n_cands,
+                        "use_flashvdm_decoder": bool(config.use_flashvdm_decoder),
+                        "base_seed": int(config.seed),
+                    }
                     prep_dir = run_dir / "prepared_refs"
                     bundle = prepare_references_for_generation(
                         project=project,
@@ -571,6 +617,7 @@ class AssetWorkflowRunner:
                         bg_mode=gen_params.background_mode,
                         border_ratio=gen_params.border_ratio,
                         output_dir=prep_dir,
+                        target_size=int(config.input_resolution),
                     )
                     ok_vram, msg_vram, _unl = self.gpu_manager.ensure_capacity_for(
                         "generation",
@@ -604,6 +651,10 @@ class AssetWorkflowRunner:
                         # and enable memory-saving CPU offload when free VRAM is tighter (<7.5 GiB).
                         pre_snap = capture_memory_telemetry()
                         use_low_vram = bool(pre_snap.gpu_vram_total_mb > 0 and pre_snap.gpu_vram_free_mb < 7500.0)
+                        if use_low_vram:
+                            manifest.fallbacks_triggered.append(
+                                f"low_vram_cpu_offload=True (free_vram={pre_snap.gpu_vram_free_mb:.0f} MiB < 7500 MiB)"
+                            )
                         logger.info(
                             "Stage 2 loading %s with low_vram_offload=%s (free_vram=%.0f MiB)",
                             entry.model_id, use_low_vram, pre_snap.gpu_vram_free_mb,
@@ -617,28 +668,95 @@ class AssetWorkflowRunner:
                             measured_vram_mb=float((load_res or {}).get("vram_allocated_mb", 0.0)),
                         )
                         _check_cancel()
-                        raw_out = project.root_dir / "meshes" / "generated_raw" / f"{run_id}_raw.glb"
-                        raw_out.parent.mkdir(parents=True, exist_ok=True)
-                        _emit("base_geometry", 0.22, "Running local offline 3D geometry generation…")
-                        backend.generate_candidate(
-                            entry,
-                            bundle,
-                            gen_params,
-                            config.seed,
-                            raw_out,
-                            event_cb=_on_gen_event,
-                        )
+                        raw_dir = project.root_dir / "meshes" / "generated_raw"
+                        raw_dir.mkdir(parents=True, exist_ok=True)
+                        cands_dir = run_dir / "candidates"
+                        generated_cands: list[tuple[int, int, Path]] = []
+                        actual_gen_logs: list[dict[str, Any]] = []
+                        for ci in range(n_cands):
+                            _check_cancel()
+                            cand_seed = int(config.seed) + ci * 101
+                            cand_out = (
+                                raw_dir / f"{run_id}_raw.glb"
+                                if n_cands == 1
+                                else (cands_dir / f"{run_id}_cand{ci:02d}_seed{cand_seed}.glb")
+                            )
+                            cand_out.parent.mkdir(parents=True, exist_ok=True)
+                            _emit(
+                                "base_geometry",
+                                0.18 + 0.14 * (ci / float(n_cands)),
+                                f"Generating candidate {ci + 1}/{n_cands} (seed={cand_seed}, {eff_steps} steps, {eff_octree}³)…",
+                            )
+                            gen_res = backend.generate_candidate(
+                                entry,
+                                bundle,
+                                gen_params,
+                                cand_seed,
+                                cand_out,
+                                event_cb=_on_gen_event,
+                            )
+                            generated_cands.append((ci, cand_seed, cand_out))
+                            if isinstance(gen_res, dict):
+                                actual_gen_logs.append(dict(gen_res.get("runtime_params") or gen_res))
+                        manifest.runtime_parameters_log["generation_actual"] = actual_gen_logs
+
+                        # Unload AI worker BEFORE launching Blender for multi-candidate silhouette ranking!
+                        try:
+                            backend.unload_model()
+                        except Exception:
+                            pass
+                        if owns_backend:
+                            try:
+                                backend.shutdown()
+                            except Exception:
+                                pass
+                        self.gpu_manager.mark_unloaded("generation")
+
+                        if len(generated_cands) > 1:
+                            _emit("base_geometry", 0.34, f"Evaluating & ranking {len(generated_cands)} candidates before texturing…")
+                            ref_map: dict[str, Path] = {}
+                            for r in safe_static:
+                                rp = project.root_dir / (r.processed_rel_path or r.original_rel_path)
+                                if rp.exists():
+                                    ref_map[r.slot.value.lower()] = rp
+                            ranked = evaluate_and_rank_candidates(
+                                generated_cands,
+                                ref_map,
+                                cands_dir / "eval",
+                                bridge=_ensure_blender(),
+                                render_resolution=512,
+                            )
+                            manifest.candidate_scores = [s.model_dump(mode="json") for s in ranked]
+                            best_p = Path(ranked[0].glb_path)
+                            raw_out = raw_dir / f"{run_id}_raw.glb"
+                            shutil.copy2(best_p, raw_out)
+                            if not config.keep_all_candidates:
+                                for _, _, cp_item in generated_cands:
+                                    if cp_item.exists() and cp_item != best_p:
+                                        try:
+                                            cp_item.unlink()
+                                        except OSError:
+                                            pass
+                            cand_note = f" (best of {len(ranked)}: seed={ranked[0].seed}, score={ranked[0].composite_score:.3f})"
+                        else:
+                            raw_out = generated_cands[0][2]
+                            cand_note = ""
+
                         manifest.highres_source_glb = str(raw_out)
                         manifest.active_working_glb = str(raw_out)
                         st.output_path = str(raw_out)
                         st.status = "done"
                         st.elapsed_seconds = round(time.perf_counter() - t0, 2)
-                        st.message = f"Generated raw mesh locally: {raw_out.name}"
+                        st.message = f"Generated raw mesh locally: {raw_out.name}{cand_note}"
                         _record_op("base_geometry", "ok", st.message, st.elapsed_seconds)
+                    except GenerationOOMError as exc:
+                        raise RuntimeError(
+                            f"Recoverable CUDA/RAM OOM at {eff_octree}³ / {eff_steps} steps (quality NOT silently lowered): {exc}"
+                        ) from exc
                     except GenerationCancelledError as exc:
                         raise InterruptedError("Workflow cancelled by user.") from exc
                     finally:
-                        # Always unload AI worker before starting Blender Cycles / texturing!
+                        # Always ensure AI worker is unloaded before Blender Cycles / texturing!
                         try:
                             backend.unload_model()
                         except Exception:
@@ -849,6 +967,9 @@ class AssetWorkflowRunner:
                             static_refs=safe_static_tex,
                             requested_resolution=int(config.texture_resolution),
                             enable_ai_texturing=bool(config.enable_ai_texturing),
+                            seed=int(config.seed),
+                            mvadapter_steps=int(config.mvadapter_steps),
+                            mvadapter_resolution=int(config.mvadapter_resolution),
                             texture_worker_python=self.texture_worker_python,
                             models_dir=self.models_dir,
                             gpu_manager=self.gpu_manager,
@@ -911,6 +1032,11 @@ class AssetWorkflowRunner:
                         user_overrides=config.component_overrides or None,
                         progress_cb=lambda msg, p: _emit("export", 0.87 + 0.06 * float(p), msg),
                     )
+                    manifest.runtime_parameters_log["component_first_flags"] = {
+                        "enable_component_reuse": bool(config.enable_component_reuse),
+                        "enable_articulation": bool(config.enable_articulation),
+                        "enable_destruction_readiness": bool(config.enable_destruction_readiness),
+                    }
                     manifest.understanding_plan = dict(cf_res.get("understanding_plan") or {})
                     manifest.modular_detection_report = dict(cf_res.get("detection_report") or {})
                     manifest.fidelity_validation = dict(cf_res.get("fidelity_validation") or {})

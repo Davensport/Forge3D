@@ -603,6 +603,7 @@ class MainWindow(QMainWindow):
         cp.export_single_component_requested.connect(self._on_export_single_component_node)
         cp.inspect_component_godot_requested.connect(self._on_inspect_component_in_godot)
         self.viewport_panel.viewport.surface_point_picked.connect(self._on_viewport_surface_point_picked)
+        self.viewport_panel.viewport.submesh_clicked.connect(self._on_viewport_submesh_clicked)
 
         bp = self.bottom_panel
         bp.restore_checkpoint_requested.connect(self.restore_checkpoint)
@@ -725,10 +726,15 @@ class MainWindow(QMainWindow):
         worker.start()
         return worker
 
-    def _load_viewport_async(self, path: str | Path, frame_camera: bool = False) -> None:
+    def _load_viewport_async(self, path: str | Path, frame_camera: bool = False, *, apply_assembly_visibility: bool = True) -> None:
+        def _after_load(_loaded) -> None:
+            if apply_assembly_visibility and self._assembly_graph is not None:
+                self._apply_assembly_visibility_to_viewport()
+
         self.viewport_panel.viewport.load_model_async(
             path,
             frame_camera=frame_camera,
+            on_loaded=_after_load,
             on_error=lambda err: logger.warning("Async viewport load failed for %s: %s", path, err),
         )
 
@@ -2195,6 +2201,114 @@ class MainWindow(QMainWindow):
                 prot_boxes.append(blender_aabb_to_gltf(bmin, bmax))
         self.viewport_panel.viewport.set_region_overlays(protected_boxes=prot_boxes)
 
+    def _apply_assembly_visibility_to_viewport(self, *, selected_cid: str = "", frame_visible: bool = False) -> bool:
+        """Apply exact per-submesh visibility, selection highlight & pivot overlays to GLViewportWidget."""
+        vp = self.viewport_panel.viewport
+        if self._assembly_graph is None or not vp.submesh_names:
+            return False
+        from forge3d.components.assembly_graph import resolve_component_glb_nodes
+
+        avail = vp.submesh_names
+        # Build visibility mask strictly from nodes whose `visible` flag is True
+        visible_nodes: set[str] = set()
+        any_hidden = False
+        isolated_cid = ""
+        for cid, node in self._assembly_graph.nodes.items():
+            if node.isolated:
+                isolated_cid = cid
+            if not node.visible:
+                any_hidden = True
+        if isolated_cid:
+            visible_nodes = resolve_component_glb_nodes(
+                self._assembly_graph, isolated_cid, avail, include_descendants=False
+            )
+            if not visible_nodes:
+                visible_nodes = resolve_component_glb_nodes(
+                    self._assembly_graph, isolated_cid, avail, include_descendants=True
+                )
+        elif any_hidden:
+            for cid, node in self._assembly_graph.nodes.items():
+                if node.visible:
+                    visible_nodes.update(
+                        resolve_component_glb_nodes(self._assembly_graph, cid, avail, include_descendants=False)
+                    )
+        else:
+            visible_nodes = set(avail)
+
+        vp.set_submesh_visibility(None if (not isolated_cid and not any_hidden) else visible_nodes)
+
+        sel_id = selected_cid or self.right_panel.components_panel._selected_component_id
+        sel_nodes: set[str] = set()
+        if sel_id and sel_id in self._assembly_graph.nodes:
+            sel_nodes = resolve_component_glb_nodes(self._assembly_graph, sel_id, avail, include_descendants=False)
+        vp.set_selected_submeshes(sel_nodes)
+
+        # Build pivot & socket gizmo overlays (Blender Z-up -> glTF Y-up)
+        pivots: list[dict[str, object]] = []
+        for cid, node in self._assembly_graph.nodes.items():
+            p_bl = node.local_transform.position if node.local_transform else [0.0, 0.0, 0.0]
+            if node.articulation and node.articulation.pivot_blender:
+                ap = node.articulation.pivot_blender
+                if any(abs(v) > 1e-5 for v in ap):
+                    p_bl = ap
+            pos_gl = [float(p_bl[0]), float(p_bl[2]), -float(p_bl[1])]
+            axis_gl = None
+            if node.articulation and node.articulation.articulation_type != "none":
+                ax = node.articulation.axis_blender
+                axis_gl = [float(ax[0]), float(ax[2]), -float(ax[1])]
+            pivots.append({"position": pos_gl, "axis": axis_gl, "size": 0.12})
+        vp.set_pivot_socket_overlays(pivots)
+
+        if frame_visible and visible_nodes:
+            vp.frame_submeshes(visible_nodes)
+        return bool(visible_nodes or isolated_cid or any_hidden)
+
+    def _on_viewport_submesh_clicked(self, submesh_name: str) -> None:
+        if self._assembly_graph is None:
+            return
+        from forge3d.components.assembly_graph import resolve_component_for_glb_node
+
+        vp = self.viewport_panel.viewport
+        cid = resolve_component_for_glb_node(self._assembly_graph, submesh_name, vp.submesh_names)
+        if cid:
+            cp = self.right_panel.components_panel
+            cp._selected_component_id = cid
+            # Select matching tree item without triggering reload cascade
+            stack = [cp.tree.topLevelItem(i) for i in range(cp.tree.topLevelItemCount())]
+            while stack:
+                it = stack.pop()
+                if it is None:
+                    continue
+                if it.data(0, Qt.ItemDataRole.UserRole) == cid:
+                    cp.tree.blockSignals(True)
+                    cp.tree.setCurrentItem(it)
+                    cp.tree.blockSignals(False)
+                    cp._populate_selected_component()
+                    break
+                for j in range(it.childCount()):
+                    stack.append(it.child(j))
+            self._apply_assembly_visibility_to_viewport(selected_cid=cid)
+
+    def _is_same_assembly_mesh_loaded(self, target_p: Path | None) -> bool:
+        """Return True if the viewport already holds `target_p` (or its identical master export copy)."""
+        vp = self.viewport_panel.viewport
+        cur_s = vp.current_model_path
+        if target_p is None or not cur_s:
+            return False
+        cur_p = Path(cur_s).resolve()
+        tgt = target_p.resolve()
+        if cur_p == tgt:
+            return True
+        if self._assembly_graph and self._assembly_graph.assembled_master_sha256 and self.project:
+            try:
+                if cur_p.stat().st_size == tgt.stat().st_size:
+                    from forge3d.refinement.sandbox import compute_file_sha256
+
+                    return compute_file_sha256(cur_p) == self._assembly_graph.assembled_master_sha256
+            except OSError:
+                return False
+        return False
+
     def _on_component_selected(self, component_id: str) -> None:
         if self.project is None or self._assembly_graph is None:
             return
@@ -2203,31 +2317,53 @@ class MainWindow(QMainWindow):
             return
         if node.cut_spec is not None:
             self._on_component_cut_spec_changed(node.cut_spec)
-        if node.active_mesh_rel_path:
-            p = resolve_project_path(self.project, node.active_mesh_rel_path)
-            if p.exists():
-                self._load_viewport_async(p, frame_camera=False)
+        target_p = resolve_project_path(self.project, node.active_mesh_rel_path).resolve() if node.active_mesh_rel_path else None
+        if target_p is not None and target_p.exists() and not self._is_same_assembly_mesh_loaded(target_p):
+            self._load_viewport_async(target_p, frame_camera=False, apply_assembly_visibility=True)
+        else:
+            self._apply_assembly_visibility_to_viewport(selected_cid=component_id)
 
     def _on_component_isolate(self, component_id: str) -> None:
         if self._component_mgr is None or self._assembly_graph is None:
             return
         self._component_mgr.isolate_component(self._assembly_graph, component_id)
         node = self._assembly_graph.nodes.get(component_id)
-        if node and node.active_mesh_rel_path:
-            p = resolve_project_path(self.project, node.active_mesh_rel_path) if self.project else None
-            if p and p.exists():
-                self._load_viewport_async(p, frame_camera=True)
+        vp = self.viewport_panel.viewport
+        # If component owns a dedicated standalone mesh file, load it; otherwise mask master GLB submeshes!
+        if self.project and node and node.isolated_mesh_rel_path:
+            iso_p = resolve_project_path(self.project, node.isolated_mesh_rel_path)
+            if iso_p.exists():
+                self._load_viewport_async(iso_p, frame_camera=True, apply_assembly_visibility=False)
+                self._refresh_components_ui()
+                return
+        target_p = resolve_project_path(self.project, node.active_mesh_rel_path).resolve() if (self.project and node and node.active_mesh_rel_path) else None
+        if target_p is not None and target_p.exists() and not self._is_same_assembly_mesh_loaded(target_p):
+            self._load_viewport_async(target_p, frame_camera=False, apply_assembly_visibility=True)
+        else:
+            self._apply_assembly_visibility_to_viewport(selected_cid=component_id, frame_visible=True)
         self._refresh_components_ui()
+        vis = vp.visible_and_selected_stats()
+        self.statusBar().showMessage(
+            f"Isolated '{node.name if node else component_id}': {vis['visible_tris']:,} / {vis['total_tris']:,} tris ({vis['visible_parts']} part(s)).",
+            4500,
+        )
 
     def _on_component_show_all(self) -> None:
         if self._component_mgr is None or self._assembly_graph is None:
             return
         self._component_mgr.restore_all_visibility(self._assembly_graph)
-        root_node = self._assembly_graph.nodes.get(self._assembly_graph.root_component_id)
-        if self.project and root_node and root_node.active_mesh_rel_path:
-            p = resolve_project_path(self.project, root_node.active_mesh_rel_path)
-            if p.exists():
-                self._load_viewport_async(p, frame_camera=True)
+        vp = self.viewport_panel.viewport
+        master_rel = self._assembly_graph.assembled_master_rel_path
+        if not master_rel:
+            root_node = self._assembly_graph.nodes.get(self._assembly_graph.root_component_id)
+            master_rel = root_node.active_mesh_rel_path if root_node else ""
+        target_p = resolve_project_path(self.project, master_rel).resolve() if (self.project and master_rel) else None
+        if target_p is not None and target_p.exists() and not self._is_same_assembly_mesh_loaded(target_p):
+            self._load_viewport_async(target_p, frame_camera=True, apply_assembly_visibility=True)
+        else:
+            vp.set_submesh_visibility(None)
+            vp.set_selected_submeshes(set())
+            vp.frame_model()
         self._refresh_components_ui()
 
     def _on_component_toggle_vis(self, component_id: str) -> None:
@@ -2237,6 +2373,7 @@ class MainWindow(QMainWindow):
         if node is None:
             return
         self._component_mgr.toggle_visibility(self._assembly_graph, component_id, not node.visible)
+        self._apply_assembly_visibility_to_viewport(selected_cid=component_id)
         self._refresh_components_ui()
 
     def _on_component_restore_original(self) -> None:
@@ -3255,9 +3392,58 @@ class MainWindow(QMainWindow):
         self._run_bg_task("auto_detect_components", _work, on_success=_done, busy_message="Auto-detecting components…")
 
     def _on_exploded_preview_requested(self, explode_factor: float) -> None:
+        vp = self.viewport_panel.viewport
+        if vp.submesh_names and len(vp.submesh_names) > 1:
+            vp.set_explode_factor(explode_factor)
+            self.viewport_panel.explode_slider.blockSignals(True)
+            self.viewport_panel.explode_slider.setValue(int(round(max(0.0, min(1.0, explode_factor)) * 100.0)))
+            self.viewport_panel.explode_slider.blockSignals(False)
+            return
         self._render_modular_preview(explode_factor=explode_factor, articulation_value=self.right_panel.components_panel.articulate_slider.value() / 100.0)
 
     def _on_articulation_preview_requested(self, articulation_value: float) -> None:
+        vp = self.viewport_panel.viewport
+        if self._assembly_graph is not None and vp.submesh_names:
+            import math
+            import numpy as np
+            from forge3d.components.assembly_graph import resolve_component_glb_nodes
+
+            xforms: dict[str, np.ndarray] = {}
+            avail = vp.submesh_names
+            t = max(0.0, min(1.0, float(articulation_value)))
+            for cid, node in self._assembly_graph.nodes.items():
+                art = node.articulation
+                if art is None or art.articulation_type == "none":
+                    continue
+                owned = resolve_component_glb_nodes(self._assembly_graph, cid, avail, include_descendants=True)
+                if not owned:
+                    continue
+                val = art.min_limit + t * (art.max_limit - art.min_limit) if art.max_limit != art.min_limit else t * (360.0 if art.continuous_rotation else 45.0)
+                p_bl = art.pivot_blender or [0.0, 0.0, 0.0]
+                a_bl = art.axis_blender or [1.0, 0.0, 0.0]
+                # Blender Z-up -> glTF Y-up
+                piv = np.array([float(p_bl[0]), float(p_bl[2]), -float(p_bl[1])], dtype=np.float32)
+                ax = np.array([float(a_bl[0]), float(a_bl[2]), -float(a_bl[1])], dtype=np.float32)
+                norm = float(np.linalg.norm(ax))
+                if norm < 1e-6:
+                    continue
+                ax /= norm
+                mat = np.eye(4, dtype=np.float32)
+                if art.articulation_type == "linear_slide":
+                    tr = ax * float(val)
+                    mat[:3, 3] = tr
+                else:
+                    ang = math.radians(float(val))
+                    c, s = math.cos(ang), math.sin(ang)
+                    K = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]], dtype=np.float32)
+                    R = np.eye(3, dtype=np.float32) + s * K + (1.0 - c) * (K @ K)
+                    mat[:3, :3] = R
+                    mat[:3, 3] = piv - R @ piv
+                for nm in owned:
+                    xforms[nm] = mat
+            if xforms:
+                vp.set_submesh_transforms(xforms)
+                return
         self._render_modular_preview(explode_factor=self.right_panel.components_panel.explode_slider.value() / 100.0, articulation_value=articulation_value)
 
     def _render_modular_preview(self, *, explode_factor: float, articulation_value: float) -> None:

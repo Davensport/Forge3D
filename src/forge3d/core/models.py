@@ -200,6 +200,8 @@ class MeshStats(BaseModel):
     edge_count: int = 0
     face_count: int = 0
     triangle_count: int = 0
+    unique_vertex_count: int = 0
+    unique_triangle_count: int = 0
     material_names: list[str] = Field(default_factory=list)
     object_names: list[str] = Field(default_factory=list)
     non_manifold_edges: int = 0
@@ -299,8 +301,10 @@ class GenerationJobState(str, Enum):
 
 class GenerationQualityPreset(str, Enum):
     DRAFT = "draft"
-    BALANCED = "balanced"
+    STANDARD = "standard"
+    BALANCED = "balanced"  # Backward-compatible alias for STANDARD
     HIGH = "high"
+    MAXIMUM = "maximum"
     CUSTOM = "custom"
 
 

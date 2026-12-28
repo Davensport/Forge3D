@@ -64,6 +64,64 @@ def _collect_refs(project: ProjectManager | None) -> dict[str, Path]:
     return refs
 
 
+def _inspect_glb_node_ownership(glb_path: Path) -> list[dict[str, Any]]:
+    """Read actual per-node vertices, triangles, datablock & Blender Z-up bounds from a GLB."""
+    import struct
+
+    if not glb_path.exists() or glb_path.suffix.lower() != ".glb":
+        return []
+    try:
+        data = glb_path.read_bytes()
+        if len(data) < 20 or data[:4] != b"glTF":
+            return []
+        clen, ctype = struct.unpack_from("<II", data, 12)
+        if ctype != 0x4E4F534A:
+            return []
+        gltf = json.loads(data[20 : 20 + clen].decode("utf-8"))
+        accessors = gltf.get("accessors") or []
+        meshes = gltf.get("meshes") or []
+        out: list[dict[str, Any]] = []
+        for n in gltf.get("nodes") or []:
+            if "mesh" not in n or n["mesh"] is None:
+                continue
+            m = meshes[int(n["mesh"])]
+            verts = 0
+            tris = 0
+            gmin = [float("inf"), float("inf"), float("inf")]
+            gmax = [float("-inf"), float("-inf"), float("-inf")]
+            for pr in m.get("primitives") or []:
+                pa_idx = (pr.get("attributes") or {}).get("POSITION")
+                if pa_idx is not None:
+                    pa = accessors[int(pa_idx)]
+                    verts += int(pa.get("count", 0))
+                    if "min" in pa and "max" in pa:
+                        # glTF Y-up (x, y, z) -> Blender Z-up (x, -z, y)
+                        mn, mx = pa["min"], pa["max"]
+                        bmn = [mn[0], -mx[2], mn[1]]
+                        bmx = [mx[0], -mn[2], mx[1]]
+                        for k in range(3):
+                            gmin[k] = min(gmin[k], bmn[k])
+                            gmax[k] = max(gmax[k], bmx[k])
+                if "indices" in pr:
+                    ia = accessors[int(pr["indices"])]
+                    tris += int(ia.get("count", 0)) // 3
+                elif pa_idx is not None:
+                    tris += int(accessors[int(pa_idx)].get("count", 0)) // 3
+            has_b = all(abs(x) < 1e30 for x in gmin + gmax)
+            out.append({
+                "node_name": str(n.get("name") or ""),
+                "mesh_datablock_name": str(m.get("name") or ""),
+                "vertex_count": verts,
+                "triangle_count": tris,
+                "bounds_min_blender": [round(float(x), 5) for x in gmin] if has_b else [],
+                "bounds_max_blender": [round(float(x), 5) for x in gmax] if has_b else [],
+            })
+        return out
+    except Exception as exc:
+        logger.debug("GLB node ownership inspection skipped: %s", exc)
+        return []
+
+
 def _build_recursive_assembly_graph(
     project: ProjectManager,
     *,
@@ -84,6 +142,9 @@ def _build_recursive_assembly_graph(
 
     src_sha = compute_file_sha256(source_glb) if source_glb.exists() else ""
     asm_sha = compute_file_sha256(assembled_glb) if assembled_glb.exists() else ""
+    glb_nodes_meta = _inspect_glb_node_ownership(assembled_glb)
+    glb_node_names_all = [x["node_name"] for x in glb_nodes_meta if x.get("node_name")]
+    meta_by_name = {x["node_name"]: x for x in glb_nodes_meta if x.get("node_name")}
 
     graph = AssemblyGraph(
         assembly_id=new_id("asm"),
@@ -160,6 +221,23 @@ def _build_recursive_assembly_graph(
             notes="; ".join(spec.reference_evidence[:3]),
         )
         graph.nodes[cid] = node
+
+    # Populate exact GLB node ownership, vertex/triangle counts, and bounds on every ComponentNode
+    if glb_node_names_all:
+        from forge3d.components.assembly_graph import resolve_component_glb_nodes
+
+        for cid, node in graph.nodes.items():
+            owned = sorted(resolve_component_glb_nodes(graph, cid, glb_node_names_all, include_descendants=False))
+            if owned:
+                node.glb_node_names = owned
+                node.vertex_count = sum(int(meta_by_name[n]["vertex_count"]) for n in owned if n in meta_by_name)
+                node.triangle_count = sum(int(meta_by_name[n]["triangle_count"]) for n in owned if n in meta_by_name)
+                node.mesh_datablock_name = str(meta_by_name[owned[0]]["mesh_datablock_name"])
+                bmins = [meta_by_name[n]["bounds_min_blender"] for n in owned if meta_by_name[n].get("bounds_min_blender")]
+                bmaxs = [meta_by_name[n]["bounds_max_blender"] for n in owned if meta_by_name[n].get("bounds_max_blender")]
+                if bmins and bmaxs:
+                    node.bounds_min_blender = [round(min(b[k] for b in bmins), 5) for k in range(3)]
+                    node.bounds_max_blender = [round(max(b[k] for b in bmaxs), 5) for k in range(3)]
 
     return graph
 

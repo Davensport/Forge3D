@@ -313,7 +313,7 @@ class Hunyuan3DLocalBackend(GenerationBackendAdapter):
                 "supports_guidance_scale": entry.supports_guidance_scale,
             },
             event_cb=event_cb,
-            timeout=600.0,
+            timeout=1800.0,
         )
         self._jobs_completed_on_worker += 1
         return res

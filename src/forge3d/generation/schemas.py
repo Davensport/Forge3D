@@ -13,24 +13,42 @@ from forge3d.core.models import (
 )
 
 # Grounded in Hunyuan3D-2mv official examples & 16 GB VRAM RTX 4070 Ti SUPER envelope.
+# Updated with D13 Phase 2 controlled GPU benchmark measurements.
 QUALITY_PRESETS: dict[GenerationQualityPreset, dict[str, int | float]] = {
     GenerationQualityPreset.DRAFT: {
-        "num_inference_steps": 15,
+        "num_inference_steps": 25,
         "guidance_scale": 5.0,
-        "octree_resolution": 192,
-        "num_chunks": 8000,
+        "octree_resolution": 256,
+        "num_chunks": 10000,
+        "input_resolution": 512,
+    },
+    GenerationQualityPreset.STANDARD: {
+        "num_inference_steps": 30,
+        "guidance_scale": 5.0,
+        "octree_resolution": 380,
+        "num_chunks": 16000,
+        "input_resolution": 512,
     },
     GenerationQualityPreset.BALANCED: {
         "num_inference_steps": 30,
         "guidance_scale": 5.0,
-        "octree_resolution": 256,
-        "num_chunks": 10000,
+        "octree_resolution": 380,
+        "num_chunks": 16000,
+        "input_resolution": 512,
     },
     GenerationQualityPreset.HIGH: {
         "num_inference_steps": 50,
         "guidance_scale": 5.5,
-        "octree_resolution": 380,
-        "num_chunks": 20000,
+        "octree_resolution": 512,
+        "num_chunks": 8000,
+        "input_resolution": 512,
+    },
+    GenerationQualityPreset.MAXIMUM: {
+        "num_inference_steps": 75,
+        "guidance_scale": 5.5,
+        "octree_resolution": 640,
+        "num_chunks": 6000,
+        "input_resolution": 512,
     },
 }
 
@@ -45,10 +63,11 @@ class GenerationParams(BaseModel):
     quality_preset: GenerationQualityPreset = GenerationQualityPreset.BALANCED
     seed: int = Field(default=42, ge=0, le=2147483647)
     candidate_count: int = Field(default=1, ge=1, le=8)
-    num_inference_steps: int = Field(default=30, ge=5, le=100)
+    num_inference_steps: int = Field(default=30, ge=5, le=120)
     guidance_scale: float = Field(default=5.0, ge=1.0, le=15.0)
-    octree_resolution: int = Field(default=256, ge=128, le=512)
-    num_chunks: int = Field(default=10000, ge=2000, le=50000)
+    octree_resolution: int = Field(default=380, ge=128, le=768)
+    num_chunks: int = Field(default=16000, ge=2000, le=120000)
+    input_resolution: int = Field(default=512, ge=256, le=1024)
     background_mode: BackgroundIsolationMode = BackgroundIsolationMode.AUTO
     border_ratio: float = Field(default=0.15, ge=0.05, le=0.35)
     use_flashvdm_decoder: bool = False

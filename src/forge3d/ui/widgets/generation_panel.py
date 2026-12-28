@@ -170,9 +170,10 @@ class GenerationPanel(QWidget):
         self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.preset_combo.setMinimumContentsLength(10)
         self.preset_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.preset_combo.addItem("Draft (15 steps, 192³)", GenerationQualityPreset.DRAFT)
-        self.preset_combo.addItem("Balanced (30 steps, 256³)", GenerationQualityPreset.BALANCED)
-        self.preset_combo.addItem("High (50 steps, 380³)", GenerationQualityPreset.HIGH)
+        self.preset_combo.addItem("Draft (25 steps, 256³)", GenerationQualityPreset.DRAFT)
+        self.preset_combo.addItem("Standard (30 steps, 380³)", GenerationQualityPreset.STANDARD)
+        self.preset_combo.addItem("High (50 steps, 512³)", GenerationQualityPreset.HIGH)
+        self.preset_combo.addItem("Maximum (75 steps, 640³)", GenerationQualityPreset.MAXIMUM)
         self.preset_combo.addItem("Custom", GenerationQualityPreset.CUSTOM)
         self.preset_combo.setCurrentIndex(1)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
@@ -195,7 +196,7 @@ class GenerationPanel(QWidget):
         pf.addRow("Candidates:", self.candidates_spin)
 
         self.steps_spin = QSpinBox()
-        self.steps_spin.setRange(5, 100)
+        self.steps_spin.setRange(5, 120)
         self.steps_spin.setValue(30)
         self.steps_spin.setToolTip("Number of flow-matching diffusion sampling steps.")
         self.steps_spin.valueChanged.connect(self._mark_custom_if_manual)
@@ -210,9 +211,9 @@ class GenerationPanel(QWidget):
         pf.addRow("Guidance Scale:", self.cfg_spin)
 
         self.octree_spin = QSpinBox()
-        self.octree_spin.setRange(128, 512)
+        self.octree_spin.setRange(128, 768)
         self.octree_spin.setSingleStep(32)
-        self.octree_spin.setValue(256)
+        self.octree_spin.setValue(380)
         self.octree_spin.setToolTip("Marching-cubes SDF extraction grid resolution (higher = sharper detail & more VRAM).")
         self.octree_spin.valueChanged.connect(self._mark_custom_if_manual)
         pf.addRow("Octree Res:", self.octree_spin)
@@ -514,7 +515,11 @@ class GenerationPanel(QWidget):
             return
 
         preset = self.preset_combo.currentData()
-        num_chunks = int(QUALITY_PRESETS.get(preset, {}).get("num_chunks", 10000))
+        num_chunks = int(QUALITY_PRESETS.get(preset, {}).get("num_chunks", 16000))
+        if self.octree_spin.value() >= 640:
+            num_chunks = min(num_chunks, 6000)
+        elif self.octree_spin.value() >= 512:
+            num_chunks = min(num_chunks, 8000)
         params = GenerationParams(
             backend_id=str(self.backend_combo.currentData() or "hy3dgen_local"),
             model_id=entry.model_id,

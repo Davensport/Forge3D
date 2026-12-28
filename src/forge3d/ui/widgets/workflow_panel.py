@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from forge3d.config.settings import AppSettings
 from forge3d.core.models import AssetCategory, GenerationQualityPreset, HardwareSnapshot
+from forge3d.generation.schemas import QUALITY_PRESETS
 from forge3d.hardware.memory_telemetry import capture_memory_telemetry, query_windows_commit_mb
 from forge3d.pipeline.asset_workflow import (
     AssetWorkflowConfig,
@@ -248,11 +250,19 @@ class WorkflowPanel(QWidget):
 
         self.preset_combo = QComboBox()
         self.preset_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.preset_combo.addItem("Draft (fast)", GenerationQualityPreset.DRAFT)
-        self.preset_combo.addItem("Balanced", GenerationQualityPreset.BALANCED)
-        self.preset_combo.addItem("High", GenerationQualityPreset.HIGH)
+        self.preset_combo.addItem("Draft (25 steps, 256³)", GenerationQualityPreset.DRAFT)
+        self.preset_combo.addItem("Standard (30 steps, 380³)", GenerationQualityPreset.STANDARD)
+        self.preset_combo.addItem("High (50 steps, 512³)", GenerationQualityPreset.HIGH)
+        self.preset_combo.addItem("Maximum (75 steps, 640³)", GenerationQualityPreset.MAXIMUM)
+        self.preset_combo.addItem("Custom", GenerationQualityPreset.CUSTOM)
         self.preset_combo.setCurrentIndex(1)
+        self._updating_preset = False
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         f.addRow("Gen Quality:", self.preset_combo)
+
+        self.adv_toggle_chk = QCheckBox("Show Advanced Generation Settings")
+        self.adv_toggle_chk.setChecked(False)
+        f.addRow(self.adv_toggle_chk)
 
         mesh_row = QHBoxLayout()
         self.mesh_path_edit = QLineEdit()
@@ -274,7 +284,7 @@ class WorkflowPanel(QWidget):
         self.tri_spin.setRange(1000, 300000)
         self.tri_spin.setSingleStep(5000)
         self.tri_spin.setValue(60000)
-        f.addRow("Triangle Budget:", self.tri_spin)
+        f.addRow("Game Tri Budget:", self.tri_spin)
 
         self.tex_res_combo = QComboBox()
         for r in (1024, 2048, 4096):
@@ -282,6 +292,72 @@ class WorkflowPanel(QWidget):
         self.tex_res_combo.setCurrentIndex(1)
         f.addRow("Texture Res:", self.tex_res_combo)
         v.addWidget(cfg_grp)
+
+        # --- Advanced Generation Settings (collapsible) ---
+        self.adv_grp = QGroupBox("Advanced Generation Settings")
+        af = QFormLayout(self.adv_grp)
+        af.setSpacing(5)
+        af.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+        self.adv_steps_spin = QSpinBox()
+        self.adv_steps_spin.setRange(5, 120)
+        self.adv_steps_spin.setValue(int(QUALITY_PRESETS[GenerationQualityPreset.STANDARD]["num_inference_steps"]))
+        self.adv_steps_spin.valueChanged.connect(self._mark_preset_custom)
+        af.addRow("Inference Steps:", self.adv_steps_spin)
+
+        self.adv_octree_spin = QSpinBox()
+        self.adv_octree_spin.setRange(128, 768)
+        self.adv_octree_spin.setSingleStep(32)
+        self.adv_octree_spin.setValue(int(QUALITY_PRESETS[GenerationQualityPreset.STANDARD]["octree_resolution"]))
+        self.adv_octree_spin.valueChanged.connect(self._mark_preset_custom)
+        af.addRow("Octree Resolution:", self.adv_octree_spin)
+
+        self.adv_cfg_spin = QDoubleSpinBox()
+        self.adv_cfg_spin.setRange(1.0, 15.0)
+        self.adv_cfg_spin.setSingleStep(0.5)
+        self.adv_cfg_spin.setValue(float(QUALITY_PRESETS[GenerationQualityPreset.STANDARD]["guidance_scale"]))
+        self.adv_cfg_spin.valueChanged.connect(self._mark_preset_custom)
+        af.addRow("Guidance Scale:", self.adv_cfg_spin)
+
+        self.adv_cand_combo = QComboBox()
+        for nc in (1, 3, 5):
+            self.adv_cand_combo.addItem(f"{nc} candidate{'s' if nc > 1 else ''}", nc)
+        af.addRow("Candidates:", self.adv_cand_combo)
+
+        self.adv_keep_cands_chk = QCheckBox("Keep all candidates for comparison")
+        self.adv_keep_cands_chk.setChecked(True)
+        af.addRow(self.adv_keep_cands_chk)
+
+        self.adv_input_res_combo = QComboBox()
+        for ir in (512, 768, 1024):
+            self.adv_input_res_combo.addItem(f"{ir} × {ir}", ir)
+        af.addRow("Input Prep Res:", self.adv_input_res_combo)
+
+        self.adv_bg_mode_combo = QComboBox()
+        self.adv_bg_mode_combo.addItem("Auto (alpha / GrabCut)", "auto")
+        self.adv_bg_mode_combo.addItem("Preserve Alpha", "preserve_alpha")
+        self.adv_bg_mode_combo.addItem("Force GrabCut", "grabcut")
+        af.addRow("Background Mode:", self.adv_bg_mode_combo)
+
+        self.adv_flashvdm_chk = QCheckBox("Use FlashVDM volume decoder")
+        self.adv_flashvdm_chk.setChecked(False)
+        af.addRow(self.adv_flashvdm_chk)
+
+        self.adv_source_tri_spin = QSpinBox()
+        self.adv_source_tri_spin.setRange(0, 2000000)
+        self.adv_source_tri_spin.setSingleStep(50000)
+        self.adv_source_tri_spin.setSpecialValueText("Full Raw Source")
+        self.adv_source_tri_spin.setValue(0)
+        af.addRow("Source Tri Cap:", self.adv_source_tri_spin)
+
+        self.adv_mv_steps_spin = QSpinBox()
+        self.adv_mv_steps_spin.setRange(10, 50)
+        self.adv_mv_steps_spin.setValue(25)
+        af.addRow("MV-Adapter Steps:", self.adv_mv_steps_spin)
+
+        self.adv_grp.setVisible(False)
+        self.adv_toggle_chk.toggled.connect(self.adv_grp.setVisible)
+        v.addWidget(self.adv_grp)
 
         # --- Optional Stages ---
         opt_grp = QGroupBox("Pipeline Stages")
@@ -401,8 +477,8 @@ class WorkflowPanel(QWidget):
         insp_grp = QGroupBox("Inspect & Export")
         iv = QVBoxLayout(insp_grp)
         note = QLabel(
-            "Note: Forge3D's inline OpenGL viewport currently shows geometry/clay preview "
-            "(full PBR shader arrives in R7). Use Godot 4.7.2 or Live Blender for complete PBR & animation inspection."
+            "Forge3D's inline OpenGL 3.3 Core viewport renders textured PBR GLB materials, "
+            "component isolation, highlights, pivots, and live exploded previews. Use Godot 4.7.2 or Live Blender for full game/Cycles checks."
         )
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -637,8 +713,30 @@ class WorkflowPanel(QWidget):
         if p:
             self.mesh_path_edit.setText(p)
 
+    def _on_preset_changed(self) -> None:
+        preset = self.preset_combo.currentData()
+        if preset not in QUALITY_PRESETS:
+            return
+        cfg = QUALITY_PRESETS[preset]
+        self._updating_preset = True
+        try:
+            self.adv_steps_spin.setValue(int(cfg["num_inference_steps"]))
+            self.adv_octree_spin.setValue(int(cfg["octree_resolution"]))
+            self.adv_cfg_spin.setValue(float(cfg["guidance_scale"]))
+        finally:
+            self._updating_preset = False
+
+    def _mark_preset_custom(self) -> None:
+        if not self._updating_preset:
+            idx = self.preset_combo.findData(GenerationQualityPreset.CUSTOM)
+            if idx >= 0:
+                self.preset_combo.blockSignals(True)
+                self.preset_combo.setCurrentIndex(idx)
+                self.preset_combo.blockSignals(False)
+
     def _on_run(self) -> None:
         cat = self.cat_combo.currentData() or AssetCategory.CUSTOM
+        preset = self.preset_combo.currentData() or GenerationQualityPreset.STANDARD
         cfg = AssetWorkflowConfig(
             asset_name=self.name_edit.text().strip() or "ForgeAsset",
             asset_category=cat,
@@ -654,7 +752,17 @@ class WorkflowPanel(QWidget):
             preserve_original_geometry=self.chk_preserve_orig.isChecked(),
             art_style=str(self.style_combo.currentData() or "stylized_realistic"),
             species_hint=str(self.species_combo.currentData() or "auto"),
-            quality_preset=self.preset_combo.currentData() or GenerationQualityPreset.BALANCED,
+            quality_preset=preset,
+            num_inference_steps=int(self.adv_steps_spin.value()),
+            octree_resolution=int(self.adv_octree_spin.value()),
+            guidance_scale=float(self.adv_cfg_spin.value()),
+            input_resolution=int(self.adv_input_res_combo.currentData() or 512),
+            candidate_count=int(self.adv_cand_combo.currentData() or 1),
+            keep_all_candidates=self.adv_keep_cands_chk.isChecked(),
+            use_flashvdm_decoder=self.adv_flashvdm_chk.isChecked(),
+            background_mode=str(self.adv_bg_mode_combo.currentData() or "auto"),  # type: ignore[arg-type]
+            source_triangle_budget=int(self.adv_source_tri_spin.value()),
+            mvadapter_steps=int(self.adv_mv_steps_spin.value()),
             seed=int(self.seed_spin.value()),
             reuse_existing_mesh_path=self.mesh_path_edit.text().strip(),
             target_triangles=int(self.tri_spin.value()),

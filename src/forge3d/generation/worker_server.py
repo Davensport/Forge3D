@@ -501,8 +501,14 @@ class AIWorkerState:
 
         self.cancel_event.clear()
         self.busy = True
-        min_commit = 6144.0 if octree_res >= 448 else 4096.0
+        min_commit = 7680.0 if octree_res >= 640 else (6144.0 if octree_res >= 448 else 4096.0)
         _check_commit_headroom(min_commit)
+        # Scale chunk batch size down cleanly for high octree resolutions so SDF evaluation stays inside 16 GB VRAM
+        eff_chunks = num_chunks
+        if octree_res >= 640:
+            eff_chunks = min(eff_chunks, 6000)
+        elif octree_res >= 512:
+            eff_chunks = min(eff_chunks, 8000)
         result_list: Any = None
         mesh: Any = None
         t_diff_done: list[float] = []
@@ -590,7 +596,7 @@ class AIWorkerState:
                 "image": input_arg,
                 "num_inference_steps": steps,
                 "octree_resolution": octree_res,
-                "num_chunks": num_chunks,
+                "num_chunks": eff_chunks,
                 "mc_algo": "mc",
                 "generator": generator,
                 "output_type": "trimesh",
@@ -628,9 +634,32 @@ class AIWorkerState:
                 "triangle_count": int(len(mesh.faces)),
                 "views_used": list(input_arg.keys()),
                 "octree_resolution": octree_res,
+                "num_chunks_requested": num_chunks,
+                "num_chunks_used": eff_chunks,
+                "num_inference_steps": steps,
+                "guidance_scale": guidance_scale if supports_cfg else None,
+                "supports_guidance_scale": supports_cfg,
+                "seed": seed,
+                "checkpoint_path": self.loaded_ckpt_path,
+                "model_id": self.loaded_model_id,
                 "border_ratio": req_border_ratio,
                 "volume_decoder_used": volume_decoder_used,
                 "flashvdm_error": flashvdm_error,
+                "runtime_params": {
+                    "model_id": self.loaded_model_id,
+                    "checkpoint_path": self.loaded_ckpt_path,
+                    "is_turbo": not supports_cfg,
+                    "num_inference_steps": steps,
+                    "guidance_scale": guidance_scale if supports_cfg else None,
+                    "octree_resolution": octree_res,
+                    "num_chunks_requested": num_chunks,
+                    "num_chunks_used": eff_chunks,
+                    "border_ratio": req_border_ratio,
+                    "volume_decoder": volume_decoder_used,
+                    "seed": seed,
+                    "views_used": list(input_arg.keys()),
+                    "low_vram_offload": self.low_vram_offload,
+                },
                 "memory_telemetry": _worker_memory_snapshot(),
                 **cuda_stats,
             }

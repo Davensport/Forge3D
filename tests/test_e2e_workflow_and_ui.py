@@ -233,7 +233,7 @@ def test_stage2_reference_generation_presets_and_preprocessor_wiring(tmp_path: P
     assert stub.unloaded is True
     assert stub.params_seen is not None
     assert stub.params_seen.num_inference_steps == 30
-    assert stub.params_seen.octree_resolution == 256
+    assert stub.params_seen.octree_resolution == 380
     assert stub.bundle_seen is not None and "front" in stub.bundle_seen.used_views
     assert any("step 1/2" in e for e in events)
     assert manifest.stage_map()["base_geometry"].status == "done"

@@ -69,32 +69,118 @@ void main() {
 _MESH_VERT_SRC = """#version 330 core
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_norm;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_tangent;
 
-uniform mat4 u_mvp;
+uniform mat4 u_vp;
+uniform mat4 u_model;
+uniform mat3 u_normal_mat;
 
 out vec3 v_world_pos;
 out vec3 v_norm;
+out vec2 v_uv;
+out vec4 v_tangent;
 
 void main() {
-    v_world_pos = a_pos;
-    v_norm = a_norm;
-    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    vec4 wp = u_model * vec4(a_pos, 1.0);
+    v_world_pos = wp.xyz;
+    v_norm = u_normal_mat * a_norm;
+    v_uv = a_uv;
+    v_tangent = vec4(normalize(u_normal_mat * a_tangent.xyz), a_tangent.w);
+    gl_Position = u_vp * wp;
 }
 """
 
 _MESH_FRAG_SRC = """#version 330 core
 in vec3 v_world_pos;
 in vec3 v_norm;
+in vec2 v_uv;
+in vec4 v_tangent;
 
 uniform vec3 u_cam_pos;
 uniform vec4 u_base_color;
 uniform float u_metallic;
 uniform float u_roughness;
-uniform int u_mode; // 0 = solid/clay, 1 = material preview, 2 = flat wireframe/ghost, 3 = normals, 4 = curvature
+uniform float u_normal_scale;
+uniform vec3 u_emissive_factor;
+uniform int u_has_base_tex;
+uniform int u_has_normal_tex;
+uniform int u_has_mr_tex;
+uniform int u_has_ao_tex;
+uniform int u_has_emissive_tex;
+uniform float u_selected_highlight;
+uniform int u_mode; // 0 = solid, 1 = material PBR, 2 = flat wireframe/ghost, 3 = normals, 4 = curvature, 5 = clay
 uniform int u_lighting_preset; // 0=neutral_studio, 1=sculpt_inspection, 2=soft_studio, 3=high_contrast, 4=original_material
 uniform float u_exposure;
+uniform int u_alpha_mode; // 0=opaque, 1=mask, 2=blend
+uniform float u_alpha_cutoff;
+
+uniform sampler2D u_base_tex;
+uniform sampler2D u_normal_tex;
+uniform sampler2D u_orm_tex;
+uniform sampler2D u_emissive_tex;
 
 out vec4 frag_color;
+
+const float PI = 3.14159265359;
+
+vec3 srgb_to_linear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 aces_tonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+float distribution_ggx(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0);
+    float ndh2 = ndh * ndh;
+    float denom = ndh2 * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float geometry_schlick_ggx(float ndv, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return ndv / max(ndv * (1.0 - k) + k, 1e-6);
+}
+
+float geometry_smith(vec3 N, vec3 V, vec3 L, float roughness) {
+    float ndv = max(dot(N, V), 0.0);
+    float ndl = max(dot(N, L), 0.0);
+    return geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+}
+
+vec3 fresnel_schlick(float cos_theta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+vec3 studio_env_color(vec3 R, float roughness) {
+    float t = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 ground = vec3(0.14, 0.13, 0.12);
+    vec3 horizon = vec3(0.38, 0.41, 0.46);
+    vec3 zenith = vec3(0.55, 0.62, 0.72);
+    vec3 env = (t < 0.5) ? mix(ground, horizon, t * 2.0) : mix(horizon, zenith, (t - 0.5) * 2.0);
+    // Soft studio softbox lobes for metallic reflections
+    float softbox1 = pow(max(dot(R, normalize(vec3(0.55, 0.65, 0.55))), 0.0), mix(48.0, 4.0, roughness));
+    float softbox2 = pow(max(dot(R, normalize(vec3(-0.70, 0.42, 0.55))), 0.0), mix(24.0, 3.0, roughness));
+    float softbox3 = pow(max(dot(R, normalize(vec3(0.10, 0.52, -0.84))), 0.0), mix(36.0, 4.0, roughness));
+    env += vec3(1.15, 1.12, 1.06) * softbox1 * mix(0.85, 0.18, roughness);
+    env += vec3(0.75, 0.84, 0.96) * softbox2 * mix(0.45, 0.12, roughness);
+    env += vec3(0.68, 0.80, 0.88) * softbox3 * mix(0.55, 0.14, roughness);
+    return env;
+}
 
 void main() {
     if (u_mode == 2) {
@@ -108,13 +194,28 @@ void main() {
         N = -N;
     }
 
+    // Apply tangent-space normal map in material & diagnostic modes
+    if (u_has_normal_tex == 1 && (u_mode == 1 || u_mode == 3 || u_mode == 4)) {
+        vec3 t_raw = v_tangent.xyz;
+        float t_len = length(t_raw);
+        if (t_len > 1e-5) {
+            vec3 T = normalize(t_raw - N * dot(N, t_raw));
+            vec3 B = cross(N, T) * (v_tangent.w < 0.0 ? -1.0 : 1.0);
+            vec3 n_ts = texture(u_normal_tex, v_uv).xyz * 2.0 - 1.0;
+            n_ts.xy *= u_normal_scale;
+            float n_ts_len = length(n_ts);
+            if (n_ts_len > 1e-5) {
+                n_ts /= n_ts_len;
+                N = normalize(T * n_ts.x + B * n_ts.y + N * n_ts.z);
+            }
+        }
+    }
+
     if (u_mode == 3) {
-        // World-space normal diagnostic visualization
         frag_color = vec4(N * 0.5 + 0.5, 1.0);
         return;
     }
     if (u_mode == 4) {
-        // Screen-space surface curvature / faceting / cavity highlight
         vec3 dnx = dFdx(N);
         vec3 dny = dFdy(N);
         float k = clamp((length(dnx) + length(dny)) * 2.6, 0.0, 1.0);
@@ -128,125 +229,156 @@ void main() {
     }
 
     vec3 V = normalize(u_cam_pos - v_world_pos);
+    bool is_mat = (u_mode == 1) && (u_lighting_preset != 1);
+    bool is_clay = (u_mode == 5) || (u_mode == 1 && u_lighting_preset == 1);
 
-    bool is_clay = (u_mode == 0) || (u_lighting_preset == 1);
-    vec3 base_rgb = is_clay
-        ? (u_lighting_preset == 1 ? vec3(0.76, 0.69, 0.63) : vec3(0.72, 0.74, 0.77))
-        : u_base_color.rgb;
-    float alpha = is_clay ? 1.0 : u_base_color.a;
-    float metallic = is_clay ? 0.02 : clamp(u_metallic, 0.0, 1.0);
-    float roughness = is_clay
-        ? (u_lighting_preset == 1 ? 0.42 : 0.54)
-        : clamp(u_roughness, 0.05, 1.0);
+    vec3 base_lin = vec3(0.46, 0.48, 0.52);
+    float alpha = 1.0;
+    float metallic = 0.0;
+    float roughness = 0.54;
+    float ao = 1.0;
+    vec3 emissive_lin = vec3(0.0);
+
+    if (is_mat) {
+        vec4 tex_bc = (u_has_base_tex == 1) ? texture(u_base_tex, v_uv) : vec4(1.0);
+        base_lin = srgb_to_linear(tex_bc.rgb) * srgb_to_linear(u_base_color.rgb);
+        alpha = tex_bc.a * u_base_color.a;
+        if (u_alpha_mode == 1 && alpha < u_alpha_cutoff) {
+            discard;
+        }
+        vec3 orm = (u_has_ao_tex == 1 || u_has_mr_tex == 1) ? texture(u_orm_tex, v_uv).rgb : vec3(1.0, 1.0, 1.0);
+        ao = (u_has_ao_tex == 1) ? mix(0.35, 1.0, orm.r) : 1.0;
+        roughness = clamp(u_roughness * ((u_has_mr_tex == 1) ? orm.g : 1.0), 0.045, 1.0);
+        metallic = clamp(u_metallic * ((u_has_mr_tex == 1) ? orm.b : 1.0), 0.0, 1.0);
+        vec3 em_tex = (u_has_emissive_tex == 1) ? srgb_to_linear(texture(u_emissive_tex, v_uv).rgb) : vec3(1.0);
+        emissive_lin = (u_has_emissive_tex == 1) ? (em_tex * max(u_emissive_factor, vec3(1.0))) : srgb_to_linear(u_emissive_factor);
+    } else if (is_clay) {
+        base_lin = srgb_to_linear(vec3(0.76, 0.69, 0.63));
+        roughness = 0.42;
+        metallic = 0.02;
+    } else {
+        base_lin = srgb_to_linear(vec3(0.70, 0.73, 0.77));
+        roughness = 0.56;
+        metallic = 0.0;
+    }
 
     vec3 L0 = normalize(vec3(2.8, 4.2, 4.0));
     vec3 L1 = normalize(vec3(-3.6, 2.2, 2.0));
     vec3 L2 = normalize(vec3(0.6, 2.8, -4.4));
 
-    vec3 key_col = vec3(1.00, 0.98, 0.95);
-    vec3 fill_col = vec3(0.62, 0.69, 0.78);
-    vec3 rim_col = vec3(0.55, 0.72, 0.74);
-    float k_w = 0.95;
-    float f_w = 0.58;
-    float r_w = 0.46;
-    float hemi_sky = 0.36;
-    float hemi_ground = 0.18;
+    vec3 lc0 = vec3(1.00, 0.97, 0.93) * 2.15;
+    vec3 lc1 = vec3(0.70, 0.80, 0.95) * 1.15;
+    vec3 lc2 = vec3(0.78, 0.88, 0.96) * 1.25;
+    float ibl_strength = 0.82;
 
     if (u_lighting_preset == 1) {
-        // Sculpt Inspection: raking warm-neutral relief lighting
         L0 = normalize(vec3(4.0, 2.4, 2.2));
         L1 = normalize(vec3(-3.8, -0.8, 2.6));
         L2 = normalize(vec3(-0.4, 3.8, -3.5));
-        key_col = vec3(1.05, 0.96, 0.88);
-        fill_col = vec3(0.45, 0.50, 0.58);
-        rim_col = vec3(0.75, 0.80, 0.86);
-        k_w = 1.15;
-        f_w = 0.36;
-        r_w = 0.65;
-        hemi_sky = 0.28;
-        hemi_ground = 0.14;
+        lc0 = vec3(1.06, 0.96, 0.88) * 2.40;
+        lc1 = vec3(0.55, 0.62, 0.72) * 0.80;
+        lc2 = vec3(0.78, 0.84, 0.92) * 1.35;
+        ibl_strength = 0.55;
     } else if (u_lighting_preset == 2) {
-        // Soft Studio: wrap-around even illumination
-        key_col = vec3(0.98, 0.98, 0.97);
-        fill_col = vec3(0.84, 0.87, 0.91);
-        rim_col = vec3(0.70, 0.76, 0.82);
-        k_w = 0.72;
-        f_w = 0.68;
-        r_w = 0.48;
-        hemi_sky = 0.52;
-        hemi_ground = 0.34;
+        lc0 = vec3(0.98, 0.98, 0.97) * 1.55;
+        lc1 = vec3(0.88, 0.91, 0.95) * 1.30;
+        lc2 = vec3(0.80, 0.86, 0.92) * 1.05;
+        ibl_strength = 1.05;
     } else if (u_lighting_preset == 3) {
-        // High Contrast: dramatic form inspection
-        key_col = vec3(1.12, 1.08, 1.02);
-        fill_col = vec3(0.24, 0.30, 0.38);
-        rim_col = vec3(0.72, 0.88, 0.92);
-        k_w = 1.35;
-        f_w = 0.22;
-        r_w = 0.78;
-        hemi_sky = 0.16;
-        hemi_ground = 0.06;
+        lc0 = vec3(1.10, 1.05, 0.98) * 3.10;
+        lc1 = vec3(0.32, 0.40, 0.54) * 0.45;
+        lc2 = vec3(0.76, 0.90, 0.96) * 1.65;
+        ibl_strength = 0.38;
     } else if (u_lighting_preset == 4) {
-        // Original Material: balanced studio PBR illumination
-        k_w = 1.02;
-        f_w = 0.62;
-        r_w = 0.48;
-        hemi_sky = 0.42;
-        hemi_ground = 0.22;
+        lc0 = vec3(1.00, 0.98, 0.95) * 2.00;
+        lc1 = vec3(0.75, 0.82, 0.92) * 1.05;
+        lc2 = vec3(0.80, 0.88, 0.96) * 1.10;
+        ibl_strength = 0.92;
     }
 
+    vec3 F0 = mix(vec3(0.04), base_lin, metallic);
+    float ndv = max(dot(N, V), 0.0);
+
+    vec3 Lo = vec3(0.0);
+    vec3 lights[3] = vec3[3](L0, L1, L2);
+    vec3 lcols[3] = vec3[3](lc0, lc1, lc2);
+    for (int i = 0; i < 3; ++i) {
+        vec3 L = lights[i];
+        vec3 H = normalize(V + L);
+        float ndl = max(dot(N, L), 0.0);
+        if (ndl <= 0.0) {
+            continue;
+        }
+        float NDF = distribution_ggx(N, H, roughness);
+        float G = geometry_smith(N, V, L, roughness);
+        vec3 F = fresnel_schlick(max(dot(H, V), 0.0), F0);
+        vec3 numerator = NDF * G * F;
+        float denom = 4.0 * max(ndv, 1e-4) * max(ndl, 1e-4);
+        vec3 specular = numerator / max(denom, 1e-4);
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        Lo += (kD * base_lin / PI + specular) * lcols[i] * ndl;
+    }
+
+    // Studio hemisphere / reflection IBL approximation modulated by AO
+    vec3 F_env = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+    vec3 kD_env = (vec3(1.0) - F_env) * (1.0 - metallic);
     float hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 ambient = base_rgb * mix(hemi_ground, hemi_sky, hemi_t);
+    vec3 irr = mix(vec3(0.20, 0.19, 0.18), vec3(0.62, 0.68, 0.78), hemi_t);
+    vec3 R = reflect(-V, N);
+    vec3 prefiltered = studio_env_color(R, roughness);
+    vec3 ambient = (kD_env * base_lin * irr + F_env * prefiltered * 0.75) * ao * ibl_strength;
 
-    float ndl0 = max(dot(N, L0), 0.0);
-    float ndl1 = max(dot(N, L1), 0.0);
-    float ndl2 = max(dot(N, L2), 0.0);
+    vec3 color_lin = (ambient + Lo + emissive_lin) * clamp(u_exposure, 0.25, 3.0);
 
-    // Subtle wrap diffuse in soft/neutral presets so underside & back remain clearly readable
-    float wrap = (u_lighting_preset == 2) ? 0.35 : ((u_lighting_preset == 3) ? 0.0 : 0.15);
-    float w0 = max((dot(N, L0) + wrap) / (1.0 + wrap), 0.0);
-    float w1 = max((dot(N, L1) + wrap) / (1.0 + wrap), 0.0);
-    float w2 = max(ndl2, 0.0);
+    // Subtle rim highlight when component is selected
+    if (u_selected_highlight > 0.01) {
+        float sel_rim = pow(1.0 - ndv, 2.5);
+        color_lin = mix(color_lin, color_lin + vec3(0.95, 0.56, 0.10) * (0.14 + 0.52 * sel_rim), u_selected_highlight);
+    }
 
-    vec3 diffuse = base_rgb * (1.0 - metallic * 0.65) * (key_col * w0 * k_w + fill_col * w1 * f_w + rim_col * w2 * r_w);
-
-    float shininess = mix(96.0, 10.0, roughness);
-    vec3 spec_tint = mix(vec3(0.42), base_rgb, metallic);
-    float spec_strength = mix(0.28, 1.05, metallic) * mix(1.0, 0.22, roughness);
-
-    vec3 H0 = normalize(L0 + V);
-    vec3 H1 = normalize(L1 + V);
-    vec3 H2 = normalize(L2 + V);
-    float s0 = pow(max(dot(N, H0), 0.0), shininess) * smoothstep(0.0, 0.2, ndl0 + 0.01);
-    float s1 = pow(max(dot(N, H1), 0.0), shininess * 0.6);
-    float s2 = pow(max(dot(N, H2), 0.0), shininess * 0.8);
-    vec3 specular = spec_tint * spec_strength * (key_col * s0 + fill_col * s1 * 0.32 + rim_col * s2 * 0.50);
-
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-    vec3 rim_glow = rim_col * fresnel * (alpha < 0.96 ? 0.50 : 0.12);
-    float out_alpha = (alpha < 0.96) ? clamp(alpha + fresnel * 0.35, 0.18, 0.88) : 1.0;
-
-    vec3 final_rgb = (ambient + diffuse + specular + rim_glow) * clamp(u_exposure, 0.25, 3.0);
-    // Gentle soft-shoulder highlight rolloff instead of harsh clipping
-    final_rgb = final_rgb / (vec3(1.0) + max(final_rgb - vec3(0.85), vec3(0.0)) * 0.45);
-    frag_color = vec4(clamp(final_rgb, 0.0, 1.0), out_alpha);
+    vec3 mapped = aces_tonemap(color_lin);
+    vec3 final_srgb = linear_to_srgb(mapped);
+    float fresnel_g = pow(1.0 - ndv, 3.0);
+    float out_alpha = (is_mat && (u_alpha_mode == 2 || alpha < 0.96)) ? clamp(alpha + fresnel_g * 0.30, 0.16, 0.92) : 1.0;
+    frag_color = vec4(clamp(final_srgb, 0.0, 1.0), out_alpha);
 }
 """
 
 
 @dataclass
 class _GpuSubMesh:
+    name: str
     vao: int
     vbo_pos: int
     vbo_norm: int
+    vbo_uv: int
+    vbo_tan: int
     vertex_count: int
+    face_count: int
+    raw_vertex_count: int
     color_rgba: tuple[float, float, float, float]
     metallic: float
     roughness: float
+    normal_scale: float
+    emissive_factor: tuple[float, float, float]
+    alpha_mode: int
+    alpha_cutoff: float
+    tex_base: int = 0
+    tex_normal: int = 0
+    tex_orm: int = 0
+    tex_emissive: int = 0
+    has_ao: bool = False
+    has_mr: bool = False
+    bounds_min: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    bounds_max: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    centroid: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    material_name: str = ""
 
 
 @dataclass
 class _GpuModel:
     submeshes: list[_GpuSubMesh] = field(default_factory=list)
+    owned_textures: list[int] = field(default_factory=list)
 
 
 def _build_grid_data(extent: float = 1.2, step: float = 0.1) -> np.ndarray:
@@ -396,10 +528,25 @@ class _ViewportOverlayWidget(QWidget):
 
             if vp._model and not vp._model.is_empty:
                 s = vp._model.stats
-                stat_txt = (
-                    f"{s.vertex_count:,} verts  |  {s.triangle_count:,} tris  |  "
-                    f"{s.object_count} obj  |  {len(s.material_names)} mat"
-                )
+                vis_st = vp.visible_and_selected_stats()
+                if vis_st["visible_parts"] < vis_st["total_parts"] or vis_st["selected_parts"] > 0:
+                    parts = [
+                        f"Vis: {vis_st['visible_verts']:,}v | {vis_st['visible_tris']:,}t ({vis_st['visible_parts']}/{vis_st['total_parts']})"
+                    ]
+                    if vis_st["selected_parts"] > 0:
+                        parts.append(f"Sel: {vis_st['selected_tris']:,}t ({vis_st['selected_parts']})")
+                    parts.append(f"Tot: {s.vertex_count:,}v | {s.triangle_count:,}t")
+                    stat_txt = "  •  ".join(parts)
+                elif s.unique_triangle_count > 0 and s.unique_triangle_count < s.triangle_count:
+                    stat_txt = (
+                        f"{s.vertex_count:,} verts  |  {s.triangle_count:,} rendered ({s.unique_triangle_count:,} unique) tris  |  "
+                        f"{s.object_count} obj  |  {len(s.material_names)} mat"
+                    )
+                else:
+                    stat_txt = (
+                        f"{s.vertex_count:,} verts  |  {s.triangle_count:,} tris  |  "
+                        f"{s.object_count} obj  |  {len(s.material_names)} mat"
+                    )
                 self._draw_hud_pill(painter, 10, self.height() - 32, stat_txt)
             else:
                 painter.setPen(QColor(156, 166, 178))
@@ -440,6 +587,7 @@ class GLViewportWidget(QOpenGLWidget):
 
     model_loaded = Signal(object)  # MeshStats
     surface_point_picked = Signal(list)  # [x, y, z] in glTF Y-up
+    submesh_clicked = Signal(str)  # submesh / GLB node name on clean left-click
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -472,6 +620,12 @@ class GLViewportWidget(QOpenGLWidget):
         self._protected_boxes: list[tuple[list[float], list[float]]] = []
         self._defect_boxes: list[tuple[list[float], list[float]]] = []
         self._component_gizmo_lines: np.ndarray | None = None
+        self._pivot_gizmo_lines: np.ndarray | None = None
+        self.show_pivots: bool = False
+        self._visible_submesh_names: set[str] | None = None
+        self._selected_submesh_names: set[str] = set()
+        self._submesh_transforms: dict[str, np.ndarray] = {}
+        self.explode_factor: float = 0.0
         self.pick_mode: bool = False
         self._press_pos = QPoint()
         self._highlight_dirty = False
@@ -533,6 +687,10 @@ class GLViewportWidget(QOpenGLWidget):
     def set_model(self, loaded: LoadedModel | None, frame_camera: bool = True) -> None:
         self._model = loaded
         self._model_dirty = True
+        self._visible_submesh_names = None
+        self._selected_submesh_names.clear()
+        self._submesh_transforms.clear()
+        self.explode_factor = 0.0
         if loaded and frame_camera and not loaded.is_empty:
             self.frame_model()
         if loaded:
@@ -542,9 +700,148 @@ class GLViewportWidget(QOpenGLWidget):
     def clear_model(self) -> None:
         self._model = None
         self._compare_model = None
+        self._visible_submesh_names = None
+        self._selected_submesh_names.clear()
+        self._submesh_transforms.clear()
+        self.explode_factor = 0.0
         self._model_dirty = True
         self._compare_dirty = True
         self.update()
+
+    @property
+    def current_model_path(self) -> str:
+        return self._model.path if self._model else ""
+
+    @property
+    def submesh_names(self) -> list[str]:
+        return [sm.name for sm in self._model.submeshes] if self._model else []
+
+    def set_submesh_visibility(self, visible_names: set[str] | None) -> None:
+        """Restrict rendered submeshes to `visible_names` (`None` = show all)."""
+        self._visible_submesh_names = None if visible_names is None else set(visible_names)
+        self.update()
+
+    def set_selected_submeshes(self, selected_names: set[str] | None) -> None:
+        """Highlight specific submeshes by GLB node name."""
+        self._selected_submesh_names = set(selected_names) if selected_names else set()
+        self.update()
+
+    def set_submesh_transforms(self, transforms: dict[str, np.ndarray] | None) -> None:
+        """Set per-submesh 4x4 float32 row-major model matrices (glTF Y-up) for live previews."""
+        self._submesh_transforms = (
+            {k: np.asarray(v, dtype=np.float32) for k, v in transforms.items()}
+            if transforms
+            else {}
+        )
+        self.update()
+
+    def set_explode_factor(self, factor: float) -> None:
+        """Set live GPU exploded-assembly preview factor in [0.0, 1.0]."""
+        self.explode_factor = max(0.0, min(1.0, float(factor)))
+        self.update()
+
+    def set_show_pivots(self, show: bool) -> None:
+        self.show_pivots = bool(show)
+        self._highlight_dirty = True
+        self.update()
+
+    def set_pivot_socket_overlays(self, pivots: list[dict[str, object]] | None) -> None:
+        """Build RGB axis crosshairs + ring gizmos for pivots & sockets (glTF Y-up positions)."""
+        if not pivots:
+            self._pivot_gizmo_lines = None
+            self._highlight_dirty = True
+            self.update()
+            return
+        verts: list[tuple[float, float, float, float, float, float, float]] = []
+        for pv in pivots:
+            pos = pv.get("position")
+            if not isinstance(pos, (list, tuple)) or len(pos) < 3:
+                continue
+            px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+            s = float(pv.get("size", 0.08))  # type: ignore[arg-type]
+            # Local axes
+            verts.extend([
+                (px, py, pz, 0.95, 0.28, 0.28, 0.98), (px + s, py, pz, 0.95, 0.28, 0.28, 0.98),
+                (px, py, pz, 0.28, 0.92, 0.42, 0.98), (px, py + s, pz, 0.28, 0.92, 0.42, 0.98),
+                (px, py, pz, 0.30, 0.58, 0.98, 0.98), (px, py, pz + s, 0.30, 0.58, 0.98, 0.98),
+            ])
+            # Optional rotation/slide axis highlight in amber
+            ax = pv.get("axis")
+            if isinstance(ax, (list, tuple)) and len(ax) >= 3:
+                vec = np.array([float(ax[0]), float(ax[1]), float(ax[2])], dtype=np.float32)
+                ln = float(np.linalg.norm(vec))
+                if ln > 1e-5:
+                    vec = vec / ln * (s * 1.9)
+                    verts.extend([
+                        (px - float(vec[0]), py - float(vec[1]), pz - float(vec[2]), 0.98, 0.78, 0.16, 0.98),
+                        (px + float(vec[0]), py + float(vec[1]), pz + float(vec[2]), 0.98, 0.78, 0.16, 0.98),
+                    ])
+        self._pivot_gizmo_lines = np.asarray(verts, dtype=np.float32) if verts else None
+        self._highlight_dirty = True
+        self.update()
+
+    def visible_and_selected_stats(self) -> dict[str, int]:
+        """Return exact vertex/triangle/part counts for visible & selected submeshes vs total."""
+        if self._model is None or self._model.is_empty:
+            return {
+                "visible_verts": 0, "visible_tris": 0, "visible_parts": 0,
+                "selected_verts": 0, "selected_tris": 0, "selected_parts": 0,
+                "total_verts": 0, "total_tris": 0, "total_parts": 0,
+                "unique_tris": 0,
+            }
+        vv = vt = vp = sv = st = sp = tv = tt = 0
+        for sm in self._model.submeshes:
+            tv += sm.vertex_count
+            tt += sm.face_count
+            is_vis = (self._visible_submesh_names is None) or (sm.name in self._visible_submesh_names)
+            if is_vis:
+                vv += sm.vertex_count
+                vt += sm.face_count
+                vp += 1
+            if sm.name in self._selected_submesh_names:
+                sv += sm.vertex_count
+                st += sm.face_count
+                sp += 1
+        return {
+            "visible_verts": vv, "visible_tris": vt, "visible_parts": vp,
+            "selected_verts": sv, "selected_tris": st, "selected_parts": sp,
+            "total_verts": tv, "total_tris": tt, "total_parts": len(self._model.submeshes),
+            "unique_tris": self._model.stats.unique_triangle_count or tt,
+        }
+
+    def _effective_submesh_model_matrix(self, sm_name: str, sm_centroid: list[float]) -> np.ndarray:
+        """Compute 4x4 row-major float32 model matrix combining custom transform & explode offset."""
+        base = self._submesh_transforms.get(sm_name)
+        mat = base.copy() if base is not None else np.eye(4, dtype=np.float32)
+        if self.explode_factor > 1e-4 and self._model and len(self._model.submeshes) > 1:
+            bmin = np.asarray(self._model.stats.bounds_min, dtype=np.float32)
+            bmax = np.asarray(self._model.stats.bounds_max, dtype=np.float32)
+            center = 0.5 * (bmin + bmax)
+            diag = max(float(np.linalg.norm(bmax - bmin)), 0.1)
+            c = np.asarray(sm_centroid, dtype=np.float32)
+            delta = c - center
+            ln = float(np.linalg.norm(delta))
+            if ln > 1e-5:
+                offset = (delta / ln) * (self.explode_factor * diag * 0.42)
+                mat[0, 3] += offset[0]
+                mat[1, 3] += offset[1]
+                mat[2, 3] += offset[2]
+        return mat
+
+    def frame_submeshes(self, names: set[str]) -> None:
+        if not self._model or not names:
+            return
+        pts_min = np.array([float("inf"), float("inf"), float("inf")], dtype=np.float32)
+        pts_max = np.array([float("-inf"), float("-inf"), float("-inf")], dtype=np.float32)
+        found = False
+        for sm in self._model.submeshes:
+            if sm.name in names:
+                pts_min = np.minimum(pts_min, np.asarray(sm.bounds_min, dtype=np.float32))
+                pts_max = np.maximum(pts_max, np.asarray(sm.bounds_max, dtype=np.float32))
+                found = True
+        if found and np.isfinite(pts_min).all():
+            self.camera.frame_bounds(pts_min.tolist(), pts_max.tolist())
+            self.update()
 
     def load_compare_model(self, path: str | Path | None) -> None:
         self._compare_model = None if path is None else load_model_file(path)
@@ -696,8 +993,8 @@ class GLViewportWidget(QOpenGLWidget):
             self.unsetCursor()
         self.update()
 
-    def _pick_surface_point_at(self, pos: QPoint) -> list[float] | None:
-        """Fast vectorized NumPy Möller–Trumbore ray-triangle intersection against active mesh."""
+    def _pick_surface_hit_at(self, pos: QPoint) -> tuple[str, list[float]] | None:
+        """Fast vectorized NumPy Möller–Trumbore ray-triangle hit returning (submesh_name, [x,y,z])."""
         if self._model is None or self._model.is_empty:
             return None
         w = max(1, self.width())
@@ -726,15 +1023,20 @@ class GLViewportWidget(QOpenGLWidget):
 
         best_t = float("inf")
         best_hit: np.ndarray | None = None
+        best_name = ""
         eps = 1e-7
         for sm in self._model.submeshes:
+            if self._visible_submesh_names is not None and sm.name not in self._visible_submesh_names:
+                continue
             pts = sm.positions
             if pts.size < 9:
                 continue
-            tris = pts.reshape(-1, 3, 3)
-            # Quick AABB slab reject
-            smin = pts.min(axis=0).astype(np.float64)
-            smax = pts.max(axis=0).astype(np.float64)
+            m_mat = self._effective_submesh_model_matrix(sm.name, sm.centroid).astype(np.float64)
+            is_id = np.allclose(m_mat, np.eye(4))
+            world_pts = pts if is_id else (pts.astype(np.float64) @ m_mat[:3, :3].T + m_mat[:3, 3])
+            tris = world_pts.reshape(-1, 3, 3)
+            smin = world_pts.min(axis=0).astype(np.float64)
+            smax = world_pts.max(axis=0).astype(np.float64)
             inv_d = np.where(np.abs(rd) > 1e-12, 1.0 / np.where(np.abs(rd) > 1e-12, rd, 1.0), 1e18)
             t1 = (smin - orig) * inv_d
             t2 = (smax - orig) * inv_d
@@ -770,10 +1072,15 @@ class GLViewportWidget(QOpenGLWidget):
                 if cand_t < best_t:
                     best_t = cand_t
                     best_hit = orig + rd * best_t
+                    best_name = sm.name
 
         if best_hit is None:
             return None
-        return [round(float(best_hit[0]), 5), round(float(best_hit[1]), 5), round(float(best_hit[2]), 5)]
+        return best_name, [round(float(best_hit[0]), 5), round(float(best_hit[1]), 5), round(float(best_hit[2]), 5)]
+
+    def _pick_surface_point_at(self, pos: QPoint) -> list[float] | None:
+        hit = self._pick_surface_hit_at(pos)
+        return hit[1] if hit is not None else None
 
     def set_shading_mode(self, mode: ShadingMode) -> None:
         self.shading_mode = mode
@@ -860,24 +1167,71 @@ class GLViewportWidget(QOpenGLWidget):
             return
         for sm in gpu_model.submeshes:
             try:
-                if sm.vbo_pos:
-                    GL.glDeleteBuffers(1, [sm.vbo_pos])
-                if sm.vbo_norm:
-                    GL.glDeleteBuffers(1, [sm.vbo_norm])
+                for buf in (sm.vbo_pos, sm.vbo_norm, sm.vbo_uv, sm.vbo_tan):
+                    if buf:
+                        GL.glDeleteBuffers(1, [buf])
                 if sm.vao:
                     GL.glDeleteVertexArrays(1, [sm.vao])
             except Exception:
                 pass
+        if gpu_model.owned_textures:
+            try:
+                GL.glDeleteTextures(len(gpu_model.owned_textures), gpu_model.owned_textures)
+            except Exception:
+                pass
+
+    def _upload_texture_2d(self, arr: np.ndarray | None, tex_cache: dict[int, int], owned: list[int]) -> int:
+        if arr is None or arr.ndim != 3:
+            return 0
+        key = id(arr)
+        if key in tex_cache:
+            return tex_cache[key]
+        h, w, c = arr.shape
+        if c == 4:
+            fmt = GL.GL_RGBA
+        elif c == 3:
+            fmt = GL.GL_RGB
+        else:
+            return 0
+        data = np.ascontiguousarray(arr, dtype=np.uint8)
+        tid = int(GL.glGenTextures(1))
+        GL.glBindTexture(GL.GL_TEXTURE_2D, tid)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL.GL_UNSIGNED_BYTE, data)
+        GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        tex_cache[key] = tid
+        owned.append(tid)
+        return tid
 
     def _upload_model(self, model: LoadedModel | None) -> _GpuModel | None:
         if model is None or model.is_empty:
             return None
         gpu_submeshes: list[_GpuSubMesh] = []
+        tex_cache: dict[int, int] = {}
+        owned_tex: list[int] = []
+        alpha_mode_map = {"OPAQUE": 0, "MASK": 1, "BLEND": 2}
         for sm in model.submeshes:
             pos = np.ascontiguousarray(sm.positions, dtype=np.float32)
             norm = np.ascontiguousarray(sm.normals, dtype=np.float32)
             if pos.size == 0 or norm.size == 0:
                 continue
+            n_v = int(pos.shape[0])
+            uv = (
+                np.ascontiguousarray(sm.texcoords, dtype=np.float32)
+                if sm.texcoords is not None and sm.texcoords.shape == (n_v, 2)
+                else np.zeros((n_v, 2), dtype=np.float32)
+            )
+            tan = (
+                np.ascontiguousarray(sm.tangents, dtype=np.float32)
+                if sm.tangents is not None and sm.tangents.shape == (n_v, 4)
+                else np.tile(np.array([[1.0, 0.0, 0.0, 1.0]], dtype=np.float32), (n_v, 1))
+            )
+
             vao = int(GL.glGenVertexArrays(1))
             GL.glBindVertexArray(vao)
 
@@ -893,21 +1247,57 @@ class GLViewportWidget(QOpenGLWidget):
             GL.glEnableVertexAttribArray(1)
             GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, GL.GL_FALSE, 0, ctypes.c_void_p(0))
 
+            vbo_uv = int(GL.glGenBuffers(1))
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo_uv)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, uv.nbytes, uv, GL.GL_STATIC_DRAW)
+            GL.glEnableVertexAttribArray(2)
+            GL.glVertexAttribPointer(2, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, ctypes.c_void_p(0))
+
+            vbo_tan = int(GL.glGenBuffers(1))
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo_tan)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, tan.nbytes, tan, GL.GL_STATIC_DRAW)
+            GL.glEnableVertexAttribArray(3)
+            GL.glVertexAttribPointer(3, 4, GL.GL_FLOAT, GL.GL_FALSE, 0, ctypes.c_void_p(0))
+
             GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
             GL.glBindVertexArray(0)
 
+            tex_b = self._upload_texture_2d(sm.base_color_image, tex_cache, owned_tex)
+            tex_n = self._upload_texture_2d(sm.normal_image, tex_cache, owned_tex)
+            tex_o = self._upload_texture_2d(sm.orm_image, tex_cache, owned_tex)
+            tex_e = self._upload_texture_2d(sm.emissive_image, tex_cache, owned_tex)
+
             gpu_submeshes.append(
                 _GpuSubMesh(
+                    name=sm.name,
                     vao=vao,
                     vbo_pos=vbo_pos,
                     vbo_norm=vbo_norm,
-                    vertex_count=int(pos.shape[0]),
+                    vbo_uv=vbo_uv,
+                    vbo_tan=vbo_tan,
+                    vertex_count=n_v,
+                    face_count=sm.face_count,
+                    raw_vertex_count=sm.vertex_count,
                     color_rgba=sm.color_rgba,
                     metallic=sm.metallic,
                     roughness=sm.roughness,
+                    normal_scale=sm.normal_scale,
+                    emissive_factor=sm.emissive_factor,
+                    alpha_mode=alpha_mode_map.get(sm.alpha_mode.upper(), 0),
+                    alpha_cutoff=sm.alpha_cutoff,
+                    tex_base=tex_b,
+                    tex_normal=tex_n,
+                    tex_orm=tex_o,
+                    tex_emissive=tex_e,
+                    has_ao=bool(sm.has_ao_map and tex_o),
+                    has_mr=bool(sm.has_mr_map and tex_o),
+                    bounds_min=list(sm.bounds_min),
+                    bounds_max=list(sm.bounds_max),
+                    centroid=list(sm.centroid),
+                    material_name=sm.material_name,
                 )
             )
-        return _GpuModel(submeshes=gpu_submeshes)
+        return _GpuModel(submeshes=gpu_submeshes, owned_textures=owned_tex)
 
     def _cleanup_gl(self) -> None:
         if not self._gl_ready:
@@ -1059,25 +1449,50 @@ class GLViewportWidget(QOpenGLWidget):
         GL.glLineWidth(1.0)
         GL.glDisable(GL.GL_BLEND)
 
-    def _draw_gpu_model(self, gpu_model: _GpuModel | None, mvp_col_major: np.ndarray, mode: ShadingMode, ghost: bool = False) -> None:
+    def _draw_gpu_model(self, gpu_model: _GpuModel | None, vp_col_major: np.ndarray, mode: ShadingMode, ghost: bool = False) -> None:
         if gpu_model is None or not gpu_model.submeshes or self._mesh_prog is None:
             return
 
         cam_pos = self.camera.eye_position()
         self._mesh_prog.bind()
-        loc_mvp = self._mesh_prog.uniformLocation("u_mvp")
+        loc_vp = self._mesh_prog.uniformLocation("u_vp")
+        loc_model = self._mesh_prog.uniformLocation("u_model")
+        loc_nmat = self._mesh_prog.uniformLocation("u_normal_mat")
         loc_cam = self._mesh_prog.uniformLocation("u_cam_pos")
         loc_col = self._mesh_prog.uniformLocation("u_base_color")
         loc_met = self._mesh_prog.uniformLocation("u_metallic")
         loc_rgh = self._mesh_prog.uniformLocation("u_roughness")
+        loc_ns = self._mesh_prog.uniformLocation("u_normal_scale")
+        loc_emf = self._mesh_prog.uniformLocation("u_emissive_factor")
+        loc_hb = self._mesh_prog.uniformLocation("u_has_base_tex")
+        loc_hn = self._mesh_prog.uniformLocation("u_has_normal_tex")
+        loc_hmr = self._mesh_prog.uniformLocation("u_has_mr_tex")
+        loc_hao = self._mesh_prog.uniformLocation("u_has_ao_tex")
+        loc_hem = self._mesh_prog.uniformLocation("u_has_emissive_tex")
+        loc_sel = self._mesh_prog.uniformLocation("u_selected_highlight")
         loc_mod = self._mesh_prog.uniformLocation("u_mode")
         loc_preset = self._mesh_prog.uniformLocation("u_lighting_preset")
         loc_exp = self._mesh_prog.uniformLocation("u_exposure")
+        loc_amode = self._mesh_prog.uniformLocation("u_alpha_mode")
+        loc_acut = self._mesh_prog.uniformLocation("u_alpha_cutoff")
 
-        GL.glUniformMatrix4fv(loc_mvp, 1, GL.GL_FALSE, mvp_col_major)
+        GL.glUniformMatrix4fv(loc_vp, 1, GL.GL_FALSE, vp_col_major)
         GL.glUniform3f(loc_cam, float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
         GL.glUniform1i(loc_preset, LIGHTING_PRESET_IDS.get(self.lighting_preset, 0))
         GL.glUniform1f(loc_exp, float(self.exposure))
+        GL.glUniform1i(self._mesh_prog.uniformLocation("u_base_tex"), 0)
+        GL.glUniform1i(self._mesh_prog.uniformLocation("u_normal_tex"), 1)
+        GL.glUniform1i(self._mesh_prog.uniformLocation("u_orm_tex"), 2)
+        GL.glUniform1i(self._mesh_prog.uniformLocation("u_emissive_tex"), 3)
+
+        def _upload_xform(sm: _GpuSubMesh, use_explode: bool) -> None:
+            m = self._effective_submesh_model_matrix(sm.name, sm.centroid) if use_explode else np.eye(4, dtype=np.float32)
+            GL.glUniformMatrix4fv(loc_model, 1, GL.GL_FALSE, np.ascontiguousarray(m.T, dtype=np.float32))
+            nm3 = np.ascontiguousarray(m[:3, :3].T, dtype=np.float32)
+            GL.glUniformMatrix3fv(loc_nmat, 1, GL.GL_FALSE, nm3)
+
+        is_main = gpu_model is self._gpu_model
+        visible_set = self._visible_submesh_names if is_main else None
 
         if ghost:
             GL.glEnable(GL.GL_BLEND)
@@ -1085,6 +1500,7 @@ class GLViewportWidget(QOpenGLWidget):
             GL.glUniform1i(loc_mod, 2)
             GL.glUniform4f(loc_col, 0.92, 0.64, 0.26, 0.45)
             for sm in gpu_model.submeshes:
+                _upload_xform(sm, False)
                 GL.glBindVertexArray(sm.vao)
                 GL.glDrawArrays(GL.GL_TRIANGLES, 0, sm.vertex_count)
             GL.glBindVertexArray(0)
@@ -1096,8 +1512,15 @@ class GLViewportWidget(QOpenGLWidget):
         if mode == "wireframe":
             GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE)
             GL.glUniform1i(loc_mod, 2)
-            GL.glUniform4f(loc_col, 0.25, 0.72, 0.63, 0.95)
             for sm in gpu_model.submeshes:
+                if visible_set is not None and sm.name not in visible_set:
+                    continue
+                is_sel = is_main and (sm.name in self._selected_submesh_names)
+                if is_sel:
+                    GL.glUniform4f(loc_col, 0.98, 0.72, 0.18, 0.98)
+                else:
+                    GL.glUniform4f(loc_col, 0.25, 0.72, 0.63, 0.95)
+                _upload_xform(sm, is_main)
                 GL.glBindVertexArray(sm.vao)
                 GL.glDrawArrays(GL.GL_TRIANGLES, 0, sm.vertex_count)
             GL.glBindVertexArray(0)
@@ -1109,8 +1532,10 @@ class GLViewportWidget(QOpenGLWidget):
             shader_mode = 3
         elif mode == "curvature":
             shader_mode = 4
-        elif mode in ("solid", "clay"):
+        elif mode == "solid":
             shader_mode = 0
+        elif mode == "clay":
+            shader_mode = 5
         else:
             shader_mode = 1
         GL.glUniform1i(loc_mod, shader_mode)
@@ -1118,21 +1543,49 @@ class GLViewportWidget(QOpenGLWidget):
         opaque: list[_GpuSubMesh] = []
         translucent: list[_GpuSubMesh] = []
         for sm in gpu_model.submeshes:
-            if mode == "material" and sm.color_rgba[3] < 0.96:
+            if visible_set is not None and sm.name not in visible_set:
+                continue
+            if mode == "material" and (sm.alpha_mode == 2 or sm.color_rgba[3] < 0.96):
                 translucent.append(sm)
             else:
                 opaque.append(sm)
+
+        def _bind_and_draw(sm: _GpuSubMesh, blend_alpha: bool) -> None:
+            r, g, b, a = sm.color_rgba
+            if blend_alpha:
+                a = max(0.18, min(0.85, a))
+            _upload_xform(sm, is_main)
+            GL.glUniform4f(loc_col, r, g, b, a)
+            GL.glUniform1f(loc_met, sm.metallic)
+            GL.glUniform1f(loc_rgh, sm.roughness)
+            GL.glUniform1f(loc_ns, sm.normal_scale)
+            GL.glUniform3f(loc_emf, sm.emissive_factor[0], sm.emissive_factor[1], sm.emissive_factor[2])
+            GL.glUniform1i(loc_amode, sm.alpha_mode)
+            GL.glUniform1f(loc_acut, sm.alpha_cutoff)
+            GL.glUniform1i(loc_hb, 1 if sm.tex_base else 0)
+            GL.glUniform1i(loc_hn, 1 if sm.tex_normal else 0)
+            GL.glUniform1i(loc_hmr, 1 if sm.has_mr else 0)
+            GL.glUniform1i(loc_hao, 1 if sm.has_ao else 0)
+            GL.glUniform1i(loc_hem, 1 if sm.tex_emissive else 0)
+            is_sel = is_main and (sm.name in self._selected_submesh_names) and (visible_set is None or len(visible_set) > 1)
+            GL.glUniform1f(loc_sel, 0.72 if is_sel else 0.0)
+
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, sm.tex_base)
+            GL.glActiveTexture(GL.GL_TEXTURE1)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, sm.tex_normal)
+            GL.glActiveTexture(GL.GL_TEXTURE2)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, sm.tex_orm)
+            GL.glActiveTexture(GL.GL_TEXTURE3)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, sm.tex_emissive)
+            GL.glBindVertexArray(sm.vao)
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, sm.vertex_count)
 
         # Pass 1: opaque geometry
         GL.glDisable(GL.GL_BLEND)
         GL.glDepthMask(GL.GL_TRUE)
         for sm in opaque:
-            r, g, b, a = sm.color_rgba
-            GL.glUniform4f(loc_col, r, g, b, a)
-            GL.glUniform1f(loc_met, sm.metallic)
-            GL.glUniform1f(loc_rgh, sm.roughness)
-            GL.glBindVertexArray(sm.vao)
-            GL.glDrawArrays(GL.GL_TRIANGLES, 0, sm.vertex_count)
+            _bind_and_draw(sm, False)
 
         # Pass 2: translucent glass / liquid
         if translucent:
@@ -1140,15 +1593,13 @@ class GLViewportWidget(QOpenGLWidget):
             GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
             GL.glDepthMask(GL.GL_FALSE)
             for sm in translucent:
-                r, g, b, a = sm.color_rgba
-                GL.glUniform4f(loc_col, r, g, b, max(0.18, min(0.75, a)))
-                GL.glUniform1f(loc_met, sm.metallic)
-                GL.glUniform1f(loc_rgh, sm.roughness)
-                GL.glBindVertexArray(sm.vao)
-                GL.glDrawArrays(GL.GL_TRIANGLES, 0, sm.vertex_count)
+                _bind_and_draw(sm, True)
             GL.glDepthMask(GL.GL_TRUE)
             GL.glDisable(GL.GL_BLEND)
 
+        for unit in (GL.GL_TEXTURE3, GL.GL_TEXTURE2, GL.GL_TEXTURE1, GL.GL_TEXTURE0):
+            GL.glActiveTexture(unit)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
         GL.glBindVertexArray(0)
         self._mesh_prog.release()
 
@@ -1190,6 +1641,8 @@ class GLViewportWidget(QOpenGLWidget):
                     chunks.append(_build_bbox_lines(bmin, bmax, (0.92, 0.34, 0.28, 0.88)))
             if self._component_gizmo_lines is not None and len(self._component_gizmo_lines) > 0:
                 chunks.append(self._component_gizmo_lines)
+            if self.show_pivots and self._pivot_gizmo_lines is not None and len(self._pivot_gizmo_lines) > 0:
+                chunks.append(self._pivot_gizmo_lines)
             if chunks:
                 arr = np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32)
                 stride = 7 * 4
@@ -1333,6 +1786,10 @@ class GLViewportWidget(QOpenGLWidget):
                     self.surface_point_picked.emit(hit)
         else:
             self.unsetCursor()
+            if was_orbit and moved <= 4 and event.button() == Qt.MouseButton.LeftButton:
+                hit_sm = self._pick_surface_hit_at(event.position().toPoint())
+                if hit_sm is not None:
+                    self.submesh_clicked.emit(hit_sm[0])
 
     def mouseDoubleClickEvent(self, _event: QMouseEvent) -> None:
         self.frame_model()
